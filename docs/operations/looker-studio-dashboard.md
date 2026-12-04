@@ -19,21 +19,134 @@ Apigee provides an **out-of-the-box [Looker Studio (Data Studio) Integration](ht
 
 ---
 
-## 2. Connect Looker Studio Directly to Apigee (Out-of-the-Box)
+## 2. Launch the Pre-Built 6-Page Dashboard in 1 Click (Recommended)
+
+Instead of manually creating 6 pages, 18 calculated fields, 6 USD currency types, and report filters, you can instantiate the entire pre-built **Apigee AI Gateway — Analytics & FinOps** dashboard directly against your own Apigee organization using the native **[Looker Studio Linking API](https://developers.google.com/looker-studio/integrate/linking-api)** (`connector=apigee`).
 
 ### Prerequisites
 
-1. **Required IAM Role:** To connect Looker Studio to Apigee, your Google Cloud user account must have the **[`roles/apigee.analyticsEditor`](https://docs.cloud.google.com/apigee/docs/api-platform/analytics/data-studio#required-role)** role on your Google Cloud project:
+1. **Required IAM Role:** Your Google Cloud user account must have **[`roles/apigee.analyticsEditor`](https://docs.cloud.google.com/apigee/docs/api-platform/analytics/data-studio#required-role)** on your Google Cloud project:
    ```bash
    gcloud projects add-iam-policy-binding "$PROJECT_ID" \
      --member="user:YOUR_EMAIL@example.com" \
      --role="roles/apigee.analyticsEditor"
    ```
-2. **Data Collectors Provisioned:** Ensure you have created the **18 custom `dc_*` Data Collectors** from [Telemetry & Headers](./telemetry.md#2-apigee-analytics-data-collectors-all-18-captured-metrics) (or [CI/CD & Deployment](./deployment.md#1-create-required-data-collectors-once-per-organization)) and sent at least a few requests through the gateway so the fields appear in your Apigee analytics schema.
+2. **Data Collectors Provisioned:** Ensure you have created the **18 custom `dc_*` Data Collectors** from [Telemetry & Headers](./telemetry.md#2-apigee-analytics-data-collectors-all-18-captured-metrics) (or [CI/CD & Deployment](./deployment.md#1-create-required-data-collectors-once-per-organization)) and sent at least a few requests through the `ai-gateway` proxy.
 
 > [!NOTE]
 > **VPC Service Controls (VPC-SC) & Data Residency:**
 > Per the [Apigee Data Studio Integration documentation](https://docs.cloud.google.com/apigee/docs/api-platform/analytics/data-studio), if your organization uses VPC Service Controls, add ingress/egress rules for the Looker Studio service account to allow `bigquery.googleapis.com` and `bigquerydatatransfer.googleapis.com`. Note that Looker Studio Integration is not supported for Apigee organizations with data residency enabled.
+
+### Option A: Interactive 1-Click Launcher (Zero Manual Setup)
+
+Enter your **Apigee Organization ID** *(your GCP Project ID)* below to generate a pre-wired Looker Studio Linking API URL. Clicking **Launch & Copy in Looker Studio** clones all **6 pages, styling, global/page/chart filters, 18 calculated fields, and 6 USD currency formats**, swaps the connection to your Apigee org using **your own credentials**, and opens it ready to click **Save and share**.
+
+<div class="ls-launcher-card" id="ls-launcher">
+  <div class="ls-launcher-header">
+    <img src="../../img/Apigee-512-color.png" alt="Apigee Logo" />
+    <div>
+      <div class="ls-launcher-title">1-Click Looker Studio Dashboard Launcher</div>
+      <div class="ls-launcher-sub">Clones all 6 persona views, 18 calculated fields &amp; USD currency formats directly onto your Apigee organization.</div>
+    </div>
+  </div>
+  <div class="ls-launcher-grid">
+    <div class="ls-launcher-field">
+      <label for="ls-org-id">Apigee Organization ID (GCP Project ID) *</label>
+      <input id="ls-org-id" type="text" placeholder="e.g. my-apigee-project-id" autocomplete="off" spellcheck="false" />
+    </div>
+    <div class="ls-launcher-field">
+      <label for="ls-report-name">New Report Name</label>
+      <input id="ls-report-name" type="text" value="Apigee AI Gateway — Analytics & FinOps" autocomplete="off" />
+    </div>
+  </div>
+  <details class="ls-launcher-advanced">
+    <summary>Advanced: Use a custom or self-hosted Template Report ID</summary>
+    <div class="ls-launcher-field">
+      <label for="ls-template-id">Template Report ID (must use embedded datasource alias <code>apigeeds</code>)</label>
+      <input id="ls-template-id" type="text" value="b0d32234-837b-4453-9ede-a305eb1be679" autocomplete="off" spellcheck="false" />
+    </div>
+  </details>
+  <div class="ls-launcher-actions">
+    <a id="ls-launch-btn" class="ls-btn-primary" href="#" target="_blank" rel="noopener noreferrer" aria-disabled="true">Launch &amp; Copy in Looker Studio &#8599;</a>
+    <button id="ls-copy-btn" class="ls-btn-secondary" type="button">Copy URL</button>
+    <span id="ls-status" class="ls-launcher-status" aria-live="polite"></span>
+  </div>
+  <div class="ls-launcher-preview"><code id="ls-url-preview">Enter your Apigee Organization ID above to generate your 1-click Looker Studio URL...</code></div>
+</div>
+<script>
+(function () {
+  var DEFAULT_TEMPLATE_ID = "b0d32234-837b-4453-9ede-a305eb1be679";
+  var orgInput = document.getElementById("ls-org-id");
+  var nameInput = document.getElementById("ls-report-name");
+  var tplInput = document.getElementById("ls-template-id");
+  var launchBtn = document.getElementById("ls-launch-btn");
+  var copyBtn = document.getElementById("ls-copy-btn");
+  var previewEl = document.getElementById("ls-url-preview");
+  var statusEl = document.getElementById("ls-status");
+  if (!orgInput || !launchBtn) return;
+  function buildUrl() {
+    var orgId = (orgInput.value || "").trim();
+    var reportName = (nameInput.value || "").trim() || "Apigee AI Gateway — Analytics & FinOps";
+    var tplId = (tplInput.value || "").trim() || DEFAULT_TEMPLATE_ID;
+    if (!orgId) {
+      launchBtn.setAttribute("href", "#");
+      launchBtn.setAttribute("aria-disabled", "true");
+      previewEl.textContent = "Enter your Apigee Organization ID above to generate your 1-click Looker Studio URL...";
+      return "";
+    }
+    var params = new URLSearchParams({
+      "c.mode": "edit",
+      "c.reportId": tplId,
+      "r.reportName": reportName,
+      "ds.apigeeds.connector": "apigee",
+      "ds.apigeeds.type": "ANALYTICS",
+      "ds.apigeeds.orgId": orgId
+    });
+    var url = "https://lookerstudio.google.com/reporting/create?" + params.toString();
+    launchBtn.setAttribute("href", url);
+    launchBtn.removeAttribute("aria-disabled");
+    previewEl.textContent = url;
+    return url;
+  }
+  orgInput.addEventListener("input", buildUrl);
+  nameInput.addEventListener("input", buildUrl);
+  tplInput.addEventListener("input", buildUrl);
+  copyBtn.addEventListener("click", function () {
+    var url = buildUrl();
+    if (!url) {
+      statusEl.textContent = "Enter an Apigee Organization ID first.";
+      return;
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(url).then(function () {
+        statusEl.textContent = "Copied URL to clipboard!";
+        setTimeout(function () { statusEl.textContent = ""; }, 2500);
+      });
+    }
+  });
+})();
+</script>
+
+#### Or Generate the 1-Click URL from Your Terminal
+
+```bash
+export PROJECT_ID="your-gcp-project-id"
+export TEMPLATE_REPORT_ID="b0d32234-837b-4453-9ede-a305eb1be679"
+
+echo "https://lookerstudio.google.com/reporting/create?c.mode=edit&c.reportId=${TEMPLATE_REPORT_ID}&r.reportName=Apigee+AI+Gateway+Analytics+%26+FinOps&ds.apigeeds.connector=apigee&ds.apigeeds.type=ANALYTICS&ds.apigeeds.orgId=${PROJECT_ID}"
+```
+
+> [!TIP]
+> **How the Template Preserves Calculated Fields (and Hosting Your Own Public Copy):**
+>
+> - **Why it works automatically:** The template embeds its Apigee data source under alias `apigeeds` using **Viewer's Credentials** (so viewers never see the template author's data). Omitting `ds.apigeeds.refreshFields` tells Looker Studio to clone the embedded schema verbatim—preserving all **18 calculated fields** and **6 USD currency types**—while swapping only `orgId` to your Apigee organization.
+> - **Hosting for External / Cross-Org Teams:** If your Google Workspace organization restricts external Looker Studio sharing (`Anyone on the internet with the link can view`), open the template once from an account that permits public sharing, click **Save and share**, verify the embedded data source uses **Viewer's Credentials** with alias `apigeeds` (**Resource &rarr; Manage added data sources**), share the report as **Anyone with the link can view**, and replace `TEMPLATE_REPORT_ID` above with your public report ID.
+
+---
+
+## 3. Manual Setup (Step-by-Step Reference)
+
+If you prefer to build the Looker Studio report from scratch—or want to inspect or customize any calculated field formula—follow Steps 1–3 below.
 
 ### Step 1: Connect the `Apigee` Data Source in Looker Studio
 
@@ -123,7 +236,7 @@ When you click **Connect** in Step 1, Looker Studio opens the **Data Source Fiel
 
 ---
 
-## 3. Step-by-Step Chart Configuration for All 6 Views
+## 4. Step-by-Step Chart Configuration for All 6 Views
 
 Select a tab below to build each page in your Looker Studio report (click **Page &rarr; New page** in the top menu to add pages):
 
@@ -216,7 +329,7 @@ Select a tab below to build each page in your Looker Studio report (click **Page
 
 ---
 
-## 4. Bonus: Provision All 6 Reports in the Apigee Console via CLI
+## 5. Bonus: Provision All 6 Reports in the Apigee Console via CLI
 
 In addition to Looker Studio, you can provision all 6 reports directly inside **[Google Cloud Console &rarr; Apigee &rarr; Analytics &rarr; Custom reports](https://console.cloud.google.com/apigee/analytics/custom-reports)** with a single CLI snippet:
 

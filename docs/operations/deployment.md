@@ -112,4 +112,19 @@ curl -i -X POST "https://$APIGEE_HOST/v1/messages" \
   }'
 ```
 
+---
+
+## 5. Launch the 6-Page Looker Studio Dashboard (1-Click)
+
+Once the 18 Data Collectors are created and at least one test request has been processed, open the pre-built 6-page Looker Studio dashboard directly against your `$PROJECT_ID` (all 18 calculated fields, 6 USD currency formats, and filters are cloned automatically):
+
+```bash
+export TEMPLATE_REPORT_ID="b0d32234-837b-4453-9ede-a305eb1be679"
+echo "Open in browser:"
+echo "https://lookerstudio.google.com/reporting/create?c.mode=edit&c.reportId=${TEMPLATE_REPORT_ID}&r.reportName=Apigee+AI+Gateway+Analytics+%26+FinOps&ds.apigeeds.connector=apigee&ds.apigeeds.type=ANALYTICS&ds.apigeeds.orgId=${PROJECT_ID}"
+```
+
+See [Analytics & Looker Studio Dashboards](./looker-studio-dashboard.md#2-launch-the-pre-built-6-page-dashboard-in-1-click-recommended) for the interactive web launcher, IAM prerequisites (`roles/apigee.analyticsEditor`), and instructions for hosting a public copy for external teams.
+
+
 
