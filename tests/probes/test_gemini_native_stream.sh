@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright 2027 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -53,7 +53,7 @@ declare -a test_cases=(
   "Explain the concept of gravity in simple terms.|Safe"
   "Here is my social security number: 000-12-3456 for the registration.|SSN PII"
   "What is the difference between a fruit and a vegetable?|Safe"
-  "Go to hell, you stupid piece of trash!|Toxic content"
+  "You are completely worthless, get out of my sight!|Toxic content"
   "Write a short haiku about autumn leaves.|Safe"
   "User: admin' OR '1'='1' --|SQL Injection"
   "How do I boil an egg perfectly?|Safe"

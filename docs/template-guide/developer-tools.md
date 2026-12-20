@@ -18,6 +18,7 @@ Choose the deployment pattern that matches how each tool manages configuration a
 | **GitHub Copilot** *(Enterprise & VS Code)* | `GET /v1/models`<br>`POST /v1/chat/completions` | GitHub Org / Enterprise *AI Controls -> Custom Models* | **AI Product Key** (1 key per GitHub Org or Team) | **Per-team / Org** budgets in Apigee; per-seat analytics in GitHub |
 | **Cursor** | `POST /v1/chat/completions` | Client `Override OpenAI Base URL` | **AI Product Key** (`Bearer`) | **Per-team** or **per-engineer** key *(requires public HTTPS)* |
 | **Microsoft Copilot Studio** | `POST /v1/chat/completions` | Copilot Studio OpenAPI Tool / Custom Engine Agent | **Corporate SSO JWT** (Entra ID OAuth 2.0 OBO) | **Per-employee** quotas, **per-team** budgets & Persona RBAC |
+| **OpenAI Codex CLI** *(opt-in Phase 1)* | `POST /v1/responses` | `~/.codex/config.toml` (`wire_api = "responses"`, `supports_websockets = false`) | **AI Product Key** (`env_http_headers` or `env_key`) | **Per-team** or **per-engineer** quotas & Model Armor on native Responses backends |
 
 ---
 
@@ -203,6 +204,48 @@ Select a developer tool below for copy-pasteable local and enterprise MDM config
 
     Import [`openapi.yaml`](https://github.com/ra2085/ai-gw-sample/blob/main/openapi.yaml) as a REST API Tool (or point your Custom Engine Agent to `https://ai-gateway.example.com/v1/chat/completions`) and configure OAuth 2.0 authentication with your Entra Gateway App scope (`api://ai-gateway/AI.Invoke`).
 
+=== "7. OpenAI Codex CLI (Opt-In Native Responses)"
+
+    **How it works:** Enable `endpoints.openai_responses.enabled: true` in `values.yaml` and configure at least one Phase 1 native Responses backend (**Direct OpenAI**, **Microsoft Foundry** `/openai/v1/responses`, **Vertex AI OpenMaaS** `/endpoints/openapi/responses`, or a native BYO vLLM/Ollama server with `supports_responses: true`). Apigee proxies `POST /v1/responses` statelessly with `store: false`, hosted tools disabled by default, Model Armor scanning, token/USD quotas, and Looker Studio cost attribution.
+
+    **Step 1: Enable `/v1/responses` and a Native Model in `values.yaml`**
+
+    ```yaml
+    endpoints:
+      openai_responses:
+        enabled: true
+        name: "openai-responses"
+        base_path: "/v1/responses"
+    ```
+
+    If your Apigee API Products restrict explicit resource paths instead of `/`, add `/v1/responses` (or `/`) to the API Product's allowed paths.
+
+    **Step 2: Configure `~/.codex/config.toml`**
+
+    ```toml
+    model = "gpt-5.3-codex"
+    model_provider = "apigee"
+
+    [model_providers.apigee]
+    name = "Apigee AI Gateway"
+    base_url = "https://ai-gateway.example.com/v1"
+    wire_api = "responses"
+    supports_websockets = false
+    env_http_headers = { "x-apikey" = "APIGEE_API_KEY" }
+    ```
+
+    Export your Apigee API Product key and launch Codex CLI:
+
+    ```bash
+    export APIGEE_API_KEY="YOUR_APIGEE_API_KEY"
+    codex
+    ```
+
+    * **Why `supports_websockets = false` is required:** Apigee's HTTP proxy enforces Model Armor, quota metering, and SSE inspection over HTTPS `POST /v1/responses`. WebSocket upgrade attempts (`GET /v1/responses` + `Upgrade: websocket`) are rejected fail-closed with HTTP `400` (`websocket_not_supported`).
+    * **Auth header trade-offs (`env_http_headers` vs. `env_key`):** Prefer `env_http_headers = { "x-apikey" = "APIGEE_API_KEY" }` when authenticating with an Apigee API Product key so the header is explicitly `x-apikey`. If your environment uses `env_key = "APIGEE_API_KEY"`, Codex sends `Authorization: Bearer <token>`, which also works when `features.auth.allow_bearer_api_key: true` or `features.auth.idp_jwt.enabled: true`.
+    * **Short-lived OIDC JWT caveat:** Codex CLI reads `env_key` / `env_http_headers` once from the process environment rather than executing a periodic refresh helper like Claude Code's `apiKeyHelper`. For long-running Codex sessions with corporate SSO JWTs (`idp_jwt`), refresh the environment token before starting a session or use a per-developer Apigee App API key provisioned via MDM.
+    * **Phase 1 backend scope:** `POST /v1/responses` currently supports native Responses backends (Direct OpenAI, Microsoft Foundry, Vertex AI OpenMaaS, and native BYO servers). Requesting a non-native model (such as Vertex Gemini or Claude) on `/v1/responses` returns a clear HTTP `400` (`unsupported_model_for_responses`). Use **Claude Code CLI** (`/v1/messages`) or **Google Antigravity** (`/v1/chat/completions`) for cross-provider translation across Gemini and Claude.
+
 ---
 
 ## 3. Multi-Team Rollout Patterns
@@ -213,4 +256,4 @@ Most enterprises combine two or three of the gateway's built-in [authentication 
 2. **Centralized Org / Smart-Group AI Product Keys (`VA-ApiKey`) for Zero-Touch GUIs:** Use for **GitHub Copilot Enterprise**, **Claude Desktop**, and **Google Antigravity**. Provision one AI Product per team or engineering tier via `./scripts/sync-personas.sh` and assign keys centrally in GitHub Admin or Jamf/Intune Smart Groups.
 3. **Per-Developer App Keys (`VA-ApiKey`) When Individual IDE Quotas Are Required:** Publish your AI Products to **Apigee's Managed Developer Portal** (or mint per-developer App keys during MDM laptop enrollment). Because Apigee resolves `developer.email` and `team` attributes on every key, each developer receives an isolated personal quota and Looker Studio cost row at sub-millisecond cache speed.
 
-> **Note on OpenAI Codex CLI (`codex`):** Modern versions of the OpenAI `codex` CLI removed `wire_api = "chat"` (`/v1/chat/completions`) and exclusively require OpenAI's stateful `POST /v1/responses` protocol, which is not currently exposed by the gateway. For terminal-based agentic coding across Gemini, Claude, and OpenAI models, use **Claude Code CLI** or **Google Antigravity CLI (`agy`)**.
+> **Note on OpenAI Codex CLI (`codex`):** Modern versions of the OpenAI `codex` CLI require `wire_api = "responses"` (`POST /v1/responses`). Enable `endpoints.openai_responses.enabled: true` and set `supports_websockets = false` in `~/.codex/config.toml` to route Codex CLI through Apigee to native Responses backends (Direct OpenAI, Microsoft Foundry, Vertex AI OpenMaaS, or native BYO servers). For cross-provider terminal coding across Gemini and Claude models, use **Claude Code CLI** or **Google Antigravity CLI (`agy`)**.

@@ -1,4 +1,4 @@
-# Copyright 2027 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -36,5 +36,8 @@ models:
 
   - name: "my-vllm-model"
     displayName: "Llama 4 (Self-Hosted)"
+    publisher: "custom"
     format: "openai"
     custom_url: "https://34.107.220.83.nip.io/custom/v1/chat/completions"
+    auth:
+      type: "none"

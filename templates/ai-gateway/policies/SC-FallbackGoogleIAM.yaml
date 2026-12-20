@@ -1,5 +1,5 @@
 {{/*
-Copyright 2027 Google LLC
+Copyright 2026 Google LLC
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -25,9 +25,12 @@ ServiceCallout:
     IgnoreUnresolvedVariables: true
     Set:
       Headers:
-        Header:
-          .name: Content-Type
-          -Data: application/json
+        - Header:
+            .name: Content-Type
+            -Data: application/json
+        - Header:
+            .name: Accept-Encoding
+            -Data: identity
       Verb: POST
       Payload:
         .contentType: application/json
@@ -52,4 +55,4 @@ ServiceCallout:
       Enabled: true
       Enforce: true
       IgnoreValidationErrors: false
-    URL: https://{fallback_target_host}/{fallback_target_path}
+    URL: https://{fallback_target_host}/{fallback_target_version}/projects/{fallback_target_project}/locations/{fallback_target_location}/{fallback_target_resource_path}

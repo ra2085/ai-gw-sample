@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright 2027 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -47,7 +47,7 @@ APIGEE_ORG="${APIGEE_ORG:-}"
 APIGEE_ENV="${APIGEE_ENV:-qa}"
 PROXY_NAME=""
 DEV_EMAIL=""
-TOKEN="${APIGEE_TOKEN:-}"
+TOKEN="${APIGEE_TOKEN:-${APIGEE_ACCESS_TOKEN:-}}"
 EXISTING_PRODUCTS_DIR=""
 DRY_RUN=false
 SHOW_KEYS=false
@@ -103,6 +103,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --token)
+            echo -e "${YELLOW}Warning: --token exposes credentials in process arguments; prefer APIGEE_TOKEN env var or gcloud auth.${NC}" >&2
             TOKEN="$2"
             shift 2
             ;;
@@ -178,9 +179,37 @@ fi
 
 get_prop() {
     local key="$1"
-    local val
-    val=$(grep -E "^${key}=" "$CONFIG_PROPS" 2>/dev/null | tail -n 1 | cut -d'=' -f2- || true)
-    echo "${val}"
+    awk -v k="${key}=" 'index($0, k) == 1 { val = substr($0, length(k) + 1); sub(/\r$/, "", val) } END { print val }' "$CONFIG_PROPS" 2>/dev/null || true
+}
+
+validate_safe_id() {
+    local label="$1"
+    local val="$2"
+    if [[ -z "$val" || ! "$val" =~ ^[A-Za-z0-9._-]+$ || "$val" == *".."* ]]; then
+        echo -e "${RED}✗ Error: Invalid ${label} '${val}': must match ^[A-Za-z0-9._-]+$ and cannot contain '..'${NC}" >&2
+        exit 1
+    fi
+}
+
+validate_safe_email() {
+    local label="$1"
+    local val="$2"
+    if [[ -z "$val" || ! "$val" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ || "$val" == *".."* ]]; then
+        echo -e "${RED}✗ Error: Invalid ${label} '${val}'${NC}" >&2
+        exit 1
+    fi
+}
+
+validate_safe_client_id() {
+    local val="$1"
+    if [[ -z "$val" || "$val" == *"/"* || "$val" == *"?"* || "$val" == *"#"* || "$val" == *"\\"* || "$val" == *".."* || "$val" =~ [[:space:]\{\}\[\]] ]]; then
+        echo -e "${RED}✗ Error: Unsafe consumerKey returned by Apigee API.${NC}" >&2
+        exit 1
+    fi
+}
+
+url_encode_seg() {
+    printf '%s' "$1" | python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.stdin.read(), safe=""))'
 }
 
 if [[ -z "$PROXY_NAME" ]]; then
@@ -204,6 +233,12 @@ fi
 if [[ -z "$DEV_EMAIL" ]]; then
     DEV_EMAIL="ai-gateway-personas@${APIGEE_ORG}.iam.gserviceaccount.com"
 fi
+
+validate_safe_id "proxy name" "$PROXY_NAME"
+validate_safe_id "Apigee organization" "$APIGEE_ORG"
+validate_safe_email "developer email" "$DEV_EMAIL"
+ENC_APIGEE_ORG=$(url_encode_seg "$APIGEE_ORG")
+ENC_DEV_EMAIL=$(url_encode_seg "$DEV_EMAIL")
 
 PERSONAS_CSV=$(get_prop "auth_personas_list")
 if [[ -z "$PERSONAS_CSV" ]]; then
@@ -246,14 +281,39 @@ if ! $DRY_RUN; then
 fi
 
 APIGEE_API_BASE="${APIGEE_API_BASE:-https://apigee.googleapis.com}"
-APIGEE_API="${APIGEE_API_BASE%/}/v1/organizations/${APIGEE_ORG}"
+APIGEE_API="${APIGEE_API_BASE%/}/v1/organizations/${ENC_APIGEE_ORG}"
 APIGEE_MAX_RETRIES="${APIGEE_MAX_RETRIES:-3}"
 APIGEE_RETRY_BASE_SLEEP="${APIGEE_RETRY_BASE_SLEEP:-1}"
 
 redact_json_secrets() {
     local file="$1"
+    local extra_secret="${2:-}"
     if [[ -f "$file" && -s "$file" ]]; then
-        sed -E 's/("consumerSecret"[[:space:]]*:[[:space:]]*")[^"]*"/\1***REDACTED***"/g' "$file"
+        python3 - "$file" 3<<<"$extra_secret" <<'PY'
+import os, re, sys
+
+text = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
+with os.fdopen(3, "r", encoding="utf-8", errors="replace") as secret_fd:
+    extra_secret = secret_fd.read().rstrip("\r\n")
+secret_keys = r"(?:consumerSecret|consumerKey|apiKey|access_token|client_secret)"
+# Redact unescaped JSON key-value pairs
+text = re.sub(
+    r'("' + secret_keys + r'"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)"',
+    r'\1***REDACTED***"',
+    text,
+)
+# Redact JSON-escaped nested key-value pairs (e.g. \"consumerSecret\":\"...\")
+text = re.sub(
+    r'(\\"' + secret_keys + r'\\"\s*:\s*\\")([^"\\]*(?:\\.[^"\\]*)*)\\"',
+    r'\1***REDACTED***\\"',
+    text,
+)
+# Redact /keys/<CLIENT_ID> resource path echoes in Apigee error prose
+text = re.sub(r'(/keys/)[A-Za-z0-9._%+-]+', r'\1***REDACTED***', text)
+if extra_secret and len(extra_secret) >= 8:
+    text = text.replace(extra_secret, "***REDACTED***")
+sys.stdout.write(text)
+PY
     fi
 }
 
@@ -263,9 +323,13 @@ apigee_curl() {
     local out_file="$1"
     shift
     local clean_args=()
+    local target_url=""
     while [[ $# -gt 0 ]]; do
         if [[ "$1" == "-H" && "${2:-}" == Authorization:\ Bearer\ * ]]; then
             shift 2
+        elif [[ -z "$target_url" && ( "$1" == https://* || "$1" == http://* ) ]]; then
+            target_url="$1"
+            shift
         else
             clean_args+=("$1")
             shift
@@ -278,7 +342,16 @@ apigee_curl() {
     while true; do
         : > "$out_file"
         local raw_code=""
-        raw_code=$(curl -s -o "$out_file" -w "%{http_code}" -H "Authorization: Bearer ${TOKEN}" "${clean_args[@]}") || true
+        local curl_cfg=""
+        curl_cfg=$(printf 'header = "Authorization: Bearer %s"\n' "${TOKEN}")
+        if [[ -n "$target_url" ]]; then
+            local safe_url="${target_url//\\/\\\\}"
+            safe_url="${safe_url//\"/\\\"}"
+            safe_url="${safe_url//$'\r'/}"
+            safe_url="${safe_url//$'\n'/}"
+            curl_cfg+=$'\n'"url = \"${safe_url}\""
+        fi
+        raw_code=$(printf '%s\n' "$curl_cfg" | curl -s -g --path-as-is -o "$out_file" -w "%{http_code}" -K - "${clean_args[@]}") || true
         http_code=$(printf '%s' "$raw_code" | tr -d '[:space:]')
         [[ -z "$http_code" ]] && http_code="000"
         if [[ "$http_code" == "401" && "$TOKEN_FROM_GCLOUD" == "true" && "$refreshed_401" == "false" ]]; then
@@ -390,10 +463,10 @@ echo -e "\n${YELLOW}Step 1: Ensuring Persona Owner Developer (${DEV_EMAIL})...${
 DEV_PAYLOAD=$(python3 -c 'import json, sys; print(json.dumps({"email": sys.argv[1], "firstName": "AI-Gateway", "lastName": "Personas", "userName": "ai-gateway-personas"}))' "$DEV_EMAIL")
 
 if $DRY_RUN; then
-    echo -e "  ${BLUE}[DRY-RUN]${NC} Check GET ${APIGEE_API}/developers/${DEV_EMAIL} -> POST if 404"
+    echo -e "  ${BLUE}[DRY-RUN]${NC} Check GET ${APIGEE_API}/developers/${ENC_DEV_EMAIL} -> POST if 404"
 else
     DEV_CHECK_FILE="$TMP_WORK_DIR/dev_check.json"
-    DEV_STATUS=$(apigee_curl "$DEV_CHECK_FILE" -H "Authorization: Bearer ${TOKEN}" "${APIGEE_API}/developers/${DEV_EMAIL}")
+    DEV_STATUS=$(apigee_curl "$DEV_CHECK_FILE" -H "Authorization: Bearer ${TOKEN}" "${APIGEE_API}/developers/${ENC_DEV_EMAIL}")
     if [[ "$DEV_STATUS" == "200" ]]; then
         echo -e "  ${GREEN}✓ Developer ${DEV_EMAIL} already exists (preserved).${NC}"
     elif [[ "$DEV_STATUS" == "404" ]]; then
@@ -405,11 +478,11 @@ else
         if [[ "$CREATE_DEV_STATUS" == "200" || "$CREATE_DEV_STATUS" == "201" ]]; then
             echo -e "  ${GREEN}✓ Created Developer ${DEV_EMAIL}.${NC}"
         else
-            echo -e "  ${RED}✗ Failed to create Developer ${DEV_EMAIL} (HTTP ${CREATE_DEV_STATUS}): $(redact_json_secrets "$DEV_CREATE_FILE")${NC}" >&2
+            printf '  %b✗ Failed to create Developer %s (HTTP %s): %s%b\n' "${RED}" "${DEV_EMAIL}" "${CREATE_DEV_STATUS}" "$(redact_json_secrets "$DEV_CREATE_FILE")" "${NC}" >&2
             exit 1
         fi
     else
-        echo -e "  ${RED}✗ Failed to query Developer ${DEV_EMAIL} (HTTP ${DEV_STATUS}): $(redact_json_secrets "$DEV_CHECK_FILE")${NC}" >&2
+        printf '  %b✗ Failed to query Developer %s (HTTP %s): %s%b\n' "${RED}" "${DEV_EMAIL}" "${DEV_STATUS}" "$(redact_json_secrets "$DEV_CHECK_FILE")" "${NC}" >&2
         exit 1
     fi
 fi
@@ -422,6 +495,7 @@ FIRST_CLIENT_ID=""
 for raw_p in "${PERSONAS_ARRAY[@]}"; do
     p=$(echo "$raw_p" | tr -d '[:space:]')
     [[ -z "$p" ]] && continue
+    validate_safe_id "persona name" "$p"
 
     if ! $DRY_RUN && [[ "$TOKEN_FROM_GCLOUD" == "true" ]] && (( SECONDS - TOKEN_FETCHED_AT >= APIGEE_TOKEN_REFRESH_SEC )); then
         FRESH_LOOP_TOKEN=$(fetch_gcloud_token)
@@ -433,6 +507,8 @@ for raw_p in "${PERSONAS_ARRAY[@]}"; do
 
     PRODUCT_NAME="${PROXY_NAME}-${p}"
     APP_NAME="${PROXY_NAME}-${p}-app"
+    ENC_PRODUCT_NAME=$(url_encode_seg "$PRODUCT_NAME")
+    ENC_APP_NAME=$(url_encode_seg "$APP_NAME")
     RAW_DISPLAY_NAME=$(get_prop "persona.${p}.display_name")
     HAS_EXPLICIT_DISPLAY="false"
     if [[ -n "$RAW_DISPLAY_NAME" ]]; then
@@ -476,7 +552,7 @@ for raw_p in "${PERSONAS_ARRAY[@]}"; do
         fi
     else
         PROD_STATUS=$(apigee_curl "$PROD_CHECK_FILE" \
-            -H "Authorization: Bearer ${TOKEN}" "${APIGEE_API}/apiproducts/${PRODUCT_NAME}")
+            -H "Authorization: Bearer ${TOKEN}" "${APIGEE_API}/apiproducts/${ENC_PRODUCT_NAME}")
         if [[ "$PROD_STATUS" == "200" ]]; then
             if ! python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); assert isinstance(d, dict) and d.get("name")' "$PROD_CHECK_FILE" 2>/dev/null; then
                 echo -e "  ${RED}✗ GET API Product ${PRODUCT_NAME} returned HTTP 200 with invalid or empty JSON body.${NC}" >&2
@@ -484,7 +560,7 @@ for raw_p in "${PERSONAS_ARRAY[@]}"; do
             fi
             EXISTING_PROD_PATH="$PROD_CHECK_FILE"
         elif [[ "$PROD_STATUS" != "404" ]]; then
-            echo -e "  ${RED}✗ Failed to query API Product ${PRODUCT_NAME} (HTTP ${PROD_STATUS}): $(redact_json_secrets "$PROD_CHECK_FILE")${NC}" >&2
+            printf '  %b✗ Failed to query API Product %s (HTTP %s): %s%b\n' "${RED}" "${PRODUCT_NAME}" "${PROD_STATUS}" "$(redact_json_secrets "$PROD_CHECK_FILE")" "${NC}" >&2
             exit 1
         fi
     fi
@@ -561,9 +637,15 @@ def add_rbac_model(m_id):
 if not unrestricted:
     for pat in raw_patterns:
         if "*" in pat or "?" in pat:
+            matched_any = False
             for cm in catalog_models:
                 if fnmatch.fnmatchcase(cm.lower(), pat.lower()):
                     add_rbac_model(cm)
+                    matched_any = True
+            if not matched_any:
+                # Fail closed: preserve unmatched wildcard pattern so runtime GlobMatcher
+                # enforces it instead of writing an empty allowed_models attribute.
+                add_rbac_model(pat)
         else:
             add_rbac_model(pat)
 
@@ -572,16 +654,23 @@ def add_counter_model(m_id):
     if m_id and m_id not in counter_models:
         counter_models.append(m_id)
 
-for cm in catalog_models:
-    add_counter_model(cm)
-for rm in rbac_allowed:
-    add_counter_model(rm)
-for ak in aliases_map:
-    add_counter_model(ak)
+if unrestricted:
+    for cm in catalog_models:
+        add_counter_model(cm)
+    for ak in aliases_map:
+        add_counter_model(ak)
+else:
+    for rm in rbac_allowed:
+        if "*" not in rm and "?" not in rm:
+            add_counter_model(rm)
+    for ak, target_v in aliases_map.items():
+        if target_v in rbac_allowed or any(fnmatch.fnmatchcase(target_v.lower(), pat.lower()) for pat in raw_patterns):
+            add_counter_model(ak)
 for special in ("auto", "gateway/auto", "auto:judge", "gateway/judge", "shared_wallet"):
     add_counter_model(special)
 for pm_key in per_model_map:
-    add_counter_model(pm_key)
+    if unrestricted or pm_key in rbac_allowed or any(fnmatch.fnmatchcase(pm_key.lower(), pat.lower()) for pat in raw_patterns):
+        add_counter_model(pm_key)
 
 # Fallback if catalog was empty
 if not counter_models:
@@ -768,14 +857,14 @@ PYEOF
     else
         if [[ "$PROD_STATUS" == "200" ]]; then
             UPD_STATUS=$(apigee_curl "$PROD_RESP_FILE" \
-                -X PUT "${APIGEE_API}/apiproducts/${PRODUCT_NAME}" \
+                -X PUT "${APIGEE_API}/apiproducts/${ENC_PRODUCT_NAME}" \
                 -H "Authorization: Bearer ${TOKEN}" \
                 -H "Content-Type: application/json" \
                 -d "$PRODUCT_JSON")
             if [[ "$UPD_STATUS" == "200" ]]; then
                 echo -e "  ${GREEN}✓ Merged & updated existing API Product ${PRODUCT_NAME} in-place (preserved environments, custom attributes & external operations).${NC}"
             else
-                echo -e "  ${RED}✗ Failed to update API Product ${PRODUCT_NAME} (HTTP ${UPD_STATUS}): $(redact_json_secrets "$PROD_RESP_FILE")${NC}" >&2
+                printf '  %b✗ Failed to update API Product %s (HTTP %s): %s%b\n' "${RED}" "${PRODUCT_NAME}" "${UPD_STATUS}" "$(redact_json_secrets "$PROD_RESP_FILE")" "${NC}" >&2
                 exit 1
             fi
         else
@@ -787,24 +876,24 @@ PYEOF
             if [[ "$CRT_STATUS" == "200" || "$CRT_STATUS" == "201" ]]; then
                 echo -e "  ${GREEN}✓ Created new API Product ${PRODUCT_NAME}.${NC}"
             else
-                echo -e "  ${RED}✗ Failed to create API Product ${PRODUCT_NAME} (HTTP ${CRT_STATUS}): $(redact_json_secrets "$PROD_RESP_FILE")${NC}" >&2
+                printf '  %b✗ Failed to create API Product %s (HTTP %s): %s%b\n' "${RED}" "${PRODUCT_NAME}" "${CRT_STATUS}" "$(redact_json_secrets "$PROD_RESP_FILE")" "${NC}" >&2
                 exit 1
             fi
         fi
 
         # Safe Upsert of Developer App (preserving active approved consumerKey & product bindings)
         APP_STATUS=$(apigee_curl "$APP_RESP_FILE" \
-            -H "Authorization: Bearer ${TOKEN}" "${APIGEE_API}/developers/${DEV_EMAIL}/apps/${APP_NAME}")
+            -H "Authorization: Bearer ${TOKEN}" "${APIGEE_API}/developers/${ENC_DEV_EMAIL}/apps/${ENC_APP_NAME}")
         if [[ "$APP_STATUS" == "200" ]]; then
             IFS='|' read -r APP_APPROVAL CRED_ACTION CLIENT_ID <<< "$(inspect_app_credentials "$APP_RESP_FILE" "$PRODUCT_NAME")"
             if [[ "$APP_APPROVAL" != "approved" ]]; then
                 APP_APPROVE_FILE="$TMP_WORK_DIR/app_approve_${p}.json"
                 APP_APPROVE_STATUS=$(apigee_curl "$APP_APPROVE_FILE" \
-                    -X POST "${APIGEE_API}/developers/${DEV_EMAIL}/apps/${APP_NAME}?action=approve" \
+                    -X POST "${APIGEE_API}/developers/${ENC_DEV_EMAIL}/apps/${ENC_APP_NAME}?action=approve" \
                     -H "Authorization: Bearer ${TOKEN}" \
                     -H "Content-Type: application/octet-stream")
                 if [[ "$APP_APPROVE_STATUS" != "200" && "$APP_APPROVE_STATUS" != "204" ]]; then
-                    echo -e "  ${RED}✗ Failed to approve Developer App ${APP_NAME} (HTTP ${APP_APPROVE_STATUS}): $(redact_json_secrets "$APP_APPROVE_FILE")${NC}" >&2
+                    printf '  %b✗ Failed to approve Developer App %s (HTTP %s): %s%b\n' "${RED}" "${APP_NAME}" "${APP_APPROVE_STATUS}" "$(redact_json_secrets "$APP_APPROVE_FILE")" "${NC}" >&2
                     exit 1
                 fi
             fi
@@ -813,12 +902,12 @@ PYEOF
                 MINT_PAYLOAD=$(python3 -c 'import json, sys; print(json.dumps({"name": sys.argv[1], "apiProducts": [sys.argv[2]]}))' "$APP_NAME" "$PRODUCT_NAME")
                 APP_MINT_FILE="$TMP_WORK_DIR/app_mint_${p}.json"
                 MINT_STATUS=$(apigee_curl "$APP_MINT_FILE" \
-                    -X POST "${APIGEE_API}/developers/${DEV_EMAIL}/apps/${APP_NAME}" \
+                    -X POST "${APIGEE_API}/developers/${ENC_DEV_EMAIL}/apps/${ENC_APP_NAME}" \
                     -H "Authorization: Bearer ${TOKEN}" \
                     -H "Content-Type: application/json" \
                     -d "$MINT_PAYLOAD")
                 if [[ "$MINT_STATUS" != "200" && "$MINT_STATUS" != "201" ]]; then
-                    echo -e "  ${RED}✗ Failed to mint active credential for Developer App ${APP_NAME} (HTTP ${MINT_STATUS}): $(redact_json_secrets "$APP_MINT_FILE")${NC}" >&2
+                    printf '  %b✗ Failed to mint active credential for Developer App %s (HTTP %s): %s%b\n' "${RED}" "${APP_NAME}" "${MINT_STATUS}" "$(redact_json_secrets "$APP_MINT_FILE")" "${NC}" >&2
                     exit 1
                 fi
                 IFS='|' read -r _ CRED_ACTION CLIENT_ID <<< "$(inspect_app_credentials "$APP_MINT_FILE" "$PRODUCT_NAME")"
@@ -831,16 +920,19 @@ PYEOF
                 echo -e "  ${GREEN}✓ Preserved existing Developer App ${APP_NAME} (client_id: ${CLIENT_ID:0:8}...).${NC}"
             fi
 
+            validate_safe_client_id "$CLIENT_ID"
+            ENC_CLIENT_ID=$(url_encode_seg "$CLIENT_ID")
+
             if [[ "$CRED_ACTION" == "missing" ]]; then
                 ASSOC_PAYLOAD=$(python3 -c 'import json, sys; print(json.dumps({"apiProducts": [sys.argv[1]]}))' "$PRODUCT_NAME")
                 KEY_ASSOC_FILE="$TMP_WORK_DIR/key_assoc_${p}.json"
                 KEY_ASSOC_STATUS=$(apigee_curl "$KEY_ASSOC_FILE" \
-                    -X POST "${APIGEE_API}/developers/${DEV_EMAIL}/apps/${APP_NAME}/keys/${CLIENT_ID}" \
+                    -X POST "${APIGEE_API}/developers/${ENC_DEV_EMAIL}/apps/${ENC_APP_NAME}/keys/${ENC_CLIENT_ID}" \
                     -H "Authorization: Bearer ${TOKEN}" \
                     -H "Content-Type: application/json" \
                     -d "$ASSOC_PAYLOAD")
                 if [[ "$KEY_ASSOC_STATUS" != "200" && "$KEY_ASSOC_STATUS" != "201" ]]; then
-                    echo -e "  ${RED}✗ Failed to bind API Product ${PRODUCT_NAME} to key ${CLIENT_ID:0:8}... on App ${APP_NAME} (HTTP ${KEY_ASSOC_STATUS}): $(redact_json_secrets "$KEY_ASSOC_FILE")${NC}" >&2
+                    printf '  %b✗ Failed to bind API Product %s to key %s... on App %s (HTTP %s): %s%b\n' "${RED}" "${PRODUCT_NAME}" "${CLIENT_ID:0:8}" "${APP_NAME}" "${KEY_ASSOC_STATUS}" "$(redact_json_secrets "$KEY_ASSOC_FILE" "$CLIENT_ID")" "${NC}" >&2
                     exit 1
                 fi
                 if [[ -s "$KEY_ASSOC_FILE" ]]; then
@@ -854,11 +946,11 @@ PYEOF
             if [[ "$CRED_ACTION" == "needs_approve" ]]; then
                 KEY_APPROVE_FILE="$TMP_WORK_DIR/key_approve_${p}.json"
                 KEY_APPROVE_STATUS=$(apigee_curl "$KEY_APPROVE_FILE" \
-                    -X POST "${APIGEE_API}/developers/${DEV_EMAIL}/apps/${APP_NAME}/keys/${CLIENT_ID}/apiproducts/${PRODUCT_NAME}?action=approve" \
+                    -X POST "${APIGEE_API}/developers/${ENC_DEV_EMAIL}/apps/${ENC_APP_NAME}/keys/${ENC_CLIENT_ID}/apiproducts/${ENC_PRODUCT_NAME}?action=approve" \
                     -H "Authorization: Bearer ${TOKEN}" \
                     -H "Content-Type: application/octet-stream")
                 if [[ "$KEY_APPROVE_STATUS" != "200" && "$KEY_APPROVE_STATUS" != "204" ]]; then
-                    echo -e "  ${RED}✗ Failed to approve API Product ${PRODUCT_NAME} on key ${CLIENT_ID:0:8}... for App ${APP_NAME} (HTTP ${KEY_APPROVE_STATUS}): $(redact_json_secrets "$KEY_APPROVE_FILE")${NC}" >&2
+                    printf '  %b✗ Failed to approve API Product %s on key %s... for App %s (HTTP %s): %s%b\n' "${RED}" "${PRODUCT_NAME}" "${CLIENT_ID:0:8}" "${APP_NAME}" "${KEY_APPROVE_STATUS}" "$(redact_json_secrets "$KEY_APPROVE_FILE" "$CLIENT_ID")" "${NC}" >&2
                     exit 1
                 fi
                 echo -e "  ${GREEN}✓ Approved API Product ${PRODUCT_NAME} binding on key ${CLIENT_ID:0:8}...${NC}"
@@ -866,7 +958,7 @@ PYEOF
         elif [[ "$APP_STATUS" == "404" ]]; then
             APP_CREATE_PAYLOAD=$(python3 -c 'import json, sys; print(json.dumps({"name": sys.argv[1], "apiProducts": [sys.argv[2]], "attributes": [{"name": "persona", "value": sys.argv[3]}]}))' "$APP_NAME" "$PRODUCT_NAME" "$p")
             APP_CRT_STATUS=$(apigee_curl "$APP_RESP_FILE" \
-                -X POST "${APIGEE_API}/developers/${DEV_EMAIL}/apps" \
+                -X POST "${APIGEE_API}/developers/${ENC_DEV_EMAIL}/apps" \
                 -H "Authorization: Bearer ${TOKEN}" \
                 -H "Content-Type: application/json" \
                 -d "$APP_CREATE_PAYLOAD")
@@ -876,24 +968,26 @@ PYEOF
                     echo -e "  ${RED}✗ Created Developer App ${APP_NAME}, but response contained no active approved consumerKey.${NC}" >&2
                     exit 1
                 fi
+                validate_safe_client_id "$CLIENT_ID"
+                ENC_CLIENT_ID=$(url_encode_seg "$CLIENT_ID")
                 if [[ "$CRED_ACTION" == "needs_approve" ]]; then
                     KEY_APPROVE_FILE="$TMP_WORK_DIR/key_approve_${p}.json"
                     KEY_APPROVE_STATUS=$(apigee_curl "$KEY_APPROVE_FILE" \
-                        -X POST "${APIGEE_API}/developers/${DEV_EMAIL}/apps/${APP_NAME}/keys/${CLIENT_ID}/apiproducts/${PRODUCT_NAME}?action=approve" \
+                        -X POST "${APIGEE_API}/developers/${ENC_DEV_EMAIL}/apps/${ENC_APP_NAME}/keys/${ENC_CLIENT_ID}/apiproducts/${ENC_PRODUCT_NAME}?action=approve" \
                         -H "Authorization: Bearer ${TOKEN}" \
                         -H "Content-Type: application/octet-stream")
                     if [[ "$KEY_APPROVE_STATUS" != "200" && "$KEY_APPROVE_STATUS" != "204" ]]; then
-                        echo -e "  ${RED}✗ Failed to approve API Product ${PRODUCT_NAME} on newly created App ${APP_NAME} (HTTP ${KEY_APPROVE_STATUS}): $(redact_json_secrets "$KEY_APPROVE_FILE")${NC}" >&2
+                        printf '  %b✗ Failed to approve API Product %s on newly created App %s (HTTP %s): %s%b\n' "${RED}" "${PRODUCT_NAME}" "${APP_NAME}" "${KEY_APPROVE_STATUS}" "$(redact_json_secrets "$KEY_APPROVE_FILE" "$CLIENT_ID")" "${NC}" >&2
                         exit 1
                     fi
                 fi
                 echo -e "  ${GREEN}✓ Created Developer App ${APP_NAME} (client_id: ${CLIENT_ID:0:8}...).${NC}"
             else
-                echo -e "  ${RED}✗ Failed to create Developer App ${APP_NAME} (HTTP ${APP_CRT_STATUS}): $(redact_json_secrets "$APP_RESP_FILE")${NC}" >&2
+                printf '  %b✗ Failed to create Developer App %s (HTTP %s): %s%b\n' "${RED}" "${APP_NAME}" "${APP_CRT_STATUS}" "$(redact_json_secrets "$APP_RESP_FILE")" "${NC}" >&2
                 exit 1
             fi
         else
-            echo -e "  ${RED}✗ Failed to query Developer App ${APP_NAME} (HTTP ${APP_STATUS}): $(redact_json_secrets "$APP_RESP_FILE")${NC}" >&2
+            printf '  %b✗ Failed to query Developer App %s (HTTP %s): %s%b\n' "${RED}" "${APP_NAME}" "${APP_STATUS}" "$(redact_json_secrets "$APP_RESP_FILE")" "${NC}" >&2
             exit 1
         fi
     fi

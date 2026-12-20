@@ -1,6 +1,6 @@
 # <img src="img/Apigee-512-color.png" alt="Apigee Logo" width="40" style="vertical-align: middle; margin-right: 8px;" /> Apigee Enterprise AI Gateway
 
-The **Apigee Enterprise AI Gateway** is a declarative framework for operating and governing AI traffic on Google Cloud Apigee.
+The **Apigee Enterprise AI Gateway** is a declarative framework for operating and governing AI traffic on Apigee.
 
 Instead of building custom API proxies from scratch for every model provider and client SDK, you define your gateway in a single [`values.yaml`](template-guide/configuration.md) file and organize consumption around **AI Products**.
 

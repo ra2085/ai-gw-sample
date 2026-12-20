@@ -24,6 +24,8 @@ Every capability in `values.yaml` under `features:` is modular. When a feature i
 | **`features.circuit_breaker.enabled`** | `true` | Enables automatic upstream failover (`429`/`5xx`) and a rolling-window Circuit Breaker (`LTQ-CircuitBreakerCount` + `LTQ-CircuitBreakerCheck`). | [Smart Routing & Safety](../architecture/routing.md) |
 | **`features.streaming.dedicated_sse_targets`** | `false` | Opt-in (Apigee Known Issue `#449012244`): renders dedicated `*-sse` `TargetEndpoint`s (`stream = true` `RouteRule`s) separated from non-SSE `PostFlow` targets. | [Smart Routing & Safety](../architecture/routing.md) |
 | **`features.security.sanitize_upstream_errors`** | `false` | Opt-in: scrubs GCP project IDs/numbers, SA emails, quota IDs, and internal URLs from unrecovered upstream `4xx`/`5xx` error strings and normalizes non-JSON/cross-protocol errors while preserving SDK error schemas. | [AI Products & Auth](../architecture/security.md) |
+| **`features.responses.allow_hosted_tools`** | `false` | Fail-closed on `/v1/responses`: blocks provider-hosted tools (`web_search_preview`, `code_interpreter`, `file_search`, `image_generation`, `mcp`, `computer_use_preview`) whose non-token surcharges are not metered in `monetization_rates.properties`. | [Client Protocols](../architecture/protocols.md) |
+| **`features.responses.allow_upstream_store`** | `false` | Fail-closed on `/v1/responses`: rejects explicit `store: true` (`400`) and injects `store: false` when omitted so upstream providers do not retain prompts and code for 30 days. | [Client Protocols](../architecture/protocols.md) |
 | **`features.model_armor.enabled`** | `false` | Opt-in: screens prompts and responses for PII, secrets, and prompt injection via regional GCP Model Armor templates. | [Smart Routing & Safety](../architecture/routing.md) |
 | **`features.model_armor.strict_stream_sync`** | `false` | Opt-in: holds SSE batches until `SMR-SanitizeModelResponse` passes before flushing bytes to the client socket. | [Smart Routing & Safety](../architecture/routing.md) |
 
@@ -134,6 +136,10 @@ Every capability in `values.yaml` under `features:` is modular. When a feature i
         error_threshold: 3
         window_interval: 1
         window_unit: "minute"
+
+      responses:
+        allow_hosted_tools: false
+        allow_upstream_store: false
     ```
 
 

@@ -1,5 +1,5 @@
 {{/*
-Copyright 2027 Google LLC
+Copyright 2026 Google LLC
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -47,7 +47,7 @@ ProxyEndpoints:
                 -Data:
                   {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
                   - Step:
-                      Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+                      Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
                       Name: RQ-ReleaseConcurrencySlot
                   {{- end }}
                   - Step:
@@ -61,7 +61,7 @@ ProxyEndpoints:
                 -Data:
                   {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
                   - Step:
-                      Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+                      Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
                       Name: RQ-ReleaseConcurrencySlot
                   {{- end }}
                   - Step:
@@ -136,52 +136,54 @@ ProxyEndpoints:
             .name: PostFlow
             Request: {}
             Response:
-              {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
-              - Step:
-                  Condition: {{ if and $secondaryQuotaEnabled $modelArmorEnabled }}'(ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)'{{ else }}'(!(stream = true) or (response.status.code >= 400) or !(response.header.Content-Type =| "text/event-stream")) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)'{{ end }}
-                  Name: RQ-ReleaseConcurrencySlot
-              {{- end }}
               {{- if or (not $.Values.features) (not $.Values.features.circuit_breaker) (ne $.Values.features.circuit_breaker.enabled false) }}
               {{- include "fallback_postflow_steps" . | nindent 14 }}
               {{- end }}
+              {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
               - Step:
-                  Condition: '(response.status.code >= 400) and (propertyset.config.sanitize_upstream_errors = "true") and !(response.header.Content-Type =| "text/event-stream")'
+                  Condition: '(!(stream = true) or (response.status.code >= 400) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)'
+                  Name: RQ-ReleaseConcurrencySlot
+              {{- end }}
+              - Step:
+                  Condition: '(response.status.code >= 400) and (propertyset.config.sanitize_upstream_errors = "true") and !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))'
                   Name: JS-inject-deidentified-finding
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400) and (response_tokens_extracted != "true") and (vertex_predict_embeddings != "true")'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400) and (response_tokens_extracted != "true") and (vertex_predict_embeddings != "true")'
                   Name: EV-ExtractMetadataNonStreaming
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
                   Name: JS-calculate-tokens-non-streaming
-              {{- if $modelArmorEnabled }}
-              - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400) and (model_armor_response_enabled != "false") and (response_partial != null) and (response_partial != "")'
-                  Name: SMR-SanitizeModelResponse
-              {{- end }}
               {{- if or $monetizationEnabled $quotasEnabled }}
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '((!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)) or ((judge_total_tokens != null) and (judge_total_tokens != "0") and (judge_tokens_already_counted != "true") and ((response.status.code >= 400) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))))'
                   Name: JS-calculate-monetization-cost
               {{- end }}
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '((!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)) or ((judge_total_tokens != null) and (judge_total_tokens != "0") and (apigee.metrics.policy.DC-CaptureTokenCountsStreaming.timeTaken = null) and ((response.status.code >= 400) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))))'
                   Name: DC-CaptureTokenCountsNonStreaming
               {{- if $quotasEnabled }}
               - Step:
-                  Condition: (!(stream = true)) AND (response.status.code < 400) AND (((usage_total_tokens != null) AND (usage_total_tokens != "0")) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0"))) AND (apiproduct.name != null)
+                  Condition: '(((!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) AND (response.status.code < 400) AND (((usage_total_tokens != null) AND (usage_total_tokens != "0")) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0")))) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0") AND (apigee.metrics.policy.LTQ-CountOnly.timeTaken = null) AND ((response.status.code >= 400) OR !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))))) AND (apiproduct.name != null)'
                   Name: LTQ-CountOnly
               {{- if $secondaryQuotaEnabled }}
               - Step:
-                  Condition: (!(stream = true)) AND (response.status.code < 400) AND (((usage_total_tokens != null) AND (usage_total_tokens != "0")) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0"))) AND (apiproduct.name != null)
+                  Condition: '(((!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) AND (response.status.code < 400) AND (((usage_total_tokens != null) AND (usage_total_tokens != "0")) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0")))) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0") AND (apigee.metrics.policy.LTQ-SecondaryCountOnly.timeTaken = null) AND ((response.status.code >= 400) OR !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))))) AND (apiproduct.name != null)'
                   Name: LTQ-SecondaryCountOnly
               {{- end }}
+              {{- end }}
+              {{- if $modelArmorEnabled }}
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400) and (model_armor_response_enabled != "false") and (response_partial != null) and (response_partial != "")'
+                  Name: SMR-SanitizeModelResponse
+              {{- end }}
+              {{- if $quotasEnabled }}
+              - Step:
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
                   Name: AM-SetQuotaHeaders
               {{- end }}
               {{- if $monetizationEnabled }}
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
                   Name: AM-SetMonetizationHeaders
               {{- end }}
         - Flows: {}
@@ -238,7 +240,7 @@ ProxyEndpoints:
                 -Data:
                   {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
                   - Step:
-                      Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+                      Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
                       Name: RQ-ReleaseConcurrencySlot
                   {{- end }}
                   - Step:
@@ -252,7 +254,7 @@ ProxyEndpoints:
                 -Data:
                   {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
                   - Step:
-                      Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+                      Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
                       Name: RQ-ReleaseConcurrencySlot
                   {{- end }}
                   - Step:
@@ -327,55 +329,57 @@ ProxyEndpoints:
             .name: PostFlow
             Request: {}
             Response:
-              {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
-              - Step:
-                  Condition: {{ if and $secondaryQuotaEnabled $modelArmorEnabled }}'(ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)'{{ else }}'(!(stream = true) or (response.status.code >= 400) or !(response.header.Content-Type =| "text/event-stream")) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)'{{ end }}
-                  Name: RQ-ReleaseConcurrencySlot
-              {{- end }}
               {{- if or (not $.Values.features) (not $.Values.features.circuit_breaker) (ne $.Values.features.circuit_breaker.enabled false) }}
               {{- include "fallback_postflow_steps" . | nindent 14 }}
               {{- end }}
+              {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
               - Step:
-                  Condition: '(response.status.code >= 400) and (propertyset.config.sanitize_upstream_errors = "true") and !(response.header.Content-Type =| "text/event-stream")'
+                  Condition: '(!(stream = true) or (response.status.code >= 400) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)'
+                  Name: RQ-ReleaseConcurrencySlot
+              {{- end }}
+              - Step:
+                  Condition: '(response.status.code >= 400) and (propertyset.config.sanitize_upstream_errors = "true") and !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))'
                   Name: JS-inject-deidentified-finding
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400) and (request_format = "gemini") and (gemini_json_array_stream != "true") and (response_tokens_extracted != "true") and (vertex_predict_embeddings != "true")'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400) and (request_format = "gemini") and (gemini_json_array_stream != "true") and (response_tokens_extracted != "true") and (vertex_predict_embeddings != "true")'
                   Name: EV-ExtractMetadataNonStreamingGemini
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400) and (request_format = "claude") and (response_tokens_extracted != "true") and (vertex_predict_embeddings != "true")'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400) and (request_format = "claude") and (response_tokens_extracted != "true") and (vertex_predict_embeddings != "true")'
                   Name: EV-ExtractMetadataNonStreaming
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
                   Name: JS-calculate-tokens-non-streaming
-              {{- if $modelArmorEnabled }}
-              - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400) and (model_armor_response_enabled != "false") and (response_partial != null) and (response_partial != "")'
-                  Name: SMR-SanitizeModelResponse
-              {{- end }}
               {{- if or $monetizationEnabled $quotasEnabled }}
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '((!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)) or ((judge_total_tokens != null) and (judge_total_tokens != "0") and (judge_tokens_already_counted != "true") and ((response.status.code >= 400) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))))'
                   Name: JS-calculate-monetization-cost
               {{- end }}
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '((!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)) or ((judge_total_tokens != null) and (judge_total_tokens != "0") and (apigee.metrics.policy.DC-CaptureTokenCountsStreaming.timeTaken = null) and ((response.status.code >= 400) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))))'
                   Name: DC-CaptureTokenCountsNonStreaming
               {{- if $quotasEnabled }}
               - Step:
-                  Condition: (!(stream = true)) AND (response.status.code < 400) AND (((usage_total_tokens != null) AND (usage_total_tokens != "0")) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0"))) AND (apiproduct.name != null)
+                  Condition: '(((!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) AND (response.status.code < 400) AND (((usage_total_tokens != null) AND (usage_total_tokens != "0")) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0")))) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0") AND (apigee.metrics.policy.LTQ-CountOnly.timeTaken = null) AND ((response.status.code >= 400) OR !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))))) AND (apiproduct.name != null)'
                   Name: LTQ-CountOnly
               {{- if $secondaryQuotaEnabled }}
               - Step:
-                  Condition: (!(stream = true)) AND (response.status.code < 400) AND (((usage_total_tokens != null) AND (usage_total_tokens != "0")) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0"))) AND (apiproduct.name != null)
+                  Condition: '(((!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) AND (response.status.code < 400) AND (((usage_total_tokens != null) AND (usage_total_tokens != "0")) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0")))) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0") AND (apigee.metrics.policy.LTQ-SecondaryCountOnly.timeTaken = null) AND ((response.status.code >= 400) OR !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))))) AND (apiproduct.name != null)'
                   Name: LTQ-SecondaryCountOnly
               {{- end }}
+              {{- end }}
+              {{- if $modelArmorEnabled }}
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400) and (model_armor_response_enabled != "false") and (response_partial != null) and (response_partial != "")'
+                  Name: SMR-SanitizeModelResponse
+              {{- end }}
+              {{- if $quotasEnabled }}
+              - Step:
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
                   Name: AM-SetQuotaHeaders
               {{- end }}
               {{- if $monetizationEnabled }}
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
                   Name: AM-SetMonetizationHeaders
               {{- end }}
         - Flows: {}
@@ -392,7 +396,7 @@ ProxyEndpoints:
             TargetEndpoint: openai-custom-sse
         - RouteRule:
             .name: claude-sse
-            Condition: (stream = true) and ((route_target = "claude") or (proxy.pathsuffix MatchesPath "/v1/projects/*/locations/*/publishers/anthropic/models/*"))
+            Condition: (stream = true) and ((route_target = "claude") or (proxy.pathsuffix MatchesPath "/v1/projects/*/locations/*/publishers/anthropic/models/*") or (proxy.pathsuffix MatchesPath "/v1beta1/projects/*/locations/*/publishers/anthropic/models/*"))
             TargetEndpoint: claude-sse
         - RouteRule:
             .name: gemini-native-target-sse
@@ -405,7 +409,7 @@ ProxyEndpoints:
             TargetEndpoint: openai-custom
         - RouteRule:
             .name: claude
-            Condition: route_target = "claude" or proxy.pathsuffix MatchesPath "/v1/projects/*/locations/*/publishers/anthropic/models/*"
+            Condition: route_target = "claude" or proxy.pathsuffix MatchesPath "/v1/projects/*/locations/*/publishers/anthropic/models/*" or proxy.pathsuffix MatchesPath "/v1beta1/projects/*/locations/*/publishers/anthropic/models/*"
             TargetEndpoint: claude
         - RouteRule:
             .name: gemini-native-target
@@ -424,7 +428,7 @@ ProxyEndpoints:
                 -Data:
                   {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
                   - Step:
-                      Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+                      Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
                       Name: RQ-ReleaseConcurrencySlot
                   {{- end }}
                   - Step:
@@ -438,7 +442,7 @@ ProxyEndpoints:
                 -Data:
                   {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
                   - Step:
-                      Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+                      Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
                       Name: RQ-ReleaseConcurrencySlot
                   {{- end }}
                   - Step:
@@ -513,52 +517,54 @@ ProxyEndpoints:
             .name: PostFlow
             Request: {}
             Response:
-              {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
-              - Step:
-                  Condition: {{ if and $secondaryQuotaEnabled $modelArmorEnabled }}'(ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)'{{ else }}'(!(stream = true) or (response.status.code >= 400) or !(response.header.Content-Type =| "text/event-stream")) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)'{{ end }}
-                  Name: RQ-ReleaseConcurrencySlot
-              {{- end }}
               {{- if or (not $.Values.features) (not $.Values.features.circuit_breaker) (ne $.Values.features.circuit_breaker.enabled false) }}
               {{- include "fallback_postflow_steps" . | nindent 14 }}
               {{- end }}
+              {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
               - Step:
-                  Condition: '(response.status.code >= 400) and (propertyset.config.sanitize_upstream_errors = "true") and !(response.header.Content-Type =| "text/event-stream")'
+                  Condition: '(!(stream = true) or (response.status.code >= 400) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)'
+                  Name: RQ-ReleaseConcurrencySlot
+              {{- end }}
+              - Step:
+                  Condition: '(response.status.code >= 400) and (propertyset.config.sanitize_upstream_errors = "true") and !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))'
                   Name: JS-inject-deidentified-finding
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400) and (response_tokens_extracted != "true") and (vertex_predict_embeddings != "true")'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400) and (response_tokens_extracted != "true") and (vertex_predict_embeddings != "true")'
                   Name: EV-ExtractMetadataNonStreamingOpenAI
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
                   Name: JS-calculate-tokens-non-streaming
-              {{- if $modelArmorEnabled }}
-              - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400) and (model_armor_response_enabled != "false") and (response_partial != null) and (response_partial != "")'
-                  Name: SMR-SanitizeModelResponse
-              {{- end }}
               {{- if or $monetizationEnabled $quotasEnabled }}
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '((!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)) or ((judge_total_tokens != null) and (judge_total_tokens != "0") and (judge_tokens_already_counted != "true") and ((response.status.code >= 400) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))))'
                   Name: JS-calculate-monetization-cost
               {{- end }}
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '((!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)) or ((judge_total_tokens != null) and (judge_total_tokens != "0") and (apigee.metrics.policy.DC-CaptureTokenCountsStreaming.timeTaken = null) and ((response.status.code >= 400) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))))'
                   Name: DC-CaptureTokenCountsNonStreaming
               {{- if $quotasEnabled }}
               - Step:
-                  Condition: (!(stream = true)) AND (response.status.code < 400) AND (((usage_total_tokens != null) AND (usage_total_tokens != "0")) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0"))) AND (apiproduct.name != null)
+                  Condition: '(((!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) AND (response.status.code < 400) AND (((usage_total_tokens != null) AND (usage_total_tokens != "0")) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0")))) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0") AND (apigee.metrics.policy.LTQ-CountOnly.timeTaken = null) AND ((response.status.code >= 400) OR !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))))) AND (apiproduct.name != null)'
                   Name: LTQ-CountOnly
               {{- if $secondaryQuotaEnabled }}
               - Step:
-                  Condition: (!(stream = true)) AND (response.status.code < 400) AND (((usage_total_tokens != null) AND (usage_total_tokens != "0")) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0"))) AND (apiproduct.name != null)
+                  Condition: '(((!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) AND (response.status.code < 400) AND (((usage_total_tokens != null) AND (usage_total_tokens != "0")) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0")))) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0") AND (apigee.metrics.policy.LTQ-SecondaryCountOnly.timeTaken = null) AND ((response.status.code >= 400) OR !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))))) AND (apiproduct.name != null)'
                   Name: LTQ-SecondaryCountOnly
               {{- end }}
+              {{- end }}
+              {{- if $modelArmorEnabled }}
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400) and (model_armor_response_enabled != "false") and (response_partial != null) and (response_partial != "")'
+                  Name: SMR-SanitizeModelResponse
+              {{- end }}
+              {{- if $quotasEnabled }}
+              - Step:
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
                   Name: AM-SetQuotaHeaders
               {{- end }}
               {{- if $monetizationEnabled }}
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
                   Name: AM-SetMonetizationHeaders
               {{- end }}
         - Flows: {}
@@ -595,11 +601,11 @@ ProxyEndpoints:
             TargetEndpoint: gemini-openai-compat
   {{- end }}
 
-  {{- if or (not $.Values.endpoints) (not $.Values.endpoints.openai_embeddings) (and $.Values.endpoints.openai_embeddings (ne $.Values.endpoints.openai_embeddings.enabled false)) }}
+  {{- if and $.Values.endpoints $.Values.endpoints.openai_responses (eq (printf "%v" $.Values.endpoints.openai_responses.enabled) "true") }}
   - ProxyEndpoint:
-      .name: {{ if and $.Values.endpoints $.Values.endpoints.openai_embeddings }}{{ $.Values.endpoints.openai_embeddings.name | default "openai-embeddings" }}{{ else }}openai-embeddings{{ end }}
+      .name: {{ $.Values.endpoints.openai_responses.name | default "openai-responses" }}
       -Data:
-        - Description: OpenAI Embeddings API Proxy Endpoint for Vertex AI and BYO Models
+        - Description: OpenAI Responses API Proxy Endpoint (Native Pass-Through)
         - FaultRules:
             {{- if $modelArmorEnabled }}
             - FaultRule:
@@ -607,7 +613,7 @@ ProxyEndpoints:
                 -Data:
                   {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
                   - Step:
-                      Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+                      Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
                       Name: RQ-ReleaseConcurrencySlot
                   {{- end }}
                   - Step:
@@ -621,7 +627,181 @@ ProxyEndpoints:
                 -Data:
                   {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
                   - Step:
-                      Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+                      Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+                      Name: RQ-ReleaseConcurrencySlot
+                  {{- end }}
+                  - Step:
+                      Name: JS-format-rate-limit-error
+                  - Step:
+                      Name: AM-RateLimitError
+                  - Condition: (fault.name = "QuotaViolation") OR (fault.name = "SpikeArrestViolation") OR (fault.name = "PromptTokenLimitViolation") OR (preflight_quota_exceeded = "true") OR (ratelimit.SA-BurstRateLimit.failed = true) OR (ratelimit.Q-ConcurrencyLimit.failed = true) OR (ratelimit.LTQ-EnforceOnly.failed = true) OR (ratelimit.LTQ-SecondaryEnforceOnly.failed = true)
+            {{- include "callout_abort_faultrule" . | nindent 12 }}
+        {{- include "default_fault_rule" . | nindent 8 }}
+
+        - PreFlow:
+            .name: PreFlow
+            Request:
+              {{- if or (not $.Values.features) (not $.Values.features.auth) (and $.Values.features.auth (ne $.Values.features.auth.enabled false)) }}
+              {{- include "auth_preflow_steps" . | nindent 14 }}
+              {{- end }}
+              {{- if $enforceApigeeWallet }}
+              - Step:
+                  Name: MLC-EnforceMonetizationLimits
+              {{- end }}
+              - Step:
+                  Condition: '(proxy.pathsuffix = "") or (proxy.pathsuffix = null)'
+                  Name: AM-NormalizePathSuffix
+              - Step:
+                  Name: OAS-VerifyOpenAI
+              - Step:
+                  Name: JS-extract-vars-openai
+              - Step:
+                  Name: JS-resolve-model-location
+              - Step:
+                  Condition: model_access_denied = "true"
+                  Name: RF-Unauthorized
+              {{- if or (not $.Values.features) (not $.Values.features.circuit_breaker) (ne $.Values.features.circuit_breaker.enabled false) }}
+              {{- include "circuit_breaker_preflow_steps" . | nindent 14 }}
+              {{- end }}
+              {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.burst $.Values.features.rate_limits.burst.enabled) $.Values.features.rate_limits.enabled) }}
+              - Step:
+                  Name: SA-BurstRateLimit
+              {{- end }}
+              {{- if $promptTokenLimitEnabled }}
+              - Step:
+                  Condition: (extracted_prompt != null) and (extracted_prompt != "")
+                  Name: PTL-PromptTokenLimit
+              {{- end }}
+              {{- if $quotasEnabled }}
+              - Step:
+                  Condition: '(apiproduct.name != null) and (zero_primary_quota != "true")'
+                  Name: LTQ-EnforceOnly
+              {{- if $secondaryQuotaEnabled }}
+              - Step:
+                  Condition: '(apiproduct.name != null) and (zero_primary_quota != "true") and (zero_secondary_quota != "true")'
+                  Name: LTQ-SecondaryEnforceOnly
+              {{- end }}
+              - Step:
+                  Condition: '(apiproduct.name != null) and ((zero_primary_quota = "true"){{ if $secondaryQuotaEnabled }} or (zero_secondary_quota = "true"){{ end }} or ((propertyset.config.preflight_prompt_guard = "true") and (prompt_char_len != null) and (prompt_char_len != "0")))'
+                  Name: JS-resolve-model-location
+              {{- end }}
+              {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
+              - Step:
+                  Name: Q-ConcurrencyLimit
+              {{- end }}
+              {{- if $modelArmorEnabled }}
+              - Step:
+                  Condition: (model_armor_request_enabled != "false") and (extracted_prompt != null) and (extracted_prompt != "")
+                  Name: SUP-SanitizeUserPrompt
+              {{- end }}
+              {{- if $llmJudgeEnabled }}
+              {{- include "judge_post_guardrail_steps" . | nindent 14 }}
+              {{- end }}
+            Response: {}
+        - PostFlow:
+            .name: PostFlow
+            Request: {}
+            Response:
+              {{- if or (not $.Values.features) (not $.Values.features.circuit_breaker) (ne $.Values.features.circuit_breaker.enabled false) }}
+              {{- include "fallback_postflow_steps" . | nindent 14 }}
+              {{- end }}
+              {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
+              - Step:
+                  Condition: '(!(stream = true) or (response.status.code >= 400) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)'
+                  Name: RQ-ReleaseConcurrencySlot
+              {{- end }}
+              - Step:
+                  Condition: '(response.status.code >= 400) and (propertyset.config.sanitize_upstream_errors = "true") and !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))'
+                  Name: JS-inject-deidentified-finding
+              - Step:
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
+                  Name: JS-calculate-tokens-non-streaming
+              {{- if or $monetizationEnabled $quotasEnabled }}
+              - Step:
+                  Condition: '((!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)) or ((judge_total_tokens != null) and (judge_total_tokens != "0") and (judge_tokens_already_counted != "true") and ((response.status.code >= 400) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))))'
+                  Name: JS-calculate-monetization-cost
+              {{- end }}
+              - Step:
+                  Condition: '((!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)) or ((judge_total_tokens != null) and (judge_total_tokens != "0") and (apigee.metrics.policy.DC-CaptureTokenCountsStreaming.timeTaken = null) and ((response.status.code >= 400) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))))'
+                  Name: DC-CaptureTokenCountsNonStreaming
+              {{- if $quotasEnabled }}
+              - Step:
+                  Condition: '(((!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) AND (response.status.code < 400) AND (((usage_total_tokens != null) AND (usage_total_tokens != "0")) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0")))) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0") AND (apigee.metrics.policy.LTQ-CountOnly.timeTaken = null) AND ((response.status.code >= 400) OR !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))))) AND (apiproduct.name != null)'
+                  Name: LTQ-CountOnly
+              {{- if $secondaryQuotaEnabled }}
+              - Step:
+                  Condition: '(((!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) AND (response.status.code < 400) AND (((usage_total_tokens != null) AND (usage_total_tokens != "0")) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0")))) OR ((judge_total_tokens != null) AND (judge_total_tokens != "0") AND (apigee.metrics.policy.LTQ-SecondaryCountOnly.timeTaken = null) AND ((response.status.code >= 400) OR !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))))) AND (apiproduct.name != null)'
+                  Name: LTQ-SecondaryCountOnly
+              {{- end }}
+              {{- end }}
+              {{- if $modelArmorEnabled }}
+              - Step:
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400) and (model_armor_response_enabled != "false") and (response_partial != null) and (response_partial != "")'
+                  Name: SMR-SanitizeModelResponse
+              {{- end }}
+              {{- if $quotasEnabled }}
+              - Step:
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
+                  Name: AM-SetQuotaHeaders
+              {{- end }}
+              {{- if $monetizationEnabled }}
+              - Step:
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
+                  Name: AM-SetMonetizationHeaders
+              {{- end }}
+        - Flows: {}
+        - HTTPProxyConnection:
+            BasePath: {{ $.Values.endpoints.openai_responses.base_path | default "/v1/responses" }}
+            Properties:
+              - Property:
+                  .name: api.timeout
+                  -Data: 300000
+        {{- if $dedicatedSseTargets }}
+        - RouteRule:
+            .name: openai-custom-sse
+            Condition: (stream = true) and (route_target = "openai-custom")
+            TargetEndpoint: openai-custom-sse
+        - RouteRule:
+            .name: gemini-openai-compat-sse
+            Condition: stream = true
+            TargetEndpoint: gemini-openai-compat-sse
+        {{- end }}
+        - RouteRule:
+            .name: openai-custom
+            Condition: route_target = "openai-custom"
+            TargetEndpoint: openai-custom
+        - RouteRule:
+            .name: gemini-openai-compat
+            TargetEndpoint: gemini-openai-compat
+  {{- end }}
+
+  {{- if or (not $.Values.endpoints) (not $.Values.endpoints.openai_embeddings) (and $.Values.endpoints.openai_embeddings (ne $.Values.endpoints.openai_embeddings.enabled false)) }}
+  - ProxyEndpoint:
+      .name: {{ if and $.Values.endpoints $.Values.endpoints.openai_embeddings }}{{ $.Values.endpoints.openai_embeddings.name | default "openai-embeddings" }}{{ else }}openai-embeddings{{ end }}
+      -Data:
+        - Description: OpenAI Embeddings API Proxy Endpoint for Vertex AI and BYO Models
+        - FaultRules:
+            {{- if $modelArmorEnabled }}
+            - FaultRule:
+                .name: sanitize
+                -Data:
+                  {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
+                  - Step:
+                      Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+                      Name: RQ-ReleaseConcurrencySlot
+                  {{- end }}
+                  - Step:
+                      Name: JS-inject-deidentified-finding
+                  - Step:
+                      Name: AM-CustomError
+                  - Condition: (SanitizeUserPrompt.SUP-SanitizeUserPrompt.filterMatchState = "MATCH_FOUND") OR (SanitizeModelResponse.SMR-SanitizeModelResponse.filterMatchState = "MATCH_FOUND") OR (SanitizeModelResponse.SMR-SanitizeModelResponse.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND") OR (SanitizeUserPrompt.SUP-SanitizeUserPrompt.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND")
+            {{- end }}
+            - FaultRule:
+                .name: rate-limit
+                -Data:
+                  {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
+                  - Step:
+                      Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
                       Name: RQ-ReleaseConcurrencySlot
                   {{- end }}
                   - Step:
@@ -693,47 +873,54 @@ ProxyEndpoints:
             .name: PostFlow
             Request: {}
             Response:
-              {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
-              - Step:
-                  Condition: {{ if and $secondaryQuotaEnabled $modelArmorEnabled }}'(ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)'{{ else }}'(!(stream = true) or (response.status.code >= 400) or !(response.header.Content-Type =| "text/event-stream")) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)'{{ end }}
-                  Name: RQ-ReleaseConcurrencySlot
-              {{- end }}
               {{- if or (not $.Values.features) (not $.Values.features.circuit_breaker) (ne $.Values.features.circuit_breaker.enabled false) }}
               {{- include "fallback_postflow_steps" . | nindent 14 }}
               {{- end }}
+              {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
               - Step:
-                  Condition: '(response.status.code >= 400) and (propertyset.config.sanitize_upstream_errors = "true") and !(response.header.Content-Type =| "text/event-stream")'
+                  Condition: '(!(stream = true) or (response.status.code >= 400) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)'
+                  Name: RQ-ReleaseConcurrencySlot
+              {{- end }}
+              - Step:
+                  Condition: '(response.status.code >= 400) and (propertyset.config.sanitize_upstream_errors = "true") and !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))'
                   Name: JS-inject-deidentified-finding
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400) and (response_tokens_extracted != "true") and (vertex_predict_embeddings != "true")'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400) and (response_tokens_extracted != "true") and (vertex_predict_embeddings != "true")'
                   Name: EV-ExtractMetadataNonStreamingOpenAI
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
                   Name: JS-calculate-tokens-non-streaming
               {{- if or $monetizationEnabled $quotasEnabled }}
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
                   Name: JS-calculate-monetization-cost
               {{- end }}
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
                   Name: DC-CaptureTokenCountsNonStreaming
               {{- if $quotasEnabled }}
               - Step:
-                  Condition: (!(stream = true)) AND (response.status.code < 400) AND (usage_total_tokens != null) AND (usage_total_tokens != "0") AND (apiproduct.name != null)
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) AND (response.status.code < 400) AND (usage_total_tokens != null) AND (usage_total_tokens != "0") AND (apiproduct.name != null)'
                   Name: LTQ-CountOnly
               {{- if $secondaryQuotaEnabled }}
               - Step:
-                  Condition: (!(stream = true)) AND (response.status.code < 400) AND (usage_total_tokens != null) AND (usage_total_tokens != "0") AND (apiproduct.name != null)
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) AND (response.status.code < 400) AND (usage_total_tokens != null) AND (usage_total_tokens != "0") AND (apiproduct.name != null)'
                   Name: LTQ-SecondaryCountOnly
               {{- end }}
+              {{- end }}
+              {{- if $modelArmorEnabled }}
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400) and (model_armor_response_enabled != "false") and (response_partial != null) and (response_partial != "")'
+                  Name: SMR-SanitizeModelResponse
+              {{- end }}
+              {{- if $quotasEnabled }}
+              - Step:
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
                   Name: AM-SetQuotaHeaders
               {{- end }}
               {{- if $monetizationEnabled }}
               - Step:
-                  Condition: '!(stream = true) and (response.status.code < 400)'
+                  Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
                   Name: AM-SetMonetizationHeaders
               {{- end }}
         - Flows: {}
@@ -785,16 +972,20 @@ ProxyEndpoints:
             Condition: (request.verb = "GET") AND ((proxy.pathsuffix = "") OR (proxy.pathsuffix = "/"))
             Request: {}
             Response:
-              Step:
-                Name: JS-models-endpoint
+              - Step:
+                  Name: AM-InitModelsResponse
+              - Step:
+                  Name: JS-models-endpoint
         - Flow:
             .name: retrieveModel
             Description: Retrieve model details
             Condition: request.verb = "GET"
             Request: {}
             Response:
-              Step:
-                Name: JS-models-endpoint
+              - Step:
+                  Name: AM-InitModelsResponse
+              - Step:
+                  Name: JS-models-endpoint
         - Flow:
             .name: unsupportedModelsMethod
             Description: Reject unsupported HTTP methods before loopback no-target
@@ -823,7 +1014,7 @@ TargetEndpoints:
             -Data:
               {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
               - Step:
-                  Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+                  Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
                   Name: RQ-ReleaseConcurrencySlot
               {{- end }}
               - Step:
@@ -843,6 +1034,9 @@ TargetEndpoints:
               Name: AM-DisablePathSuffixCopy
           - Step:
               Name: JS-inject-anthropic-version
+          - Step:
+              Condition: (gateway_target_url != null) and (gateway_target_url != "")
+              Name: AM-ApplyTargetUrl
         Response: {}
       PostFlow:
         .name: PostFlow
@@ -850,7 +1044,7 @@ TargetEndpoints:
         {{- if $includePostFlow }}
         Response:
           - Step:
-              Condition: '!(stream = true) and (response.status.code < 400) and request_format = "openai"'
+              Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400) and request_format = "openai"'
               Name: JS-anthropic-to-openai-resp
         {{- else }}
         Response: {}
@@ -864,11 +1058,6 @@ TargetEndpoints:
         Response:
           - Step:
               Name: JS-combine-resp
-          {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) (not (and $secondaryQuotaEnabled $modelArmorEnabled)) }}
-          - Step:
-              Condition: (release_concurrency_slot = "true") and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
-              Name: RQ-ReleaseConcurrencySlot
-          {{- end }}
           - Step:
               Condition: usage_total_tokens != null
               Name: DC-CaptureTokenCountsStreaming
@@ -925,7 +1114,7 @@ TargetEndpoints:
             -Data:
               {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
               - Step:
-                  Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+                  Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
                   Name: RQ-ReleaseConcurrencySlot
               {{- end }}
               - Step:
@@ -943,8 +1132,11 @@ TargetEndpoints:
           - Step:
               Name: AM-SanitizeGeminiNativeTarget
           - Step:
-              Condition: gemini_native_target_url != null
+              Condition: (gemini_native_target_url != null) or (request_format = "claude")
               Name: JS-anthropic-to-gemini
+          - Step:
+              Condition: (gateway_target_url != null) and (gateway_target_url != "")
+              Name: AM-ApplyTargetUrl
         Response: {}
       PostFlow:
         .name: PostFlow
@@ -958,11 +1150,6 @@ TargetEndpoints:
         Response:
           - Step:
               Name: JS-combine-resp
-          {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) (not (and $secondaryQuotaEnabled $modelArmorEnabled)) }}
-          - Step:
-              Condition: (release_concurrency_slot = "true") and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
-              Name: RQ-ReleaseConcurrencySlot
-          {{- end }}
           - Step:
               Condition: usage_total_tokens != null
               Name: DC-CaptureTokenCountsStreaming
@@ -1020,7 +1207,7 @@ TargetEndpoints:
             -Data:
               {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
               - Step:
-                  Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+                  Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
                   Name: RQ-ReleaseConcurrencySlot
               {{- end }}
               - Step:
@@ -1039,6 +1226,9 @@ TargetEndpoints:
               Name: AM-DisablePathSuffixCopy
           - Step:
               Name: JS-restore-model-openai
+          - Step:
+              Condition: (gateway_target_url != null) and (gateway_target_url != "")
+              Name: AM-ApplyTargetUrl
         Response: {}
       PostFlow:
         .name: PostFlow
@@ -1046,7 +1236,7 @@ TargetEndpoints:
         {{- if $includePostFlow }}
         Response:
           - Step:
-              Condition: '!(stream = true) and (response.status.code < 400) and (request_format != "openai")'
+              Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400) and (request_format = "claude")'
               Name: JS-gemini-to-anthropic-resp
         {{- else }}
         Response: {}
@@ -1059,11 +1249,6 @@ TargetEndpoints:
         Response:
           - Step:
               Name: JS-combine-resp
-          {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) (not (and $secondaryQuotaEnabled $modelArmorEnabled)) }}
-          - Step:
-              Condition: (release_concurrency_slot = "true") and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
-              Name: RQ-ReleaseConcurrencySlot
-          {{- end }}
           - Step:
               Condition: usage_total_tokens != null
               Name: DC-CaptureTokenCountsStreaming
@@ -1121,7 +1306,7 @@ TargetEndpoints:
             -Data:
               {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
               - Step:
-                  Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+                  Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
                   Name: RQ-ReleaseConcurrencySlot
               {{- end }}
               - Step:
@@ -1139,14 +1324,17 @@ TargetEndpoints:
           - Step:
               Name: AM-DisablePathSuffixCopy
           - Step:
-              Condition: model_format = "openai"
+              Condition: '(model_format = "openai") or (upstream_protocol = "responses_native")'
               Name: JS-restore-model-openai
           - Step:
-              Condition: model_format = "anthropic"
+              Condition: '(model_format = "anthropic") and (upstream_protocol != "responses_native")'
               Name: JS-inject-anthropic-version
           - Step:
-              Condition: (model_format = "gemini") and (request_format != "gemini")
+              Condition: '(model_format = "gemini") and (upstream_protocol != "responses_native")'
               Name: JS-anthropic-to-gemini
+          - Step:
+              Condition: (gateway_target_url != null) and (gateway_target_url != "")
+              Name: AM-ApplyTargetUrl
         Response: {}
       PostFlow:
         .name: PostFlow
@@ -1154,10 +1342,10 @@ TargetEndpoints:
         {{- if $includePostFlow }}
         Response:
           - Step:
-              Condition: '!(stream = true) and (response.status.code < 400) and (model_format != "anthropic") and (request_format != "openai") and (request_format != "gemini")'
+              Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400) and (model_format != "anthropic") and (request_format = "claude")'
               Name: JS-gemini-to-anthropic-resp
           - Step:
-              Condition: '!(stream = true) and (response.status.code < 400) and ((model_format = "anthropic") or (model_format = "gemini")) and (request_format = "openai")'
+              Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400) and ((model_format = "anthropic") or (model_format = "gemini")) and (request_format = "openai")'
               Name: JS-anthropic-to-openai-resp
         {{- else }}
         Response: {}
@@ -1170,11 +1358,6 @@ TargetEndpoints:
         Response:
           - Step:
               Name: JS-combine-resp
-          {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) (not (and $secondaryQuotaEnabled $modelArmorEnabled)) }}
-          - Step:
-              Condition: (release_concurrency_slot = "true") and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
-              Name: RQ-ReleaseConcurrencySlot
-          {{- end }}
           - Step:
               Condition: usage_total_tokens != null
               Name: DC-CaptureTokenCountsStreaming
@@ -1228,7 +1411,7 @@ TargetEndpoints:
             -Data:
               {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
               - Step:
-                  Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+                  Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
                   Name: RQ-ReleaseConcurrencySlot
               {{- end }}
               - Step:
@@ -1250,12 +1433,15 @@ TargetEndpoints:
       PostFlow:
         .name: PostFlow
         Request:
-          Step:
-            Name: JS-anthropic-to-gemini
+          - Step:
+              Name: JS-anthropic-to-gemini
+          - Step:
+              Condition: (gateway_target_url != null) and (gateway_target_url != "")
+              Name: AM-ApplyTargetUrl
         {{- if $includePostFlow }}
         Response:
           Step:
-            Condition: '!(stream = true) and (response.status.code < 400)'
+            Condition: '(!(stream = true) or !((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\s*text/event-stream(\s*;.*)?$")))) and (response.status.code < 400)'
             Name: JS-gemini-to-anthropic-resp
         {{- else }}
         Response: {}
@@ -1268,11 +1454,6 @@ TargetEndpoints:
         Response:
           - Step:
               Name: JS-combine-resp
-          {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) (not (and $secondaryQuotaEnabled $modelArmorEnabled)) }}
-          - Step:
-              Condition: (release_concurrency_slot = "true") and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
-              Name: RQ-ReleaseConcurrencySlot
-          {{- end }}
           - Step:
               Condition: usage_total_tokens != null
               Name: DC-CaptureTokenCountsStreaming

@@ -1,5 +1,5 @@
 {{/*
-Copyright 2027 Google LLC
+Copyright 2026 Google LLC
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -27,7 +27,7 @@ ServiceCallout:
       Headers:
         Header:
           .name: Authorization
-          -Data: 'Bearer {auth_bearer_token}'
+          -Data: 'Bearer {private.auth_bearer_token}'
       Verb: GET
   Response: agentTokenVerifyResponse
   HTTPTargetConnection:

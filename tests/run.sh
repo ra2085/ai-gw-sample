@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright 2027 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -239,6 +239,10 @@ case "$COMMAND" in
 
     openai-compat)
         "$SCRIPT_DIR/probes/test_openai_compat.sh" "$@"
+        ;;
+
+    openai-responses)
+        "$SCRIPT_DIR/probes/test_openai_responses.sh" "$@"
         ;;
 
     judge)

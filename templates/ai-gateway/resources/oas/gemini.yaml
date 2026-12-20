@@ -1,4 +1,4 @@
-# Copyright 2027 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -18,7 +18,7 @@ info:
   description: Native Gemini and Gemini Enterprise Agent Platform Anthropic Claude API format endpoints for AI Gateway.
   version: 1.0.0
 servers:
-  - url: https://workshop.iloveapi.management
+  - url: https://ai-gateway.example.com
 security:
   - ApiKeyAuth: []
   - GoogleApiKeyAuth: []
@@ -55,16 +55,6 @@ paths:
           schema:
             type: string
             enum: [sse, json]
-        - name: key
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: apikey
-          in: query
-          required: false
-          schema:
-            type: string
       requestBody:
         required: true
         content:
@@ -113,16 +103,6 @@ paths:
           schema:
             type: string
             enum: [sse, json]
-        - name: key
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: apikey
-          in: query
-          required: false
-          schema:
-            type: string
       requestBody:
         required: true
         content:
@@ -171,16 +151,6 @@ paths:
           schema:
             type: string
             enum: [sse, json]
-        - name: key
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: apikey
-          in: query
-          required: false
-          schema:
-            type: string
       requestBody:
         required: true
         content:
@@ -229,16 +199,6 @@ paths:
           schema:
             type: string
             enum: [sse, json]
-        - name: key
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: apikey
-          in: query
-          required: false
-          schema:
-            type: string
       requestBody:
         required: true
         content:
@@ -287,16 +247,6 @@ paths:
           schema:
             type: string
             enum: [sse, json]
-        - name: key
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: apikey
-          in: query
-          required: false
-          schema:
-            type: string
       requestBody:
         required: true
         content:
@@ -345,16 +295,6 @@ paths:
           schema:
             type: string
             enum: [sse, json]
-        - name: key
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: apikey
-          in: query
-          required: false
-          schema:
-            type: string
       requestBody:
         required: true
         content:
@@ -403,16 +343,6 @@ paths:
           schema:
             type: string
             enum: [sse, json]
-        - name: key
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: apikey
-          in: query
-          required: false
-          schema:
-            type: string
       requestBody:
         required: true
         content:
@@ -461,16 +391,6 @@ paths:
           schema:
             type: string
             enum: [sse, json]
-        - name: key
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: apikey
-          in: query
-          required: false
-          schema:
-            type: string
       requestBody:
         required: true
         content:
@@ -519,16 +439,6 @@ paths:
           schema:
             type: string
             enum: [sse, json]
-        - name: key
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: apikey
-          in: query
-          required: false
-          schema:
-            type: string
       requestBody:
         required: true
         content:
@@ -571,16 +481,6 @@ paths:
           schema:
             type: string
             enum: [sse, json]
-        - name: key
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: apikey
-          in: query
-          required: false
-          schema:
-            type: string
       requestBody:
         required: true
         content:
@@ -622,16 +522,6 @@ paths:
           schema:
             type: string
             enum: [sse, json]
-        - name: key
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: apikey
-          in: query
-          required: false
-          schema:
-            type: string
       requestBody:
         required: true
         content:
@@ -669,16 +559,6 @@ paths:
           schema:
             type: string
             enum: [sse, json]
-        - name: key
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: apikey
-          in: query
-          required: false
-          schema:
-            type: string
       requestBody:
         required: true
         content:
@@ -716,16 +596,6 @@ paths:
           schema:
             type: string
             enum: [sse, json]
-        - name: key
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: apikey
-          in: query
-          required: false
-          schema:
-            type: string
       requestBody:
         required: true
         content:
@@ -763,16 +633,6 @@ paths:
           schema:
             type: string
             enum: [sse, json]
-        - name: key
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: apikey
-          in: query
-          required: false
-          schema:
-            type: string
       requestBody:
         required: true
         content:
@@ -835,9 +695,27 @@ components:
         generationConfig:
           type: object
           additionalProperties: true
+          properties:
+            candidateCount:
+              type: integer
+              minimum: 1
+              maximum: 8
+            candidate_count:
+              type: integer
+              minimum: 1
+              maximum: 8
         generation_config:
           type: object
           additionalProperties: true
+          properties:
+            candidateCount:
+              type: integer
+              minimum: 1
+              maximum: 8
+            candidate_count:
+              type: integer
+              minimum: 1
+              maximum: 8
         safetySettings:
           type: array
           items:

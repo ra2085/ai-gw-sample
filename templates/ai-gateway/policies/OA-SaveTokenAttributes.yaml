@@ -1,5 +1,5 @@
 {{/*
-Copyright 2027 Google LLC
+Copyright 2026 Google LLC
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,7 +19,7 @@ SetOAuthV2Info:
   .name: OA-SaveTokenAttributes
   DisplayName: OA-SaveTokenAttributes
   AccessToken:
-    .ref: auth_bearer_token
+    .ref: private.auth_bearer_token
   Attributes:
     - Attribute:
         .name: user_id

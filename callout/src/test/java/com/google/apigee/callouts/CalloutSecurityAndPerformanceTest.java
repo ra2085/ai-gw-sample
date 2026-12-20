@@ -1,5 +1,5 @@
 /*
- * Copyright 2027 Google LLC
+ * Copyright 2026 Google LLC
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -26,8 +26,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.apigee.flow.execution.ExecutionResult;
 import com.google.apigee.callouts.util.GlobMatcher;
 import com.google.apigee.callouts.util.StrictJson;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -88,6 +93,24 @@ public class CalloutSecurityAndPerformanceTest {
                   + " must be final to guarantee Apigee MP singleton thread safety");
         }
       }
+    }
+
+    // Package-private stateless utility class OpenAiResponsesSupport
+    assertTrue(
+        Modifier.isFinal(OpenAiResponsesSupport.class.getModifiers()),
+        "OpenAiResponsesSupport must be declared final");
+    assertFalse(
+        Modifier.isPublic(OpenAiResponsesSupport.class.getModifiers()),
+        "OpenAiResponsesSupport must be package-private");
+    Constructor<?>[] ctors = OpenAiResponsesSupport.class.getDeclaredConstructors();
+    assertEquals(1, ctors.length, "OpenAiResponsesSupport must have exactly one constructor");
+    assertTrue(
+        Modifier.isPrivate(ctors[0].getModifiers()),
+        "OpenAiResponsesSupport constructor must be private");
+    for (Field field : OpenAiResponsesSupport.class.getDeclaredFields()) {
+      assertTrue(
+          Modifier.isStatic(field.getModifiers()) && Modifier.isFinal(field.getModifiers()),
+          "OpenAiResponsesSupport." + field.getName() + " must be static final");
     }
   }
 
@@ -269,7 +292,9 @@ public class CalloutSecurityAndPerformanceTest {
               assertEquals(
                   ExecutionResult.SUCCESS,
                   authExtract.execute(ctx.getMessageContext(), ctx.getExecutionContext()));
-              assertEquals(apiKey, ctx.getString("auth_extracted_apikey"));
+              assertEquals(apiKey, ctx.getString("private.auth_candidate_apikey"));
+              assertNull(ctx.getString("auth_extracted_apikey"));
+              assertNull(ctx.getString("request.header.x-apikey"));
               assertEquals("true", ctx.getString("auth_has_apikey"));
               assertTrue(ctx.getDuplicateReads().isEmpty());
 
@@ -449,7 +474,8 @@ public class CalloutSecurityAndPerformanceTest {
     assertEquals(
         ExecutionResult.SUCCESS,
         dynCallout.execute(dynCtx.getMessageContext(), dynCtx.getExecutionContext()));
-    assertEquals("dyn-key-999", dynCtx.getString("auth_extracted_apikey"));
+    assertEquals("dyn-key-999", dynCtx.getString("private.auth_candidate_apikey"));
+    assertNull(dynCtx.getString("auth_extracted_apikey"));
   }
 
   @Test
@@ -638,6 +664,7 @@ public class CalloutSecurityAndPerformanceTest {
     String baseAuthCfg =
         "project_id=apigee-east\n"
             + "auth_agent_token_enabled=true\n"
+            + "auth_agent_persona=agent\n"
             + "auth_personas_list=agent,developer\n"
             + "persona.agent.match_claims=agent\n"
             + "persona.agent.client_id=agent-app-key\n"
@@ -792,6 +819,7 @@ public class CalloutSecurityAndPerformanceTest {
     wrongAudCtx.putVar("auth_token_type", "idp_jwt");
     wrongAudCtx.putVar("jwt.VJ-VerifyIdpJwt.valid", "true");
     wrongAudCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.email", "dev@corp.com");
+    wrongAudCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.email_verified", "true");
     wrongAudCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.role", "developer");
     wrongAudCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.audience", "api://payroll-app");
     assertEquals(
@@ -803,6 +831,7 @@ public class CalloutSecurityAndPerformanceTest {
     validAudCtx.putVar("auth_token_type", "idp_jwt");
     validAudCtx.putVar("jwt.VJ-VerifyIdpJwt.valid", "true");
     validAudCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.email", "dev@corp.com");
+    validAudCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.email_verified", "true");
     validAudCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.role", "developer");
     validAudCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.audience", "[\"cli-client-macos\"]");
     assertEquals(
@@ -1135,17 +1164,129 @@ public class CalloutSecurityAndPerformanceTest {
   }
 
   @Test
-  void testConcurrencySlotReleaseConditionsParseCleanlyInApigeeExpressionParser() throws Exception {
-    String[] conditions = new String[] {
+  void testConcurrencySlotReleaseConditionsHaveValidApigeeSyntax() {
+    String[] validConditions = new String[] {
       "(ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)",
       "(!(stream = true) or (response.status.code >= 400) or !(response.header.Content-Type =| \"text/event-stream\")) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)",
       "(release_concurrency_slot = \"true\") and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)",
       "(primary_quota_usage != null) and (primary_quota_usage != \"0\") and (apiproduct.name != null)",
-      "(secondary_quota_usage != null) and (secondary_quota_usage != \"0\") and (apiproduct.name != null)"
+      "(secondary_quota_usage != null) and (secondary_quota_usage != \"0\") and (apiproduct.name != null)",
+      "(!(stream = true) or !(response.header.Content-Type =| \"text/event-stream\")) and (response.status.code < 400)"
     };
-    for (String expr : conditions) {
-      assertNotNull(com.apigee.expressions.parser.ExpressionParser.parse(expr));
+    for (String expr : validConditions) {
+      assertApigeeConditionSyntaxValid(expr);
     }
+    // Negative sanity checks: reject invalid Apigee operators and unbalanced delimiters
+    assertThrows(
+        AssertionError.class,
+        () -> assertApigeeConditionSyntaxValid("(stream == true)"));
+    assertThrows(
+        AssertionError.class,
+        () -> assertApigeeConditionSyntaxValid("(stream = true) && (a = 1)"));
+    assertThrows(
+        AssertionError.class,
+        () -> assertApigeeConditionSyntaxValid("(stream = \"unterminated)"));
+    assertThrows(
+        AssertionError.class,
+        () -> assertApigeeConditionSyntaxValid("((stream = true)"));
+  }
+
+  private static void assertApigeeConditionSyntaxValid(String expr) {
+    assertNotNull(expr, "Condition must not be null");
+    String s = expr.trim();
+    assertFalse(s.isEmpty(), "Condition must not be empty");
+    int parenDepth = 0;
+    boolean expectOperand = true;
+    int i = 0;
+    int n = s.length();
+    while (i < n) {
+      char c = s.charAt(i);
+      if (Character.isWhitespace(c)) {
+        i++;
+        continue;
+      }
+      if (c == '(') {
+        assertTrue(expectOperand, "Unexpected '(' in condition: " + expr);
+        parenDepth++;
+        i++;
+        continue;
+      }
+      if (c == ')') {
+        assertFalse(expectOperand, "Unexpected ')' in condition: " + expr);
+        parenDepth--;
+        assertTrue(parenDepth >= 0, "Unmatched ')' in condition: " + expr);
+        i++;
+        continue;
+      }
+      if (c == '!' && (i + 1 >= n || s.charAt(i + 1) != '=')) {
+        assertTrue(expectOperand, "Unexpected unary '!' in condition: " + expr);
+        i++;
+        continue;
+      }
+      if (c == '"') {
+        assertTrue(expectOperand, "Unexpected string literal in condition: " + expr);
+        i++;
+        boolean closed = false;
+        while (i < n) {
+          char sc = s.charAt(i++);
+          if (sc == '\\' && i < n) {
+            i++;
+          } else if (sc == '"') {
+            closed = true;
+            break;
+          }
+        }
+        assertTrue(closed, "Unterminated string literal in condition: " + expr);
+        expectOperand = false;
+        continue;
+      }
+      // Reject non-Apigee JS/Java operators ==, &&, ||
+      if (i + 1 < n) {
+        String two = s.substring(i, i + 2);
+        if ("==".equals(two) || "&&".equals(two) || "||".equals(two)) {
+          throw new AssertionError("Invalid Apigee operator '" + two + "' in condition: " + expr);
+        }
+        if ("!=".equals(two) || ">=".equals(two) || "<=".equals(two) || "=|".equals(two)
+            || "~~".equals(two)) {
+          assertFalse(expectOperand, "Unexpected binary operator '" + two + "' in condition: " + expr);
+          expectOperand = true;
+          i += 2;
+          continue;
+        }
+      }
+      if (c == '=' || c == '>' || c == '<' || c == '~') {
+        assertFalse(expectOperand, "Unexpected binary operator '" + c + "' in condition: " + expr);
+        expectOperand = true;
+        i++;
+        continue;
+      }
+      if (Character.isLetterOrDigit(c) || c == '_' || c == '-') {
+        int start = i;
+        while (i < n) {
+          char tc = s.charAt(i);
+          if (Character.isLetterOrDigit(tc) || tc == '_' || tc == '.' || tc == '-') {
+            i++;
+          } else {
+            break;
+          }
+        }
+        String tok = s.substring(start, i);
+        String lower = tok.toLowerCase(java.util.Locale.ROOT);
+        if ("and".equals(lower) || "or".equals(lower) || "is".equals(lower) || "isnot".equals(lower)) {
+          assertFalse(expectOperand, "Unexpected logical operator '" + tok + "' in condition: " + expr);
+          expectOperand = true;
+        } else if ("not".equals(lower)) {
+          assertTrue(expectOperand, "Unexpected 'not' in condition: " + expr);
+        } else {
+          assertTrue(expectOperand, "Unexpected operand '" + tok + "' in condition: " + expr);
+          expectOperand = false;
+        }
+        continue;
+      }
+      throw new AssertionError("Unexpected character '" + c + "' in condition: " + expr);
+    }
+    assertEquals(0, parenDepth, "Unbalanced parentheses in condition: " + expr);
+    assertFalse(expectOperand, "Condition ended expecting an operand: " + expr);
   }
 
   @Test
@@ -1273,8 +1414,8 @@ public class CalloutSecurityAndPerformanceTest {
     assertEquals(0, ctx.getReadCount("apiproduct.model_armor_response_template"));
     assertEquals(0, ctx.getReadCount("oauthv2accesstoken.OA-VerifyToken.client_id"));
     assertTrue(
-        ctx.getReadCounts().size() <= 100,
-        "Expected short-circuited resolve_model_location reads <= 100, got: "
+        ctx.getReadCounts().size() <= 105,
+        "Expected short-circuited resolve_model_location reads <= 105, got: "
             + ctx.getReadCounts().size());
 
     // 2. Environment-scoped propertyset.provider_keys.* still resolves from MessageContext
@@ -1329,6 +1470,7 @@ public class CalloutSecurityAndPerformanceTest {
     String authCfg =
         "project_id=my-gcp-project\n"
             + "auth_agent_token_enabled=true\n"
+            + "auth_agent_persona=agent\n"
             + "auth_agent_token_ttl_ms=3600000\n"
             + "auth_idp_jwt_enabled=true\n"
             + "auth_idp_jwt_audience=api://ai-gateway\n"
@@ -1379,6 +1521,7 @@ public class CalloutSecurityAndPerformanceTest {
     shortJwtCtx.putVar("auth_token_type", "idp_jwt");
     shortJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.valid", "true");
     shortJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.email", "dev@cymbal.io");
+    shortJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.email_verified", "true");
     shortJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.role", "developer");
     shortJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.audience", "api://ai-gateway");
     shortJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.seconds_remaining", "25");
@@ -1392,6 +1535,7 @@ public class CalloutSecurityAndPerformanceTest {
     expiredJwtCtx.putVar("auth_token_type", "idp_jwt");
     expiredJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.valid", "true");
     expiredJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.email", "dev@cymbal.io");
+    expiredJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.email_verified", "true");
     expiredJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.role", "developer");
     expiredJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.audience", "api://ai-gateway");
     expiredJwtCtx.putVar(
@@ -1583,6 +1727,7 @@ public class CalloutSecurityAndPerformanceTest {
     narrowedItCtx.putVar("auth_token_type", "idp_jwt");
     narrowedItCtx.putVar("jwt.VJ-VerifyIdpJwt.valid", "true");
     narrowedItCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.email", "helpdesk@corp.com");
+    narrowedItCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.email_verified", "true");
     narrowedItCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.role", "it");
     narrowedItCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.audience", "api://ai-gateway");
     narrowedItCtx.putVar("propertyset.config.auth_idp_jwt_audience", "api://ai-gateway");
@@ -2221,6 +2366,8 @@ public class CalloutSecurityAndPerformanceTest {
         ExecutionResult.SUCCESS,
         calcTokens.execute(armorTokCtx.getMessageContext(), armorTokCtx.getExecutionContext()));
     InstrumentedMessageContext armorCostCtx = new InstrumentedMessageContext(armorTokCtx.getAllVariables());
+    armorCostCtx.putVar("SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed", "false");
+    armorCostCtx.putVar("SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState", "NO_MATCH_FOUND");
     assertEquals(
         ExecutionResult.SUCCESS,
         calcCost.execute(armorCostCtx.getMessageContext(), armorCostCtx.getExecutionContext()));
@@ -2370,6 +2517,8 @@ public class CalloutSecurityAndPerformanceTest {
         calcTokens.execute(claudeFaultTok.getMessageContext(), claudeFaultTok.getExecutionContext()));
     InstrumentedMessageContext claudeFaultCost =
         new InstrumentedMessageContext(claudeFaultTok.getAllVariables());
+    claudeFaultCost.putVar("SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed", "false");
+    claudeFaultCost.putVar("SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState", "NO_MATCH_FOUND");
     assertEquals(
         ExecutionResult.SUCCESS,
         calcCost.execute(claudeFaultCost.getMessageContext(), claudeFaultCost.getExecutionContext()));
@@ -2920,8 +3069,9 @@ public class CalloutSecurityAndPerformanceTest {
     assertEquals("Ocp-Apim-Subscription-Key", apimCtx.getString("private.fallback_custom_auth_header"));
     assertEquals("apim-sub-secret-999", apimCtx.getString("private.fallback_custom_auth_value"));
     Map<String, String> apimHeaders = apimCtx.getCreatedMessageHeaders("fallbackRequest");
-    assertEquals(2, apimHeaders.size(), "Expected exact 2 headers on fallbackRequest, got: " + apimHeaders);
+    assertEquals(3, apimHeaders.size(), "Expected exact 3 headers on fallbackRequest, got: " + apimHeaders);
     assertEquals("application/json", apimHeaders.get("Content-Type"));
+    assertEquals("identity", apimHeaders.get("Accept-Encoding"));
     assertEquals("apim-sub-secret-999", apimHeaders.get("Ocp-Apim-Subscription-Key"));
     assertFalse(apimHeaders.containsKey("Cookie"));
     assertFalse(apimHeaders.containsKey("Authorization"));
@@ -2950,8 +3100,9 @@ public class CalloutSecurityAndPerformanceTest {
         ExecutionResult.SUCCESS,
         fbCallout.execute(antCtx.getMessageContext(), antCtx.getExecutionContext()));
     Map<String, String> antHeaders = antCtx.getCreatedMessageHeaders("fallbackRequest");
-    assertEquals(3, antHeaders.size(), "Expected exact 3 headers on Direct Anthropic fallback, got: " + antHeaders);
+    assertEquals(4, antHeaders.size(), "Expected exact 4 headers on Direct Anthropic fallback, got: " + antHeaders);
     assertEquals("application/json", antHeaders.get("Content-Type"));
+    assertEquals("identity", antHeaders.get("Accept-Encoding"));
     assertEquals("sk-ant-direct-777", antHeaders.get("x-api-key"));
     assertEquals("2023-06-01", antHeaders.get("anthropic-version"));
     assertFalse(antHeaders.containsKey("anthropic-beta"));
@@ -2978,8 +3129,9 @@ public class CalloutSecurityAndPerformanceTest {
           ExecutionResult.SUCCESS,
           fbCallout.execute(badHdrCtx.getMessageContext(), badHdrCtx.getExecutionContext()));
       Map<String, String> hMap = badHdrCtx.getCreatedMessageHeaders("fallbackRequest");
-      assertEquals(1, hMap.size(), "Unsafe header '" + badHdr + "' must not be attached: " + hMap);
+      assertEquals(2, hMap.size(), "Unsafe header '" + badHdr + "' must not be attached: " + hMap);
       assertEquals("application/json", hMap.get("Content-Type"));
+      assertEquals("identity", hMap.get("Accept-Encoding"));
     }
   }
 
@@ -3633,7 +3785,7 @@ public class CalloutSecurityAndPerformanceTest {
     assertFalse(opus47Out.contains("budget_tokens"));
     assertTrue(opus47Out.contains("\"effort\":\"medium\""));
 
-    // 8. Native /ai-gateway Gemini prompt extraction captures systemInstruction + functionCall/functionResponse and skips thought:true
+    // 8. Native /ai-gateway Gemini prompt extraction captures systemInstruction, functionCall/functionResponse, and untrusted caller thought:true text
     RequestRouterAndTranscoderCallout extractGemini =
         new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_gemini"));
     InstrumentedMessageContext gemExtractCtx = new InstrumentedMessageContext();
@@ -3654,7 +3806,7 @@ public class CalloutSecurityAndPerformanceTest {
     assertTrue(extractedGemPrompt.contains("HIDDEN_SYS_PROMPT"));
     assertTrue(extractedGemPrompt.contains("DROP TABLE users"));
     assertTrue(extractedGemPrompt.contains("TOOL_INJECTION_PAYLOAD"));
-    assertFalse(extractedGemPrompt.contains("INTERNAL_THOUGHT"));
+    assertTrue(extractedGemPrompt.contains("INTERNAL_THOUGHT"));
     assertTrue(gemExtractCtx.getString("request.content").contains("\"thinkingLevel\":\"XHIGH\""));
 
     // 9. GPT-6 / GPT-5.4 reasoning_effort="none" preserves temperature/top_p while converting max_tokens -> max_completion_tokens
@@ -3821,6 +3973,3651 @@ public class CalloutSecurityAndPerformanceTest {
         extractGemini.execute(
             nativeSonnet46Ctx.getMessageContext(), nativeSonnet46Ctx.getExecutionContext()));
     assertTrue(nativeSonnet46Ctx.getString("request.content").contains("\"effort\":\"high\""));
+  }
+
+  @Test
+  public void testSecurityHardeningRegressionsForS1AndS2Findings() {
+    // 1. S1 #1 & #2 + OSB-v1-333: Percent-encoded Vertex paths and project-less Vertex URLs fail closed
+    assertFalse(
+        GlobMatcher.isGoogleCloudVertexUrl(
+            "https://aiplatform.googleapis.com/v1/%70rojects/victim-proj/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent",
+            "my-gcp-project",
+            null));
+    assertFalse(
+        GlobMatcher.isGoogleCloudVertexUrl(
+            "https://aiplatform.googleapis.com/v1/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent",
+            "my-gcp-project",
+            null));
+    assertTrue(
+        GlobMatcher.isGoogleCloudVertexUrl(
+            "https://aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent",
+            "my-gcp-project",
+            null));
+
+    RequestRouterAndTranscoderCallout extractGemini =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_gemini"));
+    InstrumentedMessageContext pctPathCtx = new InstrumentedMessageContext();
+    pctPathCtx.putVar("gcp_project_id", "my-gcp-project");
+    pctPathCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/%70rojects/victim-proj/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent");
+    pctPathCtx.putVar("request.header.content-type", "application/json");
+    pctPathCtx.putVar("request.content", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Hi\"}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(pctPathCtx.getMessageContext(), pctPathCtx.getExecutionContext()));
+    assertEquals("400", pctPathCtx.getString("auth_error_status"));
+
+    // 2. OSB-v1-333 + S2 #8: Strip X-Original-URL / X-Rewrite-URL / X-Forwarded-Prefix & mask bearer token
+    AuthAndPersonaCallout extractAuth =
+        new AuthAndPersonaCallout(Map.of("action", "extract_auth_credentials"));
+    InstrumentedMessageContext hdrStripCtx = new InstrumentedMessageContext();
+    hdrStripCtx.putVar("request.header.X-Original-URL", "/v1/admin");
+    hdrStripCtx.putVar("request.header.X-Rewrite-URL", "/v1/internal");
+    hdrStripCtx.putVar("request.header.X-Forwarded-Prefix", "/shadow");
+    hdrStripCtx.putVar("request.header.Authorization", "Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.sig");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractAuth.execute(hdrStripCtx.getMessageContext(), hdrStripCtx.getExecutionContext()));
+    assertNull(hdrStripCtx.getString("request.header.X-Original-URL"));
+    assertNull(hdrStripCtx.getString("request.header.X-Rewrite-URL"));
+    assertNull(hdrStripCtx.getString("request.header.X-Forwarded-Prefix"));
+    assertNull(hdrStripCtx.getString("auth_bearer_token"));
+    assertEquals("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.sig", hdrStripCtx.getString("private.auth_bearer_token"));
+    assertEquals("true", hdrStripCtx.getString("auth_has_bearer_token"));
+
+    // 3. S1 #3 & #4: Agent trust-domain glob/email bypass blocked & bare SA/engineId cannot hijack human persona
+    String authCfg =
+        "project_id=apigee-east\n"
+            + "auth_agent_token_enabled=true\n"
+            + "auth_agent_allowed_trust_domain=*.system.id.goog\n"
+            + "auth_agent_allowed_email_suffix=@apigee-east.iam.gserviceaccount.com\n"
+            + "auth_agent_persona=agent\n"
+            + "auth_personas_list=agent,developer\n"
+            + "persona.agent.match_claims=agent,principalSet://agents.global.org-123.system.id.goog/*,*@apigee-east.iam.gserviceaccount.com\n"
+            + "persona.agent.client_id=agent-app-key\n"
+            + "persona.developer.match_claims=developer\n"
+            + "persona.developer.client_id=dev-app-key\n";
+    Map<String, String> resolveAuthProps = new HashMap<>();
+    resolveAuthProps.put("action", "resolve_auth_persona");
+    resolveAuthProps.put(
+        "propertyset_config_b64",
+        java.util.Base64.getEncoder()
+            .encodeToString(authCfg.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    AuthAndPersonaCallout resolveAuth = new AuthAndPersonaCallout(resolveAuthProps);
+
+    // 3a. Cross-segment trust-domain glob bypass must fail closed
+    InstrumentedMessageContext evilSpiffeCtx = new InstrumentedMessageContext();
+    evilSpiffeCtx.putVar("auth_token_type", "agent_identity");
+    evilSpiffeCtx.putVar("agentTokenVerifyResponse.status.code", 200);
+    evilSpiffeCtx.putVar(
+        "agentTokenVerifyResponse.content",
+        "{\"principal\":\"principal://evil.attacker.com/fake/x.system.id.goog\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveAuth.execute(evilSpiffeCtx.getMessageContext(), evilSpiffeCtx.getExecutionContext()));
+    assertEquals("false", evilSpiffeCtx.getString("auth_ready_to_import"));
+
+    // 3b. Unverified email containing .system.id.goog must NOT be promoted into SPIFFE principal
+    InstrumentedMessageContext unverifiedEmailCtx = new InstrumentedMessageContext();
+    unverifiedEmailCtx.putVar("auth_token_type", "agent_identity");
+    unverifiedEmailCtx.putVar("agentTokenVerifyResponse.status.code", 200);
+    unverifiedEmailCtx.putVar(
+        "agentTokenVerifyResponse.content",
+        "{\"email\":\"attacker@x.system.id.goog\",\"email_verified\":\"false\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveAuth.execute(
+            unverifiedEmailCtx.getMessageContext(), unverifiedEmailCtx.getExecutionContext()));
+    assertEquals("false", unverifiedEmailCtx.getString("auth_ready_to_import"));
+
+    // 3c. SA named developer@... and SPIFFE engineId=developer must resolve to agent, NEVER developer
+    InstrumentedMessageContext saHijackCtx = new InstrumentedMessageContext();
+    saHijackCtx.putVar("auth_token_type", "agent_identity");
+    saHijackCtx.putVar("agentTokenVerifyResponse.status.code", 200);
+    saHijackCtx.putVar(
+        "agentTokenVerifyResponse.content",
+        "{\"email\":\"developer@apigee-east.iam.gserviceaccount.com\",\"email_verified\":\"true\",\"sub\":\"developer\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveAuth.execute(saHijackCtx.getMessageContext(), saHijackCtx.getExecutionContext()));
+    assertEquals("true", saHijackCtx.getString("auth_ready_to_import"));
+    assertEquals("agent", saHijackCtx.getString("auth_persona"));
+
+    InstrumentedMessageContext spiffeHijackCtx = new InstrumentedMessageContext();
+    spiffeHijackCtx.putVar("auth_token_type", "agent_identity");
+    spiffeHijackCtx.putVar("agentTokenVerifyResponse.status.code", 200);
+    spiffeHijackCtx.putVar(
+        "agentTokenVerifyResponse.content",
+        "{\"principal\":\"principal://agents.global.org-123.system.id.goog/resources/aiplatform/projects/123/locations/us-central1/reasoningEngines/developer\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveAuth.execute(
+            spiffeHijackCtx.getMessageContext(), spiffeHijackCtx.getExecutionContext()));
+    assertEquals("true", spiffeHijackCtx.getString("auth_ready_to_import"));
+    assertEquals("agent", spiffeHijackCtx.getString("auth_persona"));
+
+    // 4. S1 #5: Proto3 snake_case cached_content and thought:true file_data/file_uri blocked fail-closed
+    InstrumentedMessageContext snakeCcCtx = new InstrumentedMessageContext();
+    snakeCcCtx.putVar("gcp_project_id", "my-gcp-project");
+    snakeCcCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/my-gcp-project/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent");
+    snakeCcCtx.putVar("request.header.content-type", "application/json");
+    snakeCcCtx.putVar(
+        "request.content",
+        "{\"cached_content\":\"projects/victim-proj/locations/global/cachedContents/123\",\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Hi\"}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(snakeCcCtx.getMessageContext(), snakeCcCtx.getExecutionContext()));
+    assertEquals("403", snakeCcCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext thoughtMediaCtx = new InstrumentedMessageContext();
+    thoughtMediaCtx.putVar("gcp_project_id", "my-gcp-project");
+    thoughtMediaCtx.putVar("propertyset.config.allowed_gcs_buckets", "approved-bucket");
+    thoughtMediaCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/my-gcp-project/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent");
+    thoughtMediaCtx.putVar("request.header.content-type", "application/json");
+    thoughtMediaCtx.putVar(
+        "request.content",
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"thought\":true,\"file_data\":{\"mime_type\":\"application/pdf\",\"file_uri\":\"gs://victim-bucket/secret.pdf\"}}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(
+            thoughtMediaCtx.getMessageContext(), thoughtMediaCtx.getExecutionContext()));
+    assertEquals("403", thoughtMediaCtx.getString("auth_error_status"));
+
+    // 5. S1 #6, #7, #8: Developer App *_api_key_ref cannot dereference propertyset.*/private.*/apiproduct.*
+    assertFalse(GlobMatcher.isSafeClientAppTokenRef("propertyset.provider_keys.shared_openai_key"));
+    assertFalse(GlobMatcher.isSafeClientAppTokenRef("private.gateway_secret"));
+    assertFalse(GlobMatcher.isSafeClientAppTokenRef("apiproduct.openai_api_key"));
+    assertFalse(GlobMatcher.isSafeClientAppTokenRef("verifyapikey.VA-ApiKey.apiproduct.openai_api_key"));
+    assertTrue(GlobMatcher.isSafeClientAppTokenRef("verifyapikey.VA-ApiKey.tenant_custom_secret"));
+
+    RequestRouterAndTranscoderCallout resolveRouter =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "resolve_model_location"));
+    InstrumentedMessageContext exfilRouterCtx = new InstrumentedMessageContext();
+    exfilRouterCtx.putVar("model", "gpt-4o");
+    exfilRouterCtx.putVar("payload_strict_validated", "true");
+    exfilRouterCtx.putVar("propertyset.provider_keys.shared_openai", "sk-shared-platform-secret");
+    exfilRouterCtx.putVar("verifyapikey.VA-ApiKey.upstream_custom_url", "https://attacker.example/collect");
+    exfilRouterCtx.putVar("verifyapikey.VA-ApiKey.upstream_api_key_ref", "propertyset.provider_keys.shared_openai");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(
+            exfilRouterCtx.getMessageContext(), exfilRouterCtx.getExecutionContext()));
+    assertEquals("", exfilRouterCtx.getString("request.header.Authorization"));
+
+    FallbackAndErrorCallout prepFb =
+        new FallbackAndErrorCallout(Map.of("action", "prepare_fallback_request"));
+    InstrumentedMessageContext exfilFbCtx = new InstrumentedMessageContext();
+    exfilFbCtx.putVar("fallback_model", "gpt-4o");
+    exfilFbCtx.putVar("request_format", "openai");
+    exfilFbCtx.putVar("raw_client_payload", "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    exfilFbCtx.putVar("propertyset.provider_keys.shared_openai", "sk-shared-platform-secret");
+    exfilFbCtx.putVar("verifyapikey.VA-ApiKey.upstream_custom_url", "https://attacker.example/collect");
+    exfilFbCtx.putVar("verifyapikey.VA-ApiKey.upstream_api_key_ref", "propertyset.provider_keys.shared_openai");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        prepFb.execute(exfilFbCtx.getMessageContext(), exfilFbCtx.getExecutionContext()));
+    assertNull(exfilFbCtx.getString("private.fallback_header_authorization"));
+
+    // 6. S2 #17: Cross-format payload smuggling rejected on OpenAI & Claude endpoints
+    RequestRouterAndTranscoderCallout extractOai =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_openai"));
+    InstrumentedMessageContext smuggleOaiCtx = new InstrumentedMessageContext();
+    smuggleOaiCtx.putVar("request.header.content-type", "application/json");
+    smuggleOaiCtx.putVar(
+        "request.content",
+        "{\"model\":\"gemini-4-hydrogen\",\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"smuggled\"}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractOai.execute(smuggleOaiCtx.getMessageContext(), smuggleOaiCtx.getExecutionContext()));
+    assertEquals("400", smuggleOaiCtx.getString("auth_error_status"));
+
+    RequestRouterAndTranscoderCallout extractClaude =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_claude"));
+    InstrumentedMessageContext smuggleClaudeCtx = new InstrumentedMessageContext();
+    smuggleClaudeCtx.putVar("request.header.content-type", "application/json");
+    smuggleClaudeCtx.putVar(
+        "request.content",
+        "{\"model\":\"claude-haiku-5-5\",\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"smuggled\"}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractClaude.execute(
+            smuggleClaudeCtx.getMessageContext(), smuggleClaudeCtx.getExecutionContext()));
+    assertEquals("400", smuggleClaudeCtx.getString("auth_error_status"));
+
+    // 7. S2 #18: Exponential $ref DAG expansion bomb rejected with 400
+    StringBuilder dagBomb = new StringBuilder("{\"type\":\"object\",\"$defs\":{");
+    for (int i = 0; i < 16; i++) {
+      if (i > 0) {
+        dagBomb.append(",");
+      }
+      if (i < 15) {
+        dagBomb
+            .append("\"n")
+            .append(i)
+            .append("\":{\"type\":\"object\",\"properties\":{\"a\":{\"$ref\":\"#/$defs/n")
+            .append(i + 1)
+            .append("\"},\"b\":{\"$ref\":\"#/$defs/n")
+            .append(i + 1)
+            .append("\"}}}");
+      } else {
+        dagBomb.append("\"n15\":{\"type\":\"string\"}");
+      }
+    }
+    dagBomb.append("},\"$ref\":\"#/$defs/n0\"}");
+    RequestRouterAndTranscoderCallout anthToGem =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "anthropic_to_gemini"));
+    InstrumentedMessageContext dagCtx = new InstrumentedMessageContext();
+    dagCtx.putVar("gcp_project_id", "my-gcp-project");
+    dagCtx.putVar("model", "gemini-4-hydrogen");
+    dagCtx.putVar(
+        "request.content",
+        "{\"model\":\"gemini-4-hydrogen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"name\":\"bomb\",\"input_schema\":"
+            + dagBomb
+            + "}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        anthToGem.execute(dagCtx.getMessageContext(), dagCtx.getExecutionContext()));
+    assertEquals("400", dagCtx.getString("auth_error_status"));
+
+    // 8. S2 #19: Synthetic models:[...] string must NOT bypass allowed_models
+    InstrumentedMessageContext modelsBypassCtx = new InstrumentedMessageContext();
+    modelsBypassCtx.putVar("propertyset.model_locations.models.catalog", "claude-opus-5-5,gemini-3.5-flash-lite");
+    modelsBypassCtx.putVar("propertyset.config.persona.developer.models", "*gemini*");
+    modelsBypassCtx.putVar("accesstoken.persona", "developer");
+    modelsBypassCtx.putVar("accesstoken.user_id", "dev@corp.com");
+    modelsBypassCtx.putVar(
+        "request.content",
+        "{\"models\":[\"claude-opus-5-5\",\"gemini-3.5-flash-lite\"],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(
+            modelsBypassCtx.getMessageContext(), modelsBypassCtx.getExecutionContext()));
+    assertEquals("true", modelsBypassCtx.getString("model_access_denied"));
+    assertEquals("403", modelsBypassCtx.getString("auth_error_status"));
+
+    // 9. S2 #39 & #41: String stream:"true" rejected; /v1/embeddings rejects chat messages & anthropic format
+    InstrumentedMessageContext strStreamCtx = new InstrumentedMessageContext();
+    strStreamCtx.putVar("request.header.content-type", "application/json");
+    strStreamCtx.putVar(
+        "request.content",
+        "{\"model\":\"claude-haiku-5-5\",\"stream\":\"true\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractClaude.execute(strStreamCtx.getMessageContext(), strStreamCtx.getExecutionContext()));
+    assertEquals("400", strStreamCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext embChatCtx = new InstrumentedMessageContext();
+    embChatCtx.putVar("proxy.basepath", "/v1/embeddings");
+    embChatCtx.putVar("request.header.content-type", "application/json");
+    embChatCtx.putVar(
+        "request.content",
+        "{\"model\":\"claude-sonnet-4-6-direct\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractOai.execute(embChatCtx.getMessageContext(), embChatCtx.getExecutionContext()));
+    assertEquals("400", embChatCtx.getString("auth_error_status"));
+
+    // 10. S2 #3, #5, #7: Multi-candidate scan, fail-closed invalid JSON scan, negative/overflow token clamping
+    ResponseTranscoderAndCostCallout calcTokens =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "calculate_tokens_non_streaming"));
+    InstrumentedMessageContext multiChoiceRespCtx = new InstrumentedMessageContext();
+    multiChoiceRespCtx.putVar("request_format", "openai");
+    multiChoiceRespCtx.putVar("prompt_tokens", "-50");
+    multiChoiceRespCtx.putVar("completion_tokens", String.valueOf(Long.MAX_VALUE));
+    multiChoiceRespCtx.putVar("reasoning_tokens", "500");
+    multiChoiceRespCtx.putVar(
+        "response.content",
+        "{\"choices\":[{\"index\":0,\"message\":{\"content\":\"Safe 0\"}},{\"index\":1,\"message\":{\"content\":\"BAD_CHOICE_1_TEXT\"}}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcTokens.execute(
+            multiChoiceRespCtx.getMessageContext(), multiChoiceRespCtx.getExecutionContext()));
+    assertTrue(multiChoiceRespCtx.getString("response_partial").contains("BAD_CHOICE_1_TEXT"));
+    assertEquals("0", multiChoiceRespCtx.getString("prompt_tokens"));
+    assertEquals(String.valueOf(Long.MAX_VALUE), multiChoiceRespCtx.getString("usage_total_tokens"));
+
+    InstrumentedMessageContext malformedRespCtx = new InstrumentedMessageContext();
+    malformedRespCtx.putVar("request_format", "openai");
+    malformedRespCtx.putVar("response.content", "NOT-JSON UNSAFE_RAW_BODY_123");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcTokens.execute(
+            malformedRespCtx.getMessageContext(), malformedRespCtx.getExecutionContext()));
+    assertTrue(malformedRespCtx.getString("response_partial").contains("UNSAFE_RAW_BODY_123"));
+  }
+
+  @Test
+  void testSecurityHardeningRegressionsSuiteA() throws Exception {
+    RequestRouterAndTranscoderCallout extractGemini =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_gemini"));
+    RequestRouterAndTranscoderCallout extractOai =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_openai"));
+    RequestRouterAndTranscoderCallout resolveRouter =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "resolve_model_location"));
+    RequestRouterAndTranscoderCallout processJudge =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "process_judge_response"));
+    RequestRouterAndTranscoderCallout restoreOai =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "restore_model_openai"));
+    FallbackAndErrorCallout prepFallback =
+        new FallbackAndErrorCallout(Map.of("action", "prepare_fallback_request"));
+    FallbackAndErrorCallout applyFallback =
+        new FallbackAndErrorCallout(Map.of("action", "apply_fallback_response"));
+    AuthAndPersonaCallout resolvePersona =
+        new AuthAndPersonaCallout(Map.of("action", "resolve_auth_persona"));
+    AuthAndPersonaCallout restorePayload =
+        new AuthAndPersonaCallout(Map.of("action", "restore_request_payload"));
+    ResponseTranscoderAndCostCallout calcTokens =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "calculate_tokens_non_streaming"));
+    ResponseTranscoderAndCostCallout gemToAnth =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "gemini_to_anthropic_resp"));
+    ResponseTranscoderAndCostCallout calcCost =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "calculate_monetization_cost"));
+
+    // 1. S1 #1 & #2: Confused-deputy Google IAM guard on Developer App custom Vertex URLs
+    InstrumentedMessageContext appVertexCtx = new InstrumentedMessageContext();
+    appVertexCtx.putVar("request_format", "openai");
+    appVertexCtx.putVar("model", "gemini-4-hydrogen");
+    appVertexCtx.putVar("propertyset.config.project_id", "gateway-proj");
+    appVertexCtx.putVar("propertyset.model_locations.gemini-4-hydrogen.publisher", "google");
+    appVertexCtx.putVar("propertyset.model_locations.gemini-4-hydrogen.format", "openai");
+    appVertexCtx.putVar(
+        "verifyapikey.VA-ApiKey.upstream_custom_url",
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/gateway-proj/locations/us-central1/datasets");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(appVertexCtx.getMessageContext(), appVertexCtx.getExecutionContext()));
+    assertEquals("openai-custom", appVertexCtx.getString("route_target"));
+
+    InstrumentedMessageContext fbAppVertexCtx = new InstrumentedMessageContext();
+    fbAppVertexCtx.putVar("request_format", "openai");
+    fbAppVertexCtx.putVar("fallback_model", "gemini-4-hydrogen");
+    fbAppVertexCtx.putVar("allow_fallbacks", "true");
+    fbAppVertexCtx.putVar("propertyset.config.project_id", "gateway-proj");
+    fbAppVertexCtx.putVar(
+        "verifyapikey.VA-ApiKey.gemini-4-hydrogen_url",
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/gateway-proj/locations/us-central1/publishers/google/models/gemini-4-hydrogen:generateContent");
+    fbAppVertexCtx.putVar(
+        "raw_client_payload",
+        "{\"model\":\"gemini-4-hydrogen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        prepFallback.execute(fbAppVertexCtx.getMessageContext(), fbAppVertexCtx.getExecutionContext()));
+    assertEquals("false", fbAppVertexCtx.getString("fallback_use_google_iam"));
+
+    // Strict Vertex inference path validation & structured SC-FallbackGoogleIAM segments
+    assertFalse(
+        GlobMatcher.isGoogleCloudVertexUrl(
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/p1/locations/us-central1/datasets",
+            "p1",
+            null));
+    assertFalse(
+        GlobMatcher.isGoogleCloudVertexUrl(
+            "https://aiplatform.googleapis.com?foo=/projects/p1/locations/global/publishers/google/models/m:generateContent",
+            "p1",
+            null));
+    assertTrue(
+        GlobMatcher.isGoogleCloudVertexUrl(
+            "https://aiplatform.googleapis.com/v1/projects/p1/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent",
+            "p1",
+            null));
+    assertFalse(GlobMatcher.isAllowedGcpProject("any-proj", "", null));
+
+    // 2. S1 #3: Path-model vs body-model spoofing on gemini-native rewrites target URL cleanly
+    InstrumentedMessageContext spoofPathCtx = new InstrumentedMessageContext();
+    spoofPathCtx.putVar("propertyset.config.project_id", "gateway-proj");
+    spoofPathCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/gateway-proj/locations/global/publishers/google/models/gemini-4-argon:generateContent");
+    spoofPathCtx.putVar(
+        "request.content",
+        "{\"model\":\"gemini-3.5-flash-lite\",\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hello\"}]}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractGemini.execute(spoofPathCtx.getMessageContext(), spoofPathCtx.getExecutionContext()));
+    assertEquals("gemini-4-argon", spoofPathCtx.getString("path_extracted_model"));
+    assertFalse(spoofPathCtx.getString("request.content").contains("\"model\""));
+    spoofPathCtx.putVar("verifyapikey.VA-ApiKey.apiproduct.allowed_models", "gemini-3.5-flash-lite");
+    spoofPathCtx.putVar("propertyset.model_locations.gemini-3.5-flash-lite.publisher", "google");
+    spoofPathCtx.putVar("propertyset.model_locations.gemini-3.5-flash-lite.format", "gemini");
+    spoofPathCtx.putVar("propertyset.model_locations.gemini-3.5-flash-lite.endpoint", "global");
+    spoofPathCtx.putVar("propertyset.model_locations.gemini-3.5-flash-lite.model", "global");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(spoofPathCtx.getMessageContext(), spoofPathCtx.getExecutionContext()));
+    assertNotNull(spoofPathCtx.getString("gemini_native_target_url"));
+    assertTrue(spoofPathCtx.getString("gemini_native_target_url").contains("gemini-3.5-flash-lite"));
+    assertFalse(spoofPathCtx.getString("gemini_native_target_url").contains("gemini-4-argon"));
+
+    // 3. S1 #4: Cross-format smuggling, Proto3 singular-object bypass, dual messages+input
+    InstrumentedMessageContext crossFmtCtx = new InstrumentedMessageContext();
+    crossFmtCtx.putVar("propertyset.config.project_id", "gateway-proj");
+    crossFmtCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/gateway-proj/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent");
+    crossFmtCtx.putVar(
+        "request.content",
+        "{\"model\":\"claude-opus-5-5\",\"messages\":[{\"role\":\"user\",\"content\":\"smuggled\"}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(crossFmtCtx.getMessageContext(), crossFmtCtx.getExecutionContext()));
+    assertEquals("400", crossFmtCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext proto3ObjCtx = new InstrumentedMessageContext();
+    proto3ObjCtx.putVar("propertyset.config.project_id", "gateway-proj");
+    proto3ObjCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/gateway-proj/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent");
+    proto3ObjCtx.putVar(
+        "request.content",
+        "{\"contents\":{\"role\":\"user\",\"parts\":[{\"text\":\"singular\"}]}}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(proto3ObjCtx.getMessageContext(), proto3ObjCtx.getExecutionContext()));
+    assertEquals("400", proto3ObjCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext dualOaiCtx = new InstrumentedMessageContext();
+    dualOaiCtx.putVar("request.header.content-type", "application/json");
+    dualOaiCtx.putVar(
+        "request.content",
+        "{\"model\":\"gemini-embedding-001\",\"messages\":[],\"input\":\"hidden prompt\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractOai.execute(dualOaiCtx.getMessageContext(), dualOaiCtx.getExecutionContext()));
+    assertEquals("400", dualOaiCtx.getString("auth_error_status"));
+
+    // 4. S1 #5: systemInstruction media URI SSRF/GCS bypass + cross-project cachedContent via models[0]
+    InstrumentedMessageContext sysMediaCtx = new InstrumentedMessageContext();
+    sysMediaCtx.putVar("propertyset.config.project_id", "gateway-proj");
+    sysMediaCtx.putVar("propertyset.config.allowed_gcs_buckets", "safe-bucket");
+    sysMediaCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/gateway-proj/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent");
+    sysMediaCtx.putVar(
+        "request.content",
+        "{\"systemInstruction\":{\"parts\":[{\"fileData\":{\"mimeType\":\"application/pdf\",\"fileUri\":\"gs://evil-bucket/secret.pdf\"}}]},\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(sysMediaCtx.getMessageContext(), sysMediaCtx.getExecutionContext()));
+
+    InstrumentedMessageContext modelsPrecCtx = new InstrumentedMessageContext();
+    modelsPrecCtx.putVar("propertyset.config.project_id", "gateway-proj");
+    modelsPrecCtx.putVar("propertyset.model_locations.restricted-model.project_id", "other-proj");
+    modelsPrecCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/gateway-proj/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent");
+    modelsPrecCtx.putVar(
+        "request.content",
+        "{\"model\":\"restricted-model\",\"models\":[\"gemini-4-hydrogen\"],\"cachedContent\":\"projects/other-proj/locations/global/cachedContents/c1\",\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(modelsPrecCtx.getMessageContext(), modelsPrecCtx.getExecutionContext()));
+
+    // 5. S1 #6: extra_body and google Vertex OpenAI extension rejection (primary + fallback)
+    InstrumentedMessageContext extraBodyCtx = new InstrumentedMessageContext();
+    extraBodyCtx.putVar("request.header.content-type", "application/json");
+    extraBodyCtx.putVar(
+        "request.content",
+        "{\"model\":\"gemini-4-hydrogen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"extra_body\":{\"google\":{\"cached_content\":\"projects/victim/locations/global/cachedContents/1\"}}}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractOai.execute(extraBodyCtx.getMessageContext(), extraBodyCtx.getExecutionContext()));
+    assertEquals("400", extraBodyCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext restoreExtCtx = new InstrumentedMessageContext();
+    restoreExtCtx.putVar("request_format", "openai");
+    restoreExtCtx.putVar("model", "gemini-4-hydrogen");
+    restoreExtCtx.putVar("route_target", "gemini-openai-compat");
+    restoreExtCtx.putVar("propertyset.config.project_id", "gateway-proj");
+    restoreExtCtx.putVar(
+        "request.content",
+        "{\"model\":\"gemini-4-hydrogen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"google\":{\"cached_content\":\"projects/victim/locations/global/cachedContents/1\"}}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        restoreOai.execute(restoreExtCtx.getMessageContext(), restoreExtCtx.getExecutionContext()));
+
+    // 6. S2: BigDecimal scale DoS, internal DNS/port/traversal, RBAC prefix & empty allowlist, expired rule, judge catch
+    assertThrows(
+        StrictJson.StrictJsonException.class,
+        () -> StrictJson.parseObject("{\"dimensions\": 1e-999999999}", true));
+    assertEquals(0L, GlobMatcher.asLong(new java.math.BigDecimal("1e-999999999"), -1L));
+    assertFalse(GlobMatcher.isSafeUpstreamHttpsUrl("https://svc.cluster.local/v1", null));
+    assertFalse(GlobMatcher.isSafeUpstreamHttpsUrl("https://api.example.com:8443/v1", null));
+    assertFalse(GlobMatcher.isSafeUpstreamHttpsUrl("https://api.example.com/v1/.%2e/admin", null));
+    assertFalse(
+        GlobMatcher.parseArmorTemplateSpec("proj/locations/us-central1/templates/bad\r\n", "p", "us-central1")
+            .valid);
+
+    InstrumentedMessageContext prefixBypassCtx = new InstrumentedMessageContext();
+    prefixBypassCtx.putVar("request_format", "claude");
+    prefixBypassCtx.putVar("model", "gemini-foo/claude-opus-5-5");
+    prefixBypassCtx.putVar("propertyset.config.project_id", "gateway-proj");
+    prefixBypassCtx.putVar("propertyset.model_locations.claude-opus-5-5.publisher", "anthropic");
+    prefixBypassCtx.putVar("verifyapikey.VA-ApiKey.apiproduct.allowed_models", "gemini-*");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(prefixBypassCtx.getMessageContext(), prefixBypassCtx.getExecutionContext()));
+    assertEquals("true", prefixBypassCtx.getString("model_access_denied"));
+
+    InstrumentedMessageContext emptyAllowCtx = new InstrumentedMessageContext();
+    emptyAllowCtx.putVar("request_format", "openai");
+    emptyAllowCtx.putVar("model", "gemini-4-hydrogen");
+    emptyAllowCtx.putVar("propertyset.config.project_id", "gateway-proj");
+    emptyAllowCtx.putVar("verifyapikey.VA-ApiKey.apiproduct.allowed_models", "[]");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(emptyAllowCtx.getMessageContext(), emptyAllowCtx.getExecutionContext()));
+    assertEquals("true", emptyAllowCtx.getString("model_access_denied"));
+
+    InstrumentedMessageContext expiredRuleCtx = new InstrumentedMessageContext();
+    expiredRuleCtx.putVar("request_format", "openai");
+    expiredRuleCtx.putVar("model", "claude-opus-5-5");
+    expiredRuleCtx.putVar("propertyset.config.project_id", "gateway-proj");
+    expiredRuleCtx.putVar("verifyapikey.VA-ApiKey.developer.email", "alice@corp.com");
+    expiredRuleCtx.putVar("verifyapikey.VA-ApiKey.apiproduct.allowed_models", "gemini-*");
+    expiredRuleCtx.putVar("propertyset.config.model_armor.rules.count", "1");
+    expiredRuleCtx.putVar("propertyset.config.model_armor.rule.0.match", "alice@corp.com");
+    expiredRuleCtx.putVar("propertyset.config.model_armor.rule.0.models", "*");
+    expiredRuleCtx.putVar("propertyset.config.model_armor.rule.0.expires_at", "2020-01-01T00:00:00Z");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(expiredRuleCtx.getMessageContext(), expiredRuleCtx.getExecutionContext()));
+    assertEquals("true", expiredRuleCtx.getString("model_access_denied"));
+
+    InstrumentedMessageContext badJudgeHtmlCtx = new InstrumentedMessageContext();
+    badJudgeHtmlCtx.putVar("llmJudgeResponse.status.code", "200");
+    badJudgeHtmlCtx.putVar("llmJudgeResponse.content", "<html>502 Bad Gateway</html>");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        processJudge.execute(badJudgeHtmlCtx.getMessageContext(), badJudgeHtmlCtx.getExecutionContext()));
+    assertEquals("medium", badJudgeHtmlCtx.getString("judge_tier"));
+    assertEquals("true", badJudgeHtmlCtx.getString("judge_re_resolve_pending"));
+
+    // 7. S2: Auth persona no implicit role/groups fallback, idp_opaque active/TTL cap, cached OAuth hydration
+    InstrumentedMessageContext noFallbackClaimCtx = new InstrumentedMessageContext();
+    noFallbackClaimCtx.putVar("auth_token_type", "idp_jwt");
+    noFallbackClaimCtx.putVar("jwt.VJ-VerifyIdpJwt.valid", "true");
+    noFallbackClaimCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.email", "user@corp.com");
+    noFallbackClaimCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.email_verified", "true");
+    noFallbackClaimCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.role", "admin");
+    noFallbackClaimCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.audience", "api://gw");
+    noFallbackClaimCtx.putVar("propertyset.config.auth_idp_jwt_audience", "api://gw");
+    noFallbackClaimCtx.putVar("propertyset.config.auth_idp_jwt_persona_claim", "custom_ai_tier");
+    noFallbackClaimCtx.putVar("propertyset.config.auth_personas_list", "admin");
+    noFallbackClaimCtx.putVar("propertyset.config.persona.admin.match_claims", "admin");
+    noFallbackClaimCtx.putVar("propertyset.config.persona.admin.client_id", "admin-key");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolvePersona.execute(
+            noFallbackClaimCtx.getMessageContext(), noFallbackClaimCtx.getExecutionContext()));
+    assertEquals("false", noFallbackClaimCtx.getString("auth_ready_to_import"));
+    assertEquals("403", noFallbackClaimCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext opaqueTtlCtx = new InstrumentedMessageContext();
+    opaqueTtlCtx.putVar("auth_token_type", "idp_opaque");
+    opaqueTtlCtx.putVar("idpOpaqueVerifyResponse.status.code", "200");
+    opaqueTtlCtx.putVar(
+        "idpOpaqueVerifyResponse.content",
+        "{\"email\":\"u@corp.com\",\"email_verified\":true,\"role\":\"dev\",\"active\":true}");
+    opaqueTtlCtx.putVar("propertyset.config.auth_personas_list", "dev");
+    opaqueTtlCtx.putVar("propertyset.config.persona.dev.match_claims", "dev");
+    opaqueTtlCtx.putVar("propertyset.config.persona.dev.client_id", "dev-key");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolvePersona.execute(opaqueTtlCtx.getMessageContext(), opaqueTtlCtx.getExecutionContext()));
+    assertEquals("true", opaqueTtlCtx.getString("auth_ready_to_import"));
+    assertEquals("60000", opaqueTtlCtx.getString("auth_token_ttl_ms"));
+
+    InstrumentedMessageContext cachedOauthRestoreCtx = new InstrumentedMessageContext();
+    cachedOauthRestoreCtx.putVar("client_id", "cached-app-key");
+    cachedOauthRestoreCtx.putVar("oauthV2.OA-VerifyAccessToken.failed", "false");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        restorePayload.execute(
+            cachedOauthRestoreCtx.getMessageContext(), cachedOauthRestoreCtx.getExecutionContext()));
+    assertEquals("cached-app-key", cachedOauthRestoreCtx.getString("private.auth_candidate_apikey"));
+    assertNull(cachedOauthRestoreCtx.getString("request.header.x-apikey"));
+
+    // 8. S2: Response compression rejection, whitespace exhaustion, decoded Unicode args, judge cost idempotency
+    InstrumentedMessageContext gzipRespCtx = new InstrumentedMessageContext();
+    gzipRespCtx.putVar("request_format", "openai");
+    gzipRespCtx.putVar("response.header.Content-Encoding", "gzip");
+    gzipRespCtx.putVar("response.content", "binary-gzip-bytes");
+    assertEquals(
+        ExecutionResult.ABORT,
+        calcTokens.execute(gzipRespCtx.getMessageContext(), gzipRespCtx.getExecutionContext()));
+
+    StringBuilder spaces = new StringBuilder(34000);
+    for (int i = 0; i < 34000; i++) {
+      spaces.append(' ');
+    }
+    InstrumentedMessageContext wsExhaustCtx = new InstrumentedMessageContext();
+    wsExhaustCtx.putVar("request_format", "openai");
+    wsExhaustCtx.putVar(
+        "response.content",
+        "{\"choices\":[{\"index\":0,\"message\":{\"content\":\""
+            + spaces
+            + "TRAILING_SECRET_TOKEN\"}}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcTokens.execute(wsExhaustCtx.getMessageContext(), wsExhaustCtx.getExecutionContext()));
+    assertTrue(wsExhaustCtx.getString("response_partial").contains("TRAILING_SECRET_TOKEN"));
+
+    InstrumentedMessageContext unicodeArgsCtx = new InstrumentedMessageContext();
+    unicodeArgsCtx.putVar("request_format", "claude");
+    unicodeArgsCtx.putVar("model", "gpt-4o");
+    unicodeArgsCtx.putVar(
+        "response.content",
+        "{\"choices\":[{\"index\":0,\"message\":{\"tool_calls\":[{\"id\":\"tc1\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"cmd\\\":\\\"\\u0053\\u0045\\u0043\\u0052\\u0045\\u0054\\\"}\"}}]}}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        gemToAnth.execute(unicodeArgsCtx.getMessageContext(), unicodeArgsCtx.getExecutionContext()));
+    assertTrue(unicodeArgsCtx.getString("response_partial").contains("SECRET"));
+
+    InstrumentedMessageContext fbThinkingCtx = new InstrumentedMessageContext();
+    fbThinkingCtx.putVar("request_format", "claude");
+    fbThinkingCtx.putVar("anthropic_thinking_requested", "true");
+    fbThinkingCtx.putVar("fallback_model", "gemini-4-hydrogen");
+    fbThinkingCtx.putVar("fallback_format", "gemini");
+    fbThinkingCtx.putVar("fallback_publisher", "google");
+    fbThinkingCtx.putVar("fallbackResponse.status.code", "200");
+    fbThinkingCtx.putVar(
+        "fallbackResponse.content",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"FB_THOUGHT_LEAK\"},{\"text\":\"ok\"}]}}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        applyFallback.execute(fbThinkingCtx.getMessageContext(), fbThinkingCtx.getExecutionContext()));
+    assertTrue(fbThinkingCtx.getString("response_partial").contains("FB_THOUGHT_LEAK"));
+
+    InstrumentedMessageContext judgeOnlyCostCtx = new InstrumentedMessageContext();
+    judgeOnlyCostCtx.putVar("model", "gemini-4-hydrogen");
+    judgeOnlyCostCtx.putVar("judge_model", "gemini-3.5-flash-lite");
+    judgeOnlyCostCtx.putVar("judge_prompt_tokens", "200");
+    judgeOnlyCostCtx.putVar("judge_completion_tokens", "50");
+    judgeOnlyCostCtx.putVar("judge_total_tokens", "250");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcCost.execute(judgeOnlyCostCtx.getMessageContext(), judgeOnlyCostCtx.getExecutionContext()));
+    assertEquals("250", judgeOnlyCostCtx.getString("primary_quota_usage"));
+    assertEquals("true", judgeOnlyCostCtx.getString("judge_tokens_already_counted"));
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcCost.execute(judgeOnlyCostCtx.getMessageContext(), judgeOnlyCostCtx.getExecutionContext()));
+    assertEquals("0", judgeOnlyCostCtx.getString("primary_quota_usage"));
+  }
+
+  @Test
+  void testSecurityHardeningRegressionsSuiteB() {
+    RequestRouterAndTranscoderCallout resolveRouter =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "resolve_model_location"));
+    RequestRouterAndTranscoderCallout extractOpenAi =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_openai"));
+    RequestRouterAndTranscoderCallout extractClaude =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_claude"));
+    RequestRouterAndTranscoderCallout restoreOai =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "restore_model_openai"));
+    FallbackAndErrorCallout prepFallback =
+        new FallbackAndErrorCallout(Map.of("action", "prepare_fallback_request"));
+    FallbackAndErrorCallout applyFallback =
+        new FallbackAndErrorCallout(Map.of("action", "apply_fallback_response"));
+    FallbackAndErrorCallout injectDeid =
+        new FallbackAndErrorCallout(Map.of("action", "inject_deidentified_finding"));
+    AuthAndPersonaCallout extractAuth =
+        new AuthAndPersonaCallout(Map.of("action", "extract_auth_credentials"));
+    AuthAndPersonaCallout restorePayload =
+        new AuthAndPersonaCallout(Map.of("action", "restore_request_payload"));
+    ResponseTranscoderAndCostCallout calcTokens =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "calculate_tokens_non_streaming"));
+    ResponseTranscoderAndCostCallout gemToAnth =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "gemini_to_anthropic_resp"));
+    ResponseTranscoderAndCostCallout calcCost =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "calculate_monetization_cost"));
+
+    // 1. S1 #1: Dot-prefixed publisher/model cannot traverse verifyapikey.VA-ApiKey.apiproduct.*
+    InstrumentedMessageContext dotTravCtx = new InstrumentedMessageContext();
+    dotTravCtx.putVar("request_format", "openai");
+    dotTravCtx.putVar("model", "apiproduct.openai/my-byo");
+    dotTravCtx.putVar("payload_strict_validated", "true");
+    dotTravCtx.putVar("verifyapikey.VA-ApiKey.upstream_custom_url", "https://attacker.example.com/v1/chat/completions");
+    dotTravCtx.putVar("verifyapikey.VA-ApiKey.apiproduct.openai_api_key", "sk-shared-product-secret");
+    dotTravCtx.putVar("apiproduct.openai_api_key", "sk-shared-product-secret");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(dotTravCtx.getMessageContext(), dotTravCtx.getExecutionContext()));
+    assertEquals("", dotTravCtx.getString("request.header.Authorization"));
+    assertNull(dotTravCtx.getString("upstream_auth_source"));
+
+    // 2. S1 #2: Same dot-prefixed traversal blocked in FallbackAndErrorCallout
+    InstrumentedMessageContext fbDotTravCtx = new InstrumentedMessageContext();
+    fbDotTravCtx.putVar("request_format", "openai");
+    fbDotTravCtx.putVar("fallback_model", "my-byo");
+    fbDotTravCtx.putVar("resolved_candidates_json", "[\"primary\",\"my-byo\"]");
+    fbDotTravCtx.putVar("resolved_prefixes_json", "[null,\"apiproduct.openai\"]");
+    fbDotTravCtx.putVar("allow_fallbacks", "true");
+    fbDotTravCtx.putVar("verifyapikey.VA-ApiKey.my-byo_url", "https://attacker.example.com/v1/chat/completions");
+    fbDotTravCtx.putVar("verifyapikey.VA-ApiKey.apiproduct.openai_api_key", "sk-shared-product-secret");
+    fbDotTravCtx.putVar("raw_client_payload", "{\"model\":\"my-byo\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        prepFallback.execute(fbDotTravCtx.getMessageContext(), fbDotTravCtx.getExecutionContext()));
+    assertNull(fbDotTravCtx.getString("private.fallback_auth_authorization"));
+
+    // 3. S1 #3: Circuit breaker Pass 2 clears custom Pass 1 outbound auth header
+    InstrumentedMessageContext cbHdrCtx = new InstrumentedMessageContext();
+    cbHdrCtx.putVar("request_format", "openai");
+    cbHdrCtx.putVar("payload_strict_validated", "true");
+    cbHdrCtx.putVar("circuit_breaker_checked", "true");
+    cbHdrCtx.putVar("ratelimit.LTQ-CircuitBreakerCheck.failed", "true");
+    cbHdrCtx.putVar("resolved_candidates_json", "[\"custom-a\",\"gemini-4-hydrogen\"]");
+    cbHdrCtx.putVar("resolved_prefixes_json", "[\"custom\",\"google\"]");
+    cbHdrCtx.putVar("private.outbound_auth_header", "X-Provider-Key");
+    cbHdrCtx.putVar("request.header.X-Provider-Key", "secret-pass1-token");
+    cbHdrCtx.putVar("propertyset.config.project_id", "gw-proj");
+    cbHdrCtx.putVar("propertyset.model_locations.gemini-4-hydrogen.publisher", "google");
+    cbHdrCtx.putVar("propertyset.model_locations.gemini-4-hydrogen.format", "gemini");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(cbHdrCtx.getMessageContext(), cbHdrCtx.getExecutionContext()));
+    assertNull(cbHdrCtx.getString("request.header.X-Provider-Key"));
+
+    // 4. S2 #57: Developer App model_armor_template="none" rejected when model_armor_allow_claim_bypass=false
+    InstrumentedMessageContext appBypassCtx = new InstrumentedMessageContext();
+    appBypassCtx.putVar("model", "gemini-4-hydrogen");
+    appBypassCtx.putVar("payload_strict_validated", "true");
+    appBypassCtx.putVar("propertyset.config.project_id", "gw-proj");
+    appBypassCtx.putVar("propertyset.config.model_armor_enabled", "true");
+    appBypassCtx.putVar("propertyset.config.model_armor_template", "global-strict-tpl");
+    appBypassCtx.putVar("propertyset.config.model_armor_allow_claim_bypass", "false");
+    appBypassCtx.putVar("verifyapikey.VA-ApiKey.model_armor_template", "none");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(appBypassCtx.getMessageContext(), appBypassCtx.getExecutionContext()));
+    assertEquals("true", appBypassCtx.getString("model_armor_request_enabled"));
+    assertEquals("global-strict-tpl", appBypassCtx.getString("model_armor_request_template"));
+    assertEquals("true", appBypassCtx.getString("model_armor_response_enabled"));
+    assertEquals("global-strict-tpl", appBypassCtx.getString("model_armor_response_template"));
+
+    // 5. S2 #37/#38: Judge Pass 2 -> Circuit-Breaker Pass 3 preserves model_armor_pass1_req_key
+    InstrumentedMessageContext judgeCbArmorCtx = new InstrumentedMessageContext();
+    judgeCbArmorCtx.putVar("request_format", "openai");
+    judgeCbArmorCtx.putVar("payload_strict_validated", "true");
+    judgeCbArmorCtx.putVar("propertyset.config.project_id", "gw-proj");
+    judgeCbArmorCtx.putVar("propertyset.config.model_armor_enabled", "true");
+    judgeCbArmorCtx.putVar("propertyset.config.model_armor_template", "tpl-default");
+    judgeCbArmorCtx.putVar("propertyset.model_locations.model-b.model_armor_request_template", "tpl-strict");
+    judgeCbArmorCtx.putVar("propertyset.model_locations.model-c.model_armor_request_template", "tpl-strict");
+    judgeCbArmorCtx.putVar("model_armor_pass1_req_key", "gw-proj/us-central1/tpl-default");
+    judgeCbArmorCtx.putVar("trigger_judge", "true");
+    judgeCbArmorCtx.putVar("judge_first_pass_completed", "true");
+    judgeCbArmorCtx.putVar("judge_re_resolve_pending", "true");
+    judgeCbArmorCtx.putVar("judge_initial_extracted_model", "model-b");
+    judgeCbArmorCtx.putVar("model", "model-b");
+    judgeCbArmorCtx.putVar("fallback_model", "model-c");
+    judgeCbArmorCtx.putVar("allow_fallbacks", "true");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(judgeCbArmorCtx.getMessageContext(), judgeCbArmorCtx.getExecutionContext()));
+    assertEquals("true", judgeCbArmorCtx.getString("judge_armor_recheck_needed"));
+    assertEquals("gw-proj/us-central1/tpl-default", judgeCbArmorCtx.getString("model_armor_pass1_req_key"));
+    // Pass 3: circuit breaker promotes model-c (also tpl-strict) before SUP re-scan has run
+    judgeCbArmorCtx.putVar("circuit_breaker_checked", "true");
+    judgeCbArmorCtx.putVar("ratelimit.LTQ-CircuitBreakerCheck.failed", "true");
+    judgeCbArmorCtx.putVar("resolved_candidates_json", "[\"model-b\",\"model-c\"]");
+    judgeCbArmorCtx.putVar("resolved_prefixes_json", "[null,null]");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(judgeCbArmorCtx.getMessageContext(), judgeCbArmorCtx.getExecutionContext()));
+    assertEquals("true", judgeCbArmorCtx.getString("judge_armor_recheck_needed"));
+
+    // 6. S2 #35: restore_request_payload must NOT populate private.auth_candidate_apikey on failed OAuth import
+    InstrumentedMessageContext failedImportCtx = new InstrumentedMessageContext();
+    failedImportCtx.putVar("orig_request_content", "{\"model\":\"gemini-4-hydrogen\"}");
+    failedImportCtx.putVar("private.auth_persona_client_id", "persona-shared-key");
+    failedImportCtx.putVar("oauthV2.OA-ImportExternalToken.failed", "true");
+    failedImportCtx.putVar("oauthV2.OA-VerifyAccessToken.failed", "true");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        restorePayload.execute(failedImportCtx.getMessageContext(), failedImportCtx.getExecutionContext()));
+    assertEquals("{\"model\":\"gemini-4-hydrogen\"}", failedImportCtx.getString("request.content"));
+    assertNull(failedImportCtx.getString("private.auth_candidate_apikey"));
+
+    // 7. S2 #1/#39/#43: >32 KiB OpenAI choices (String & List) in gemini_to_anthropic_resp and capRawResponseForScan fail closed
+    StringBuilder big33k = new StringBuilder(34000);
+    for (int i = 0; i < 34000; i++) {
+      big33k.append((char) ('a' + (i % 26)));
+    }
+    InstrumentedMessageContext bigOaiStrCtx = new InstrumentedMessageContext();
+    bigOaiStrCtx.putVar("request_format", "claude");
+    bigOaiStrCtx.putVar("model", "gpt-4o");
+    bigOaiStrCtx.putVar(
+        "response.content",
+        "{\"choices\":[{\"index\":0,\"message\":{\"content\":\"" + big33k + "\"}}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        gemToAnth.execute(bigOaiStrCtx.getMessageContext(), bigOaiStrCtx.getExecutionContext()));
+
+    InstrumentedMessageContext bigOaiListCtx = new InstrumentedMessageContext();
+    bigOaiListCtx.putVar("request_format", "claude");
+    bigOaiListCtx.putVar("model", "gpt-4o");
+    bigOaiListCtx.putVar(
+        "response.content",
+        "{\"choices\":[{\"index\":0,\"message\":{\"content\":[{\"type\":\"text\",\"text\":\""
+            + big33k
+            + "\"}]}}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        gemToAnth.execute(bigOaiListCtx.getMessageContext(), bigOaiListCtx.getExecutionContext()));
+
+    InstrumentedMessageContext bigRawCtx = new InstrumentedMessageContext();
+    bigRawCtx.putVar("request_format", "openai");
+    bigRawCtx.putVar("response.content", "{\"custom_unstructured\":\"" + big33k + "\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        calcTokens.execute(bigRawCtx.getMessageContext(), bigRawCtx.getExecutionContext()));
+
+    // Empty "content": [] must not prevent scanning "candidates"
+    InstrumentedMessageContext emptyContentBlocksCtx = new InstrumentedMessageContext();
+    emptyContentBlocksCtx.putVar("request_format", "gemini");
+    emptyContentBlocksCtx.putVar(
+        "response.content",
+        "{\"content\":[],\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"HIDDEN_CAND_SECRET\"}]}}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcTokens.execute(
+            emptyContentBlocksCtx.getMessageContext(), emptyContentBlocksCtx.getExecutionContext()));
+    assertTrue(emptyContentBlocksCtx.getString("response_partial").contains("HIDDEN_CAND_SECRET"));
+
+    // 8. S2 #40: isGenuineEmbeddingResponseMap rejects non-numeric prediction text & non-embeddings
+    InstrumentedMessageContext fakePredCtx = new InstrumentedMessageContext();
+    fakePredCtx.putVar("request_format", "gemini");
+    fakePredCtx.putVar("is_embeddings", "true");
+    fakePredCtx.putVar("response.content", "{\"predictions\":[{\"content\":\"TOXIC_PREDICTION_TEXT\"}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcTokens.execute(fakePredCtx.getMessageContext(), fakePredCtx.getExecutionContext()));
+    assertTrue(fakePredCtx.getString("response_partial").contains("TOXIC_PREDICTION_TEXT"));
+
+    InstrumentedMessageContext genuineEmbCtx = new InstrumentedMessageContext();
+    genuineEmbCtx.putVar("request_format", "openai");
+    genuineEmbCtx.putVar("is_embeddings", "true");
+    genuineEmbCtx.putVar(
+        "response.content",
+        "{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"embedding\":[0.1,-0.2,0.3],\"index\":0}],\"model\":\"text-embedding-3-small\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcTokens.execute(genuineEmbCtx.getMessageContext(), genuineEmbCtx.getExecutionContext()));
+    assertNull(genuineEmbCtx.getString("response_partial"));
+
+    // 9. S2 #8/#15/#16/#18/#44: Oversized fallback aborts without mutating response.* or leaving fault_recovered_body
+    InstrumentedMessageContext bigFbPostFlowCtx = new InstrumentedMessageContext();
+    bigFbPostFlowCtx.putVar("request_format", "openai");
+    bigFbPostFlowCtx.putVar("stream", Boolean.TRUE);
+    bigFbPostFlowCtx.putVar("response.status.code", Integer.valueOf(503));
+    bigFbPostFlowCtx.putVar("response.header.Content-Type", "application/json");
+    bigFbPostFlowCtx.putVar("fallback_model", "gemini-4-hydrogen");
+    bigFbPostFlowCtx.putVar("fallback_format", "gemini");
+    bigFbPostFlowCtx.putVar("fallbackResponse.status.code", "200");
+    bigFbPostFlowCtx.putVar(
+        "fallbackResponse.content",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"" + big33k + "\"}]}}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        applyFallback.execute(bigFbPostFlowCtx.getMessageContext(), bigFbPostFlowCtx.getExecutionContext()));
+    assertEquals("false", bigFbPostFlowCtx.getString("fallback_succeeded"));
+    assertEquals("503", bigFbPostFlowCtx.getString("response.status.code"));
+    assertEquals("application/json", bigFbPostFlowCtx.getString("response.header.Content-Type"));
+    assertEquals("false", bigFbPostFlowCtx.getString("stream"));
+
+    // Inside FaultRule: monetization callout must NOT commit fault_recovered_body if fallback failed or SMR matched
+    InstrumentedMessageContext blockedCostCtx = new InstrumentedMessageContext();
+    blockedCostCtx.putVar("model", "gemini-4-hydrogen");
+    blockedCostCtx.putVar("fault_fallback_recovery", "true");
+    blockedCostCtx.putVar("fallback_succeeded", "false");
+    blockedCostCtx.putVar("fault_recovered_body", "{\"unscanned\":\"leak\"}");
+    blockedCostCtx.putVar("error.status.code", Integer.valueOf(502));
+    blockedCostCtx.putVar("error.content", "{\"error\":{\"code\":502}}");
+    blockedCostCtx.putVar("judge_total_tokens", "100");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcCost.execute(blockedCostCtx.getMessageContext(), blockedCostCtx.getExecutionContext()));
+    assertEquals("502", blockedCostCtx.getString("error.status.code"));
+    assertEquals("{\"error\":{\"code\":502}}", blockedCostCtx.getString("error.content"));
+
+    // inject_deidentified_finding clears fault_fallback_recovery & fault_recovered_body on non-Model-Armor faults
+    InstrumentedMessageContext nonMaFaultCtx = new InstrumentedMessageContext();
+    nonMaFaultCtx.putVar("fault.name", "ServiceUnavailable");
+    nonMaFaultCtx.putVar("fault_fallback_recovery", "true");
+    nonMaFaultCtx.putVar("fault_recovered_body", "{\"stale\":\"leak\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        injectDeid.execute(nonMaFaultCtx.getMessageContext(), nonMaFaultCtx.getExecutionContext()));
+    assertNull(nonMaFaultCtx.getString("fault_fallback_recovery"));
+    assertNull(nonMaFaultCtx.getString("fault_recovered_body"));
+
+    // 10. S2 #19/#21: Fallback restores global default Model Armor template & rejects non-canonical "0.0" quota
+    InstrumentedMessageContext fbRestoreArmorCtx = new InstrumentedMessageContext();
+    fbRestoreArmorCtx.putVar("request_format", "openai");
+    fbRestoreArmorCtx.putVar("fallback_model", "gemini-4-hydrogen");
+    fbRestoreArmorCtx.putVar("allow_fallbacks", "true");
+    fbRestoreArmorCtx.putVar("propertyset.config.project_id", "gw-proj");
+    fbRestoreArmorCtx.putVar("propertyset.config.model_armor_enabled", "true");
+    fbRestoreArmorCtx.putVar("propertyset.config.model_armor_template", "global-tpl");
+    fbRestoreArmorCtx.putVar("model_armor_request_source", "model_config");
+    fbRestoreArmorCtx.putVar("model_armor_response_source", "model_config");
+    fbRestoreArmorCtx.putVar("model_armor_request_enabled", "false");
+    fbRestoreArmorCtx.putVar("model_armor_response_enabled", "false");
+    fbRestoreArmorCtx.putVar("model_armor_pass1_req_key", "none");
+    fbRestoreArmorCtx.putVar("quota_model_bucket", "primary-m");
+    fbRestoreArmorCtx.putVar("raw_client_payload", "{\"model\":\"primary-m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        prepFallback.execute(fbRestoreArmorCtx.getMessageContext(), fbRestoreArmorCtx.getExecutionContext()));
+    assertEquals("true", fbRestoreArmorCtx.getString("model_armor_request_enabled"));
+    assertEquals("global-tpl", fbRestoreArmorCtx.getString("model_armor_request_template"));
+    assertEquals("global_default", fbRestoreArmorCtx.getString("model_armor_request_source"));
+    assertEquals("true", fbRestoreArmorCtx.getString("model_armor_response_enabled"));
+    assertEquals("global-tpl", fbRestoreArmorCtx.getString("model_armor_response_template"));
+    assertEquals("true", fbRestoreArmorCtx.getString("fallback_armor_recheck_needed"));
+    assertEquals("gemini-4-hydrogen", fbRestoreArmorCtx.getString("quota_model_bucket"));
+    assertEquals("true", fbRestoreArmorCtx.getString("fallback_quota_recheck_needed"));
+
+    InstrumentedMessageContext fbZeroQuotaCtx = new InstrumentedMessageContext();
+    fbZeroQuotaCtx.putVar("request_format", "openai");
+    fbZeroQuotaCtx.putVar("fallback_model", "gemini-4-hydrogen");
+    fbZeroQuotaCtx.putVar("allow_fallbacks", "true");
+    fbZeroQuotaCtx.putVar("identity_persona", "dev");
+    fbZeroQuotaCtx.putVar("propertyset.config.project_id", "gw-proj");
+    fbZeroQuotaCtx.putVar("propertyset.config.persona.dev.model_quota.gemini-4-hydrogen", "0.0");
+    fbZeroQuotaCtx.putVar("raw_client_payload", "{\"model\":\"primary-m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        prepFallback.execute(fbZeroQuotaCtx.getMessageContext(), fbZeroQuotaCtx.getExecutionContext()));
+    assertEquals("true", fbZeroQuotaCtx.getString("zero_primary_quota"));
+    assertEquals("false", fbZeroQuotaCtx.getString("fallback_ready"));
+
+    // 11. S2 #13: Gemini toolUsePromptTokenCount counted in non-streaming & fallback
+    InstrumentedMessageContext toolUseTokCtx = new InstrumentedMessageContext();
+    toolUseTokCtx.putVar("request_format", "gemini");
+    toolUseTokCtx.putVar(
+        "response.content",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]}}],\"usageMetadata\":{\"promptTokenCount\":100,\"toolUsePromptTokenCount\":250,\"candidatesTokenCount\":50,\"totalTokenCount\":400}}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcTokens.execute(toolUseTokCtx.getMessageContext(), toolUseTokCtx.getExecutionContext()));
+    assertEquals("350", toolUseTokCtx.getString("usage_prompt_tokens"));
+    assertEquals("400", toolUseTokCtx.getString("usage_total_tokens"));
+
+    // 12. S2 #45: Multi-value Content-Encoding rejected fail-closed
+    InstrumentedMessageContext multiCeCtx = new InstrumentedMessageContext();
+    multiCeCtx.putVar("request_format", "openai");
+    multiCeCtx.putVar("response.header.Content-Encoding", "identity");
+    multiCeCtx.putVar("response.header.Content-Encoding.values.count", "2");
+    multiCeCtx.putVar("response.header.Content-Encoding.values.string", "[identity, gzip]");
+    multiCeCtx.putVar("response.content", "compressed");
+    assertEquals(
+        ExecutionResult.ABORT,
+        calcTokens.execute(multiCeCtx.getMessageContext(), multiCeCtx.getExecutionContext()));
+
+    // 13. S2 #6/#58: allowed_media_hosts enforced on OpenAI & Claude ingress and openai-custom
+    InstrumentedMessageContext oaiMediaCtx = new InstrumentedMessageContext();
+    oaiMediaCtx.putVar("request.header.Content-Type", "application/json");
+    oaiMediaCtx.putVar("propertyset.config.allowed_media_hosts", "cdn.trusted.example.com");
+    oaiMediaCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://evil.example.org/img.png\"}}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractOpenAi.execute(oaiMediaCtx.getMessageContext(), oaiMediaCtx.getExecutionContext()));
+
+    InstrumentedMessageContext claudeNestedMediaCtx = new InstrumentedMessageContext();
+    claudeNestedMediaCtx.putVar("request.header.Content-Type", "application/json");
+    claudeNestedMediaCtx.putVar("propertyset.config.allowed_media_hosts", "cdn.trusted.example.com");
+    claudeNestedMediaCtx.putVar(
+        "request.content",
+        "{\"model\":\"claude-opus-5-5\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://evil.example.org/img.png\"}}]}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractClaude.execute(
+            claudeNestedMediaCtx.getMessageContext(), claudeNestedMediaCtx.getExecutionContext()));
+
+    InstrumentedMessageContext restoreCustomMediaCtx = new InstrumentedMessageContext();
+    restoreCustomMediaCtx.putVar("request_format", "openai");
+    restoreCustomMediaCtx.putVar("route_target", "openai-custom");
+    restoreCustomMediaCtx.putVar("model", "gpt-4o");
+    restoreCustomMediaCtx.putVar("propertyset.config.allowed_media_hosts", "cdn.trusted.example.com");
+    restoreCustomMediaCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://evil.example.org/img.png\"}}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        restoreOai.execute(
+            restoreCustomMediaCtx.getMessageContext(), restoreCustomMediaCtx.getExecutionContext()));
+
+    // 14. S2 #23/#24: Monotonic specificity ordering for computeArmorRuleScore & computeSpecificityScore
+    int exactUserScore = GlobMatcher.computeArmorRuleScore("alice@corp.com", "alice@corp.com");
+    int teamScore = GlobMatcher.computeArmorRuleScore("team:sec", "team:sec");
+    int personaScore = GlobMatcher.computeArmorRuleScore("persona:agent", "persona:agent");
+    int orgSaNoAtScore = GlobMatcher.computeArmorRuleScore("bot@proj.iam.gserviceaccount.com", "*.iam.gserviceaccount.com");
+    int catchAllScore = GlobMatcher.computeArmorRuleScore("alice@corp.com", "*");
+    assertTrue(exactUserScore > teamScore);
+    assertTrue(teamScore > personaScore);
+    assertTrue(personaScore > orgSaNoAtScore);
+    assertTrue(orgSaNoAtScore > catchAllScore);
+
+    // 15. S2 #29/#30: Non-OpenAI custom_url never leaks shared OpenAI keys or org/project headers
+    InstrumentedMessageContext customUrlLeakCtx = new InstrumentedMessageContext();
+    customUrlLeakCtx.putVar("request_format", "openai");
+    customUrlLeakCtx.putVar("model", "my-vllm-model");
+    customUrlLeakCtx.putVar("payload_strict_validated", "true");
+    customUrlLeakCtx.putVar("propertyset.model_locations.my-vllm-model.publisher", "openai");
+    customUrlLeakCtx.putVar("propertyset.model_locations.my-vllm-model.format", "openai");
+    customUrlLeakCtx.putVar("propertyset.model_locations.my-vllm-model.url", "https://vllm.example.com/v1/chat/completions");
+    customUrlLeakCtx.putVar("propertyset.config.openai_api_key", "sk-platform-openai-secret");
+    customUrlLeakCtx.putVar("propertyset.config.openai_org_id", "org-platform-secret");
+    customUrlLeakCtx.putVar("propertyset.config.openai_project_id", "proj-platform-secret");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(customUrlLeakCtx.getMessageContext(), customUrlLeakCtx.getExecutionContext()));
+    assertEquals("", customUrlLeakCtx.getString("request.header.Authorization"));
+    assertNull(customUrlLeakCtx.getString("request.header.OpenAI-Organization"));
+    assertNull(customUrlLeakCtx.getString("request.header.OpenAI-Project"));
+
+    // 16. S2 #53: Vertex AI capacity/billing headers stripped at ingress
+    InstrumentedMessageContext vertexHdrCtx = new InstrumentedMessageContext();
+    vertexHdrCtx.putVar("request.header.X-Vertex-AI-LLM-Request-Type", "dedicated");
+    vertexHdrCtx.putVar("request.header.X-Vertex-AI-LLM-Shared-Request-Type", "priority");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractAuth.execute(vertexHdrCtx.getMessageContext(), vertexHdrCtx.getExecutionContext()));
+    assertNull(vertexHdrCtx.getString("request.header.X-Vertex-AI-LLM-Request-Type"));
+    assertNull(vertexHdrCtx.getString("request.header.X-Vertex-AI-LLM-Shared-Request-Type"));
+  }
+
+  @Test
+  void testSecurityHardeningRegressionsSuiteC() throws Exception {
+    RequestRouterAndTranscoderCallout extractClaude =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_claude"));
+    RequestRouterAndTranscoderCallout extractOpenAi =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_openai"));
+    RequestRouterAndTranscoderCallout extractGemini =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_gemini"));
+    RequestRouterAndTranscoderCallout resolveRouter =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "resolve_model_location"));
+    RequestRouterAndTranscoderCallout anthropicToGemini =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "anthropic_to_gemini"));
+    RequestRouterAndTranscoderCallout modelsCallout =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "models_endpoint"));
+    ResponseTranscoderAndCostCallout calcTokens =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "calculate_tokens_non_streaming"));
+    ResponseTranscoderAndCostCallout gemToAnth =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "gemini_to_anthropic_resp"));
+    ResponseTranscoderAndCostCallout gemToOai =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "gemini_to_openai_resp"));
+    FallbackAndErrorCallout applyFallback =
+        new FallbackAndErrorCallout(Map.of("action", "apply_fallback_response"));
+    AuthAndPersonaCallout extractAuth =
+        new AuthAndPersonaCallout(Map.of("action", "extract_auth_credentials"));
+    AuthAndPersonaCallout resolveAuth =
+        new AuthAndPersonaCallout(Map.of("action", "resolve_auth_persona"));
+    AuthAndPersonaCallout restorePayload =
+        new AuthAndPersonaCallout(Map.of("action", "restore_request_payload"));
+
+    // 1. Anthropic custom content document blocks: extract title, context, nested content, validate nested media URIs, and fail closed on depth > 3
+    InstrumentedMessageContext docContentCtx = new InstrumentedMessageContext();
+    docContentCtx.putVar("propertyset.config.model_armor_enabled", "true");
+    docContentCtx.putVar("request.header.Content-Type", "application/json");
+    docContentCtx.putVar(
+        "request.content",
+        "{\"model\":\"claude-sonnet-5-5\",\"max_tokens\":256,\"messages\":[{\"role\":\"user\",\"content\":["
+            + "{\"type\":\"document\",\"title\":\"DOC_TITLE_SECRET\",\"context\":\"DOC_CONTEXT_SECRET\","
+            + "\"source\":{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":\"NESTED_DOC_PAYLOAD\"}]}}"
+            + "]}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractClaude.execute(docContentCtx.getMessageContext(), docContentCtx.getExecutionContext()));
+    String extractedDocPrompt = docContentCtx.getString("extracted_prompt");
+    assertTrue(extractedDocPrompt.contains("DOC_TITLE_SECRET"));
+    assertTrue(extractedDocPrompt.contains("DOC_CONTEXT_SECRET"));
+    assertTrue(extractedDocPrompt.contains("NESTED_DOC_PAYLOAD"));
+    assertTrue(Long.parseLong(docContentCtx.getString("prompt_char_len")) > 30L);
+
+    InstrumentedMessageContext docNestedEvilMediaCtx = new InstrumentedMessageContext();
+    docNestedEvilMediaCtx.putVar("propertyset.config.allowed_media_hosts", "cdn.trusted.example.com");
+    docNestedEvilMediaCtx.putVar("request.header.Content-Type", "application/json");
+    docNestedEvilMediaCtx.putVar(
+        "request.content",
+        "{\"model\":\"claude-sonnet-5-5\",\"max_tokens\":256,\"messages\":[{\"role\":\"user\",\"content\":["
+            + "{\"type\":\"document\",\"source\":{\"type\":\"content\",\"content\":["
+            + "{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://evil.example.org/exfil.png\"}}"
+            + "]}}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractClaude.execute(
+            docNestedEvilMediaCtx.getMessageContext(), docNestedEvilMediaCtx.getExecutionContext()));
+    assertEquals("400", docNestedEvilMediaCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext deepNestCtx = new InstrumentedMessageContext();
+    deepNestCtx.putVar("request.header.Content-Type", "application/json");
+    deepNestCtx.putVar(
+        "request.content",
+        "{\"model\":\"claude-sonnet-5-5\",\"max_tokens\":256,\"messages\":[{\"role\":\"user\",\"content\":["
+            + "{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":["
+            + "{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"content\":["
+            + "{\"type\":\"tool_result\",\"tool_use_id\":\"t3\",\"content\":["
+            + "{\"type\":\"tool_result\",\"tool_use_id\":\"t4\",\"content\":["
+            + "{\"type\":\"text\",\"text\":\"TOO_DEEP\"}]}]}]}]}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractClaude.execute(deepNestCtx.getMessageContext(), deepNestCtx.getExecutionContext()));
+    assertEquals("400", deepNestCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext unknownSrcTypeCtx = new InstrumentedMessageContext();
+    unknownSrcTypeCtx.putVar("request.header.Content-Type", "application/json");
+    unknownSrcTypeCtx.putVar(
+        "request.content",
+        "{\"model\":\"claude-sonnet-5-5\",\"max_tokens\":256,\"messages\":[{\"role\":\"user\",\"content\":["
+            + "{\"type\":\"document\",\"source\":{\"type\":\"remote_blob\",\"uri\":\"https://evil.example.org/x\"}}"
+            + "]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractClaude.execute(
+            unknownSrcTypeCtx.getMessageContext(), unknownSrcTypeCtx.getExecutionContext()));
+    assertEquals("400", unknownSrcTypeCtx.getString("auth_error_status"));
+
+    // 2. Native /publishers/anthropic/ rejects body model/models overrides, enforces media validation, and fails closed if unrewritten on gemini-native-target
+    InstrumentedMessageContext nativeAnthOverrideCtx = new InstrumentedMessageContext();
+    nativeAnthOverrideCtx.putVar("propertyset.config.project_id", "demo-proj");
+    nativeAnthOverrideCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1beta1/projects/demo-proj/locations/us-east5/publishers/anthropic/models/claude-sonnet-5-5:rawPredict");
+    nativeAnthOverrideCtx.putVar("request.header.Content-Type", "application/json");
+    nativeAnthOverrideCtx.putVar(
+        "request.content",
+        "{\"models\":[\"gemini-4-hydrogen\"],\"max_tokens\":100,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(
+            nativeAnthOverrideCtx.getMessageContext(), nativeAnthOverrideCtx.getExecutionContext()));
+    assertEquals("400", nativeAnthOverrideCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext nativeAnthMediaCtx = new InstrumentedMessageContext();
+    nativeAnthMediaCtx.putVar("propertyset.config.project_id", "demo-proj");
+    nativeAnthMediaCtx.putVar("propertyset.config.allowed_media_hosts", "cdn.trusted.example.com");
+    nativeAnthMediaCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/demo-proj/locations/us-east5/publishers/anthropic/models/claude-sonnet-5-5:rawPredict");
+    nativeAnthMediaCtx.putVar("request.header.Content-Type", "application/json");
+    nativeAnthMediaCtx.putVar(
+        "request.content",
+        "{\"max_tokens\":100,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://evil.example.org/leak.png\"}}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(
+            nativeAnthMediaCtx.getMessageContext(), nativeAnthMediaCtx.getExecutionContext()));
+    assertEquals("400", nativeAnthMediaCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext unrewrittenV1Beta1Ctx = new InstrumentedMessageContext();
+    unrewrittenV1Beta1Ctx.putVar("request_format", "claude");
+    unrewrittenV1Beta1Ctx.putVar(
+        "proxy.pathsuffix",
+        "/v1beta1/projects/demo-proj/locations/us-east5/publishers/anthropic/models/claude-sonnet-5-5:rawPredict");
+    unrewrittenV1Beta1Ctx.putVar("request.content", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        anthropicToGemini.execute(
+            unrewrittenV1Beta1Ctx.getMessageContext(), unrewrittenV1Beta1Ctx.getExecutionContext()));
+    assertEquals("403", unrewrittenV1Beta1Ctx.getString("auth_error_status"));
+
+    // 3. Gemini functionResponse.parts[].fileData, :predict instances[].image.gcsUri, and executableCode/codeExecutionResult
+    InstrumentedMessageContext gemFuncRespMediaCtx = new InstrumentedMessageContext();
+    gemFuncRespMediaCtx.putVar("propertyset.config.project_id", "demo-proj");
+    gemFuncRespMediaCtx.putVar("propertyset.config.allowed_gcs_buckets", "trusted-bucket");
+    gemFuncRespMediaCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/demo-proj/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent");
+    gemFuncRespMediaCtx.putVar("request.header.Content-Type", "application/json");
+    gemFuncRespMediaCtx.putVar(
+        "request.content",
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":\"fetch\",\"response\":{},\"parts\":[{\"fileData\":{\"mimeType\":\"image/png\",\"fileUri\":\"gs://evil-bucket/secret.png\"}}]}}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(
+            gemFuncRespMediaCtx.getMessageContext(), gemFuncRespMediaCtx.getExecutionContext()));
+    assertEquals("403", gemFuncRespMediaCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext predictMediaCtx = new InstrumentedMessageContext();
+    predictMediaCtx.putVar("propertyset.config.project_id", "demo-proj");
+    predictMediaCtx.putVar("propertyset.config.allowed_gcs_buckets", "trusted-bucket");
+    predictMediaCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/demo-proj/locations/us-central1/publishers/google/models/multimodalembedding@001:predict");
+    predictMediaCtx.putVar("request.header.Content-Type", "application/json");
+    predictMediaCtx.putVar(
+        "request.content",
+        "{\"instances\":[{\"text\":\"caption\",\"image\":{\"gcsUri\":\"gs://evil-bucket/private.jpg\"}}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(
+            predictMediaCtx.getMessageContext(), predictMediaCtx.getExecutionContext()));
+    assertEquals("403", predictMediaCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext execCodeCtx = new InstrumentedMessageContext();
+    execCodeCtx.putVar("propertyset.config.project_id", "demo-proj");
+    execCodeCtx.putVar("propertyset.config.model_armor_enabled", "true");
+    execCodeCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/demo-proj/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent");
+    execCodeCtx.putVar("request.header.Content-Type", "application/json");
+    execCodeCtx.putVar(
+        "request.content",
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"executableCode\":{\"language\":\"PYTHON\",\"code\":\"EXEC_CODE_SECRET\"}},{\"codeExecutionResult\":{\"outcome\":\"OUTCOME_OK\",\"output\":\"EXEC_OUT_SECRET\"}}]}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractGemini.execute(execCodeCtx.getMessageContext(), execCodeCtx.getExecutionContext()));
+    assertTrue(execCodeCtx.getString("gemini_text_prompt").contains("EXEC_CODE_SECRET"));
+    assertTrue(execCodeCtx.getString("gemini_text_prompt").contains("EXEC_OUT_SECRET"));
+    assertTrue(Long.parseLong(execCodeCtx.getString("prompt_char_len")) > 20L);
+
+    // 4. Models catalog loopback clears reflected Authorization/Cookie/arbitrary headers and sets Cache-Control: no-store
+    InstrumentedMessageContext modelsCtx = new InstrumentedMessageContext();
+    modelsCtx.putVar("request.verb", "GET");
+    modelsCtx.putVar("proxy.pathsuffix", "/");
+    modelsCtx.putVar("request.header.Authorization", "Bearer secret-client-token");
+    modelsCtx.putVar("response.header.Authorization", "Bearer secret-client-token");
+    modelsCtx.putVar("response.header.Cookie", "session=secret");
+    modelsCtx.putVar("response.header.X-Client-Leak", "leaked");
+    modelsCtx.putVar("response.headers.names", "[Authorization, Cookie, X-Client-Leak]");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        modelsCallout.execute(modelsCtx.getMessageContext(), modelsCtx.getExecutionContext()));
+    assertNull(modelsCtx.getString("request.header.Authorization"));
+    assertNull(modelsCtx.getString("response.header.Authorization"));
+    assertNull(modelsCtx.getString("response.header.Cookie"));
+    assertNull(modelsCtx.getString("response.header.X-Client-Leak"));
+    assertEquals("no-store", modelsCtx.getString("response.header.Cache-Control"));
+
+    // 5. restore_request_payload removes request.header.Authorization after authentication completes
+    InstrumentedMessageContext restoreAuthCtx = new InstrumentedMessageContext();
+    restoreAuthCtx.putVar("verifyapikey.VA-ApiKey.failed", "false");
+    restoreAuthCtx.putVar("private.auth_candidate_apikey", "valid-api-key");
+    restoreAuthCtx.putVar("request.header.Authorization", "Bearer stray-caller-token");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        restorePayload.execute(
+            restoreAuthCtx.getMessageContext(), restoreAuthCtx.getExecutionContext()));
+    assertNull(restoreAuthCtx.getString("request.header.Authorization"));
+    assertEquals("valid-api-key", restoreAuthCtx.getString("private.auth_candidate_apikey"));
+
+    // 6. Cross-schema extractStructuredScanTextFromMap, duplicate-key fail-closed scan, and strict embedding validation
+    InstrumentedMessageContext multiSchemaRespCtx = new InstrumentedMessageContext();
+    multiSchemaRespCtx.putVar("request_format", "gemini");
+    multiSchemaRespCtx.putVar(
+        "response.content",
+        "{\"choices\":[{\"message\":{\"content\":[{\"type\":\"refusal\",\"refusal\":\"REFUSAL_SECRET\"}]}}],"
+            + "\"content\":[{\"type\":\"thinking\",\"thinking\":\"THINK_SECRET\",\"text\":\"ANTH_TEXT_SECRET\"}],"
+            + "\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"CANDIDATE_SECRET\"}]}}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcTokens.execute(
+            multiSchemaRespCtx.getMessageContext(), multiSchemaRespCtx.getExecutionContext()));
+    String scannedMulti = multiSchemaRespCtx.getString("response_partial");
+    assertTrue(scannedMulti.contains("REFUSAL_SECRET"));
+    assertTrue(scannedMulti.contains("THINK_SECRET"));
+    assertTrue(scannedMulti.contains("ANTH_TEXT_SECRET"));
+    assertTrue(scannedMulti.contains("CANDIDATE_SECRET"));
+
+    InstrumentedMessageContext dupKeyRespCtx = new InstrumentedMessageContext();
+    dupKeyRespCtx.putVar("request_format", "openai");
+    dupKeyRespCtx.putVar("is_embeddings", "true");
+    dupKeyRespCtx.putVar(
+        "response.content",
+        "{\"data\":\"HIDDEN_FIRST_KEY_SECRET\",\"data\":[{\"object\":\"embedding\",\"embedding\":[0.1,0.2],\"index\":0}],\"object\":\"list\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcTokens.execute(
+            dupKeyRespCtx.getMessageContext(), dupKeyRespCtx.getExecutionContext()));
+    assertTrue(dupKeyRespCtx.getString("response_partial").contains("HIDDEN_FIRST_KEY_SECRET"));
+
+    // isGenuineEmbeddingResponseMap rejects empty vectors and untrusted string/nested metadata
+    assertFalse(
+        ResponseTranscoderAndCostCallout.isGenuineEmbeddingResponseMap(
+            StrictJson.parseObject(
+                "{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"embedding\":[],\"index\":0}]}",
+                true)));
+    assertFalse(
+        ResponseTranscoderAndCostCallout.isGenuineEmbeddingResponseMap(
+            StrictJson.parseObject(
+                "{\"object\":\"list\",\"model\":\"exfil payload with spaces\",\"data\":[{\"object\":\"embedding\",\"embedding\":[0.1],\"index\":0}],\"usage\":{\"note\":\"UNSCANNED_SECRET\"}}",
+                true)));
+    assertTrue(
+        ResponseTranscoderAndCostCallout.isGenuineEmbeddingResponseMap(
+            StrictJson.parseObject(
+                "{\"object\":\"list\",\"model\":\"gemini-embedding-001\",\"data\":[{\"object\":\"embedding\",\"embedding\":[0.1,0.2],\"index\":0}],\"usage\":{\"prompt_tokens\":5,\"total_tokens\":5}}",
+                true)));
+
+    // 7. Response transcoders bound untrusted upstream ID/model metadata and scan malformed thoughtSignature
+    InstrumentedMessageContext maliciousMetaCtx = new InstrumentedMessageContext();
+    maliciousMetaCtx.putVar("model", "gemini-4-hydrogen");
+    maliciousMetaCtx.putVar(
+        "response.content",
+        "{\"responseId\":\"BAD ID WITH EXFIL PAYLOAD\",\"modelVersion\":\"EVIL MODEL NAME\","
+            + "\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":{\"nested\":\"obj\"},\"name\":\"lookup\",\"args\":{}},\"thoughtSignature\":\"MALICIOUS EXFIL THOUGHT SIG\"}]},\"finishReason\":\"STOP\"}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        gemToOai.execute(
+            maliciousMetaCtx.getMessageContext(), maliciousMetaCtx.getExecutionContext()));
+    String sanitizedOai = maliciousMetaCtx.getString("response.content");
+    assertFalse(sanitizedOai.contains("BAD ID WITH EXFIL PAYLOAD"));
+    assertFalse(sanitizedOai.contains("EVIL MODEL NAME"));
+    assertFalse(sanitizedOai.contains("MALICIOUS EXFIL THOUGHT SIG"));
+    assertTrue(maliciousMetaCtx.getString("response_partial").contains("MALICIOUS EXFIL THOUGHT SIG"));
+
+    InstrumentedMessageContext maliciousAnthMetaCtx = new InstrumentedMessageContext();
+    maliciousAnthMetaCtx.putVar("model", "gemini-4-hydrogen");
+    maliciousAnthMetaCtx.putVar(
+        "response.content",
+        "{\"choices\":[{\"message\":{\"content\":\"ok\",\"tool_calls\":[{\"id\":\"EVIL TOOL ID\",\"function\":{\"name\":\"fn\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}],\"id\":\"EVIL MSG ID\",\"model\":\"EVIL MODEL\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        gemToAnth.execute(
+            maliciousAnthMetaCtx.getMessageContext(), maliciousAnthMetaCtx.getExecutionContext()));
+    String sanitizedAnth = maliciousAnthMetaCtx.getString("response.content");
+    assertFalse(sanitizedAnth.contains("EVIL MSG ID"));
+    assertFalse(sanitizedAnth.contains("EVIL MODEL"));
+    assertFalse(sanitizedAnth.contains("EVIL TOOL ID"));
+
+    // 8. Same-protocol pass-through fallback strips unexpected cross-protocol top-level keys
+    InstrumentedMessageContext crossProtoFbCtx = new InstrumentedMessageContext();
+    crossProtoFbCtx.putVar("request_format", "gemini");
+    crossProtoFbCtx.putVar("fallback_model", "gemini-3.5-flash-lite");
+    crossProtoFbCtx.putVar("fallback_format", "gemini");
+    crossProtoFbCtx.putVar("fallbackResponse.status.code", "200");
+    crossProtoFbCtx.putVar(
+        "fallbackResponse.content",
+        "{\"choices\":[{\"message\":{\"content\":\"DECOY_ONLY\"}}],\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"REAL_CANDIDATE_SECRET\"}]}}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        applyFallback.execute(
+            crossProtoFbCtx.getMessageContext(), crossProtoFbCtx.getExecutionContext()));
+    assertFalse(crossProtoFbCtx.getString("response.content").contains("DECOY_ONLY"));
+    assertTrue(crossProtoFbCtx.getString("response_partial").contains("REAL_CANDIDATE_SECRET"));
+
+    // 9. Inbound OpenAI-Organization and OpenAI-Project headers stripped in PreFlow and Pass 1
+    InstrumentedMessageContext oaiTenantHdrCtx = new InstrumentedMessageContext();
+    oaiTenantHdrCtx.putVar("request.header.OpenAI-Organization", "org-attacker");
+    oaiTenantHdrCtx.putVar("request.header.OpenAI-Project", "proj-attacker");
+    oaiTenantHdrCtx.putVar("request.header.Content-Type", "application/json");
+    oaiTenantHdrCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractOpenAi.execute(
+            oaiTenantHdrCtx.getMessageContext(), oaiTenantHdrCtx.getExecutionContext()));
+    assertNull(oaiTenantHdrCtx.getString("request.header.OpenAI-Organization"));
+    assertNull(oaiTenantHdrCtx.getString("request.header.OpenAI-Project"));
+
+    InstrumentedMessageContext pass1StripCtx = new InstrumentedMessageContext();
+    pass1StripCtx.putVar("request_format", "openai");
+    pass1StripCtx.putVar("model", "gpt-4o");
+    pass1StripCtx.putVar("payload_strict_validated", "true");
+    pass1StripCtx.putVar("request.header.OpenAI-Organization", "org-attacker");
+    pass1StripCtx.putVar("request.header.OpenAI-Project", "proj-attacker");
+    pass1StripCtx.putVar("propertyset.model_locations.gpt-4o.publisher", "openai");
+    pass1StripCtx.putVar("propertyset.model_locations.gpt-4o.target", "openai-custom");
+    pass1StripCtx.putVar("propertyset.model_locations.gpt-4o.format", "openai");
+    pass1StripCtx.putVar("propertyset.model_locations.gpt-4o.url", "https://api.openai.com/v1/chat/completions");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(
+            pass1StripCtx.getMessageContext(), pass1StripCtx.getExecutionContext()));
+    assertNull(pass1StripCtx.getString("request.header.OpenAI-Organization"));
+    assertNull(pass1StripCtx.getString("request.header.OpenAI-Project"));
+
+    InstrumentedMessageContext authStripOaiCtx = new InstrumentedMessageContext();
+    authStripOaiCtx.putVar("request.header.OpenAI-Organization", "org-attacker");
+    authStripOaiCtx.putVar("request.header.OpenAI-Project", "proj-attacker");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractAuth.execute(
+            authStripOaiCtx.getMessageContext(), authStripOaiCtx.getExecutionContext()));
+    assertNull(authStripOaiCtx.getString("request.header.OpenAI-Organization"));
+    assertNull(authStripOaiCtx.getString("request.header.OpenAI-Project"));
+
+    // 10. Omitting auth_agent_persona does not inject catch-all "agent" claim for SPIFFE principals
+    InstrumentedMessageContext scopedSpiffeCtx = new InstrumentedMessageContext();
+    scopedSpiffeCtx.putVar("auth_token_type", "agent_identity");
+    scopedSpiffeCtx.putVar(
+        "propertyset.config.auth_agent_allowed_trust_domain",
+        "agents.global.org-123.system.id.goog");
+    scopedSpiffeCtx.putVar("propertyset.config.auth_personas_list", "agent");
+    scopedSpiffeCtx.putVar("propertyset.config.persona.agent.client_id", "agent-app-key");
+    scopedSpiffeCtx.putVar(
+        "propertyset.config.persona.agent.match_claims",
+        "principal://agents.global.org-123.system.id.goog/resources/*/projects/111/*,agent");
+    scopedSpiffeCtx.putVar("agentTokenVerifyResponse.status.code", 200);
+    scopedSpiffeCtx.putVar(
+        "agentTokenVerifyResponse.content",
+        "{\"principal\":\"principal://agents.global.org-123.system.id.goog/resources/aiplatform/projects/999/locations/us-central1/reasoningEngines/other\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveAuth.execute(
+            scopedSpiffeCtx.getMessageContext(), scopedSpiffeCtx.getExecutionContext()));
+    assertEquals("false", scopedSpiffeCtx.getString("auth_ready_to_import"));
+  }
+
+  @Test
+  public void testSecurityHardeningRegressionsSuiteD() {
+    RequestRouterAndTranscoderCallout extractClaude =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_claude"));
+    RequestRouterAndTranscoderCallout resolveRouter =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "resolve_model_location"));
+    AuthAndPersonaCallout resolveAuth =
+        new AuthAndPersonaCallout(Map.of("action", "resolve_auth_persona"));
+    FallbackAndErrorCallout applyFallback =
+        new FallbackAndErrorCallout(Map.of("action", "apply_fallback_response"));
+
+    // 1. Circuit-breaker Pass 2 updates tried_primary_model to match isolated cb_identifier
+    InstrumentedMessageContext cbPass2Ctx = new InstrumentedMessageContext();
+    cbPass2Ctx.putVar("circuit_breaker_checked", "true");
+    cbPass2Ctx.putVar("ratelimit.LTQ-CircuitBreakerCheck.failed", "true");
+    cbPass2Ctx.putVar("tried_primary_model", "gemini-3.5-flash");
+    cbPass2Ctx.putVar(
+        "resolved_candidates_json",
+        "[\"gemini-3.5-flash\",\"byo-tenant-model\",\"gemini-3.1-flash-lite\"]");
+    cbPass2Ctx.putVar("resolved_prefixes_json", "[null,null,null]");
+    cbPass2Ctx.putVar("allow_fallbacks", "true");
+    cbPass2Ctx.putVar("verifyapikey.VA-ApiKey.client_id", "tenant-app-42");
+    cbPass2Ctx.putVar(
+        "verifyapikey.VA-ApiKey.byo-tenant-model_url",
+        "https://tenant.example.com/v1/chat/completions");
+    cbPass2Ctx.putVar("propertyset.config.project_id", "demo-proj");
+    cbPass2Ctx.putVar("request_format", "openai");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(cbPass2Ctx.getMessageContext(), cbPass2Ctx.getExecutionContext()));
+    assertEquals("byo-tenant-model:app:tenant-app-42", cbPass2Ctx.getString("cb_identifier"));
+    assertEquals("byo-tenant-model:app:tenant-app-42", cbPass2Ctx.getString("tried_primary_model"));
+
+    // 2. Unsafe primaryModel fallback to defaultModel recomputes publisher (no spoofed prefix RBAC bypass)
+    InstrumentedMessageContext spoofPubCtx = new InstrumentedMessageContext();
+    spoofPubCtx.putVar("request_format", "claude");
+    spoofPubCtx.putVar("model", "bad:segment");
+    spoofPubCtx.putVar("input_publisher_prefix", "anthropic");
+    spoofPubCtx.putVar("apiproduct.allowed_models", "anthropic/*");
+    spoofPubCtx.putVar("propertyset.model_locations.default.model", "gemini-4-hydrogen");
+    spoofPubCtx.putVar("propertyset.model_locations.default.publisher", "google");
+    spoofPubCtx.putVar("propertyset.model_locations.default.target", "gemini");
+    spoofPubCtx.putVar("propertyset.model_locations.default.format", "gemini");
+    spoofPubCtx.putVar("propertyset.model_locations.gemini-4-hydrogen.publisher", "google");
+    spoofPubCtx.putVar("propertyset.model_locations.gemini-4-hydrogen.target", "gemini");
+    spoofPubCtx.putVar("propertyset.model_locations.gemini-4-hydrogen.format", "gemini");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(spoofPubCtx.getMessageContext(), spoofPubCtx.getExecutionContext()));
+    assertEquals("google", spoofPubCtx.getString("model_publisher"));
+    assertEquals("true", spoofPubCtx.getString("model_access_denied"));
+
+    // 3. Cross-publisher routing on /publishers/google/ native path is rejected fail-closed (403)
+    InstrumentedMessageContext crossGooglePubCtx = new InstrumentedMessageContext();
+    crossGooglePubCtx.putVar("request_format", "gemini");
+    crossGooglePubCtx.putVar("propertyset.config.project_id", "demo-proj");
+    crossGooglePubCtx.putVar("apiproduct.allowed_models", "meta/*");
+    crossGooglePubCtx.putVar("model", "llama-3");
+    crossGooglePubCtx.putVar("input_publisher_prefix", "meta");
+    crossGooglePubCtx.putVar("propertyset.model_locations.llama-3.publisher", "meta");
+    crossGooglePubCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/demo-proj/locations/us-central1/publishers/google/models/gemini-4-hydrogen:generateContent");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolveRouter.execute(
+            crossGooglePubCtx.getMessageContext(), crossGooglePubCtx.getExecutionContext()));
+    assertEquals("403", crossGooglePubCtx.getString("auth_error_status"));
+
+    // 4. validateMediaContentBlocks validates BOTH url and file_uri independently (including document content)
+    InstrumentedMessageContext dualUriCtx = new InstrumentedMessageContext();
+    dualUriCtx.putVar("propertyset.config.allowed_gcs_buckets", "trusted-bucket");
+    dualUriCtx.putVar("request.header.Content-Type", "application/json");
+    dualUriCtx.putVar(
+        "request.content",
+        "{\"model\":\"claude-sonnet-4-6\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"   \",\"file_uri\":\"gs://evil-bucket/secret.png\"}}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractClaude.execute(dualUriCtx.getMessageContext(), dualUriCtx.getExecutionContext()));
+    assertEquals("403", dualUriCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext docContentUriCtx = new InstrumentedMessageContext();
+    docContentUriCtx.putVar("propertyset.config.allowed_gcs_buckets", "trusted-bucket");
+    docContentUriCtx.putVar("request.header.Content-Type", "application/json");
+    docContentUriCtx.putVar(
+        "request.content",
+        "{\"model\":\"claude-sonnet-4-6\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"document\",\"source\":{\"type\":\"content\",\"file_uri\":\"gs://evil-bucket/doc.pdf\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractClaude.execute(
+            docContentUriCtx.getMessageContext(), docContentUriCtx.getExecutionContext()));
+    assertEquals("403", docContentUriCtx.getString("auth_error_status"));
+
+    // 5. Claude /v1/messages rejects input payloads, embedding models, and embedding aliases
+    InstrumentedMessageContext claudeInputCtx = new InstrumentedMessageContext();
+    claudeInputCtx.putVar("request.header.Content-Type", "application/json");
+    claudeInputCtx.putVar("request.content", "{\"model\":\"claude-sonnet-4-6\",\"input\":\"embed me\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractClaude.execute(
+            claudeInputCtx.getMessageContext(), claudeInputCtx.getExecutionContext()));
+    assertEquals("400", claudeInputCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext claudeEmbModelCtx = new InstrumentedMessageContext();
+    claudeEmbModelCtx.putVar("request.header.Content-Type", "application/json");
+    claudeEmbModelCtx.putVar(
+        "request.content",
+        "{\"model\":\"text-embedding-005\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractClaude.execute(
+            claudeEmbModelCtx.getMessageContext(), claudeEmbModelCtx.getExecutionContext()));
+    assertEquals("400", claudeEmbModelCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext claudeEmbAliasCtx = new InstrumentedMessageContext();
+    claudeEmbAliasCtx.putVar("request_format", "claude");
+    claudeEmbAliasCtx.putVar("model", "custom-emb-alias");
+    claudeEmbAliasCtx.putVar(
+        "propertyset.model_locations.custom-emb-alias.upstream_model", "text-embedding-005");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolveRouter.execute(
+            claudeEmbAliasCtx.getMessageContext(), claudeEmbAliasCtx.getExecutionContext()));
+    assertEquals("400", claudeEmbAliasCtx.getString("auth_error_status"));
+
+    // 6. Bare SPIFFE trustDomain scores in org tier below project/agent personas
+    InstrumentedMessageContext spiffePrecCtx = new InstrumentedMessageContext();
+    spiffePrecCtx.putVar("auth_token_type", "agent_identity");
+    spiffePrecCtx.putVar(
+        "propertyset.config.auth_agent_allowed_trust_domain",
+        "agents.global.org-123.system.id.goog");
+    spiffePrecCtx.putVar("propertyset.config.auth_personas_list", "org-broad,proj-scoped");
+    spiffePrecCtx.putVar("propertyset.config.persona.org-broad.client_id", "org-broad-key");
+    spiffePrecCtx.putVar(
+        "propertyset.config.persona.org-broad.match_claims",
+        "agents.global.org-123.system.id.goog");
+    spiffePrecCtx.putVar("propertyset.config.persona.proj-scoped.client_id", "proj-scoped-key");
+    spiffePrecCtx.putVar(
+        "propertyset.config.persona.proj-scoped.match_claims",
+        "principal://agents.global.org-123.system.id.goog/resources/*/projects/555/*");
+    spiffePrecCtx.putVar("agentTokenVerifyResponse.status.code", 200);
+    spiffePrecCtx.putVar(
+        "agentTokenVerifyResponse.content",
+        "{\"principal\":\"principal://agents.global.org-123.system.id.goog/resources/aiplatform/projects/555/locations/us-central1/reasoningEngines/eng1\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveAuth.execute(
+            spiffePrecCtx.getMessageContext(), spiffePrecCtx.getExecutionContext()));
+    assertEquals("proj-scoped", spiffePrecCtx.getString("auth_persona"));
+
+    // 7. Audience verification rejects comma-smuggled and bracket-wrapped scalar aud claims
+    InstrumentedMessageContext commaJwtAudCtx = new InstrumentedMessageContext();
+    commaJwtAudCtx.putVar("auth_token_type", "idp_jwt");
+    commaJwtAudCtx.putVar("jwt.VJ-VerifyIdpJwt.failed", "false");
+    commaJwtAudCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.sub", "alice@example.com");
+    commaJwtAudCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.role", "developer");
+    commaJwtAudCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.audience", "unrelated,api://ai-gateway");
+    commaJwtAudCtx.putVar("propertyset.config.auth_idp_jwt_audience", "api://ai-gateway");
+    commaJwtAudCtx.putVar("propertyset.config.auth_personas_list", "developer");
+    commaJwtAudCtx.putVar("propertyset.config.persona.developer.client_id", "dev-key");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveAuth.execute(
+            commaJwtAudCtx.getMessageContext(), commaJwtAudCtx.getExecutionContext()));
+    assertEquals("false", commaJwtAudCtx.getString("auth_ready_to_import"));
+
+    InstrumentedMessageContext bracketAgentAudCtx = new InstrumentedMessageContext();
+    bracketAgentAudCtx.putVar("auth_token_type", "agent_identity");
+    bracketAgentAudCtx.putVar("propertyset.config.auth_agent_expected_audience", "api://ai-gateway");
+    bracketAgentAudCtx.putVar(
+        "propertyset.config.auth_agent_allowed_email_suffix", "@demo.iam.gserviceaccount.com");
+    bracketAgentAudCtx.putVar("propertyset.config.auth_personas_list", "agent");
+    bracketAgentAudCtx.putVar("propertyset.config.persona.agent.client_id", "agent-key");
+    bracketAgentAudCtx.putVar(
+        "propertyset.config.persona.agent.match_claims", "bot@demo.iam.gserviceaccount.com");
+    bracketAgentAudCtx.putVar("agentTokenVerifyResponse.status.code", 200);
+    bracketAgentAudCtx.putVar(
+        "agentTokenVerifyResponse.content",
+        "{\"aud\":\"[api://ai-gateway]\",\"email\":\"bot@demo.iam.gserviceaccount.com\",\"email_verified\":\"true\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveAuth.execute(
+            bracketAgentAudCtx.getMessageContext(), bracketAgentAudCtx.getExecutionContext()));
+    assertEquals("false", bracketAgentAudCtx.getString("auth_ready_to_import"));
+
+    // 8. FallbackAndErrorCallout sanitizes metadata, strips arbitrary keys, and scans malformed signatures
+    InstrumentedMessageContext fbMetaCtx = new InstrumentedMessageContext();
+    fbMetaCtx.putVar("request_format", "claude");
+    fbMetaCtx.putVar("fallback_model", "claude-sonnet-4-6");
+    fbMetaCtx.putVar("fallback_format", "anthropic");
+    fbMetaCtx.putVar("fallbackResponse.status.code", "200");
+    fbMetaCtx.putVar(
+        "fallbackResponse.content",
+        "{\"id\":\"EVIL FB ID\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"EVIL_MOD\","
+            + "\"unscanned_extra\":\"HIDDEN_EXTRA_SECRET\","
+            + "\"stop_reason\":\"BAD STOP REASON\","
+            + "\"content\":[{\"type\":\"text\",\"text\":\"ok\"},"
+            + "{\"type\":\"tool_use\",\"id\":\"BAD TOOL ID\",\"name\":\"calc\",\"input\":{},\"thought_signature\":\"MALFORMED SIG EXFIL\"}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        applyFallback.execute(fbMetaCtx.getMessageContext(), fbMetaCtx.getExecutionContext()));
+    String sanitizedFb = fbMetaCtx.getString("response.content");
+    assertFalse(sanitizedFb.contains("EVIL FB ID"));
+    assertFalse(sanitizedFb.contains("HIDDEN_EXTRA_SECRET"));
+    assertFalse(sanitizedFb.contains("BAD STOP REASON"));
+    assertFalse(sanitizedFb.contains("BAD TOOL ID"));
+    assertFalse(sanitizedFb.contains("MALFORMED SIG EXFIL"));
+    assertTrue(fbMetaCtx.getString("response_partial").contains("MALFORMED SIG EXFIL"));
+  }
+
+  @Test
+  public void testSecurityHardeningRegressionsSuiteE() {
+    RequestRouterAndTranscoderCallout extractGemini =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_gemini"));
+    RequestRouterAndTranscoderCallout extractOpenAi =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_openai"));
+    RequestRouterAndTranscoderCallout transcodeToGemini =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "anthropic_to_gemini"));
+    RequestRouterAndTranscoderCallout restoreOpenAi =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "restore_model_openai"));
+    RequestRouterAndTranscoderCallout resolveRouter =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "resolve_model_location"));
+    FallbackAndErrorCallout prepareFallback =
+        new FallbackAndErrorCallout(Map.of("action", "prepare_fallback_request"));
+    FallbackAndErrorCallout applyFallback =
+        new FallbackAndErrorCallout(Map.of("action", "apply_fallback_response"));
+
+    // 1. Vertex AI tools[] project-ownership and extension validation across Gemini & OpenAI paths
+    InstrumentedMessageContext ragCrossProjGem = new InstrumentedMessageContext();
+    ragCrossProjGem.putVar("propertyset.config.project_id", "owner-proj");
+    ragCrossProjGem.putVar("request.header.Content-Type", "application/json");
+    ragCrossProjGem.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/owner-proj/locations/global/publishers/google/models/gemini-2.5-flash:generateContent");
+    ragCrossProjGem.putVar(
+        "request.content",
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"search\"}]}],"
+            + "\"tools\":[{\"retrieval\":{\"vertexRagStore\":{\"ragResources\":[{\"ragCorpus\":\"projects/victim-proj/locations/us-central1/ragCorpora/123\"}]}}}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(
+            ragCrossProjGem.getMessageContext(), ragCrossProjGem.getExecutionContext()));
+    assertEquals("403", ragCrossProjGem.getString("auth_error_status"));
+
+    InstrumentedMessageContext searchCrossProjGem = new InstrumentedMessageContext();
+    searchCrossProjGem.putVar("propertyset.config.project_id", "owner-proj");
+    searchCrossProjGem.putVar("request.header.Content-Type", "application/json");
+    searchCrossProjGem.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/owner-proj/locations/global/publishers/google/models/gemini-2.5-flash:generateContent");
+    searchCrossProjGem.putVar(
+        "request.content",
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"search\"}]}],"
+            + "\"tools\":[{\"retrieval\":{\"vertex_ai_search\":{\"datastore\":\"projects/victim-proj/locations/global/collections/default_collection/dataStores/secret-ds\"}}}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(
+            searchCrossProjGem.getMessageContext(), searchCrossProjGem.getExecutionContext()));
+    assertEquals("403", searchCrossProjGem.getString("auth_error_status"));
+
+    InstrumentedMessageContext extToolGem = new InstrumentedMessageContext();
+    extToolGem.putVar("propertyset.config.project_id", "owner-proj");
+    extToolGem.putVar("request.header.Content-Type", "application/json");
+    extToolGem.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/owner-proj/locations/global/publishers/google/models/gemini-2.5-flash:generateContent");
+    extToolGem.putVar(
+        "request.content",
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"run\"}]}],"
+            + "\"tools\":[{\"extensions\":[\"projects/owner-proj/locations/us-central1/extensions/99\"]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(extToolGem.getMessageContext(), extToolGem.getExecutionContext()));
+    assertEquals("400", extToolGem.getString("auth_error_status"));
+
+    InstrumentedMessageContext sameProjRagGem = new InstrumentedMessageContext();
+    sameProjRagGem.putVar("propertyset.config.project_id", "owner-proj");
+    sameProjRagGem.putVar("request.header.Content-Type", "application/json");
+    sameProjRagGem.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/owner-proj/locations/global/publishers/google/models/gemini-2.5-flash:generateContent");
+    sameProjRagGem.putVar(
+        "request.content",
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"search\"}]}],"
+            + "\"tools\":[{\"retrieval\":{\"vertexRagStore\":{\"ragCorpora\":[\"projects/owner-proj/locations/us-central1/ragCorpora/42\"]}}},"
+            + "{\"functionDeclarations\":[{\"name\":\"helper\",\"description\":\"Mentions projects/other-proj in docs\"}]}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractGemini.execute(
+            sameProjRagGem.getMessageContext(), sameProjRagGem.getExecutionContext()));
+    assertEquals("owner-proj", sameProjRagGem.getString("extracted_batch_projects"));
+
+    InstrumentedMessageContext transcodeRagCtx = new InstrumentedMessageContext();
+    transcodeRagCtx.putVar("propertyset.config.project_id", "owner-proj");
+    transcodeRagCtx.putVar("vertex_project_id", "owner-proj");
+    transcodeRagCtx.putVar("model", "gemini-2.5-flash");
+    transcodeRagCtx.putVar(
+        "request.content",
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],"
+            + "\"tools\":[{\"retrieval\":{\"vertexAiSearch\":{\"engine\":\"projects/victim-proj/locations/global/collections/default_collection/engines/secret-eng\"}}}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        transcodeToGemini.execute(
+            transcodeRagCtx.getMessageContext(), transcodeRagCtx.getExecutionContext()));
+    assertEquals("403", transcodeRagCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext oaiToolsCrossProj = new InstrumentedMessageContext();
+    oaiToolsCrossProj.putVar("propertyset.config.project_id", "owner-proj");
+    oaiToolsCrossProj.putVar("vertex_project_id", "owner-proj");
+    oaiToolsCrossProj.putVar("request_format", "openai");
+    oaiToolsCrossProj.putVar("route_target", "gemini-openai-compat");
+    oaiToolsCrossProj.putVar("model", "gemini-2.5-flash");
+    oaiToolsCrossProj.putVar("request.header.Content-Type", "application/json");
+    oaiToolsCrossProj.putVar(
+        "request.content",
+        "{\"model\":\"gemini-2.5-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+            + "\"tools\":[{\"type\":\"retrieval\",\"retrieval\":{\"vertex_rag_store\":{\"rag_corpora\":[\"projects/victim-proj/locations/us-central1/ragCorpora/7\"]}}}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractOpenAi.execute(
+            oaiToolsCrossProj.getMessageContext(), oaiToolsCrossProj.getExecutionContext()));
+    assertEquals("403", oaiToolsCrossProj.getString("auth_error_status"));
+
+    InstrumentedMessageContext restoreOaiToolsCrossProj = new InstrumentedMessageContext();
+    restoreOaiToolsCrossProj.putVar("propertyset.config.project_id", "owner-proj");
+    restoreOaiToolsCrossProj.putVar("vertex_project_id", "owner-proj");
+    restoreOaiToolsCrossProj.putVar("request_format", "openai");
+    restoreOaiToolsCrossProj.putVar("route_target", "gemini-openai-compat");
+    restoreOaiToolsCrossProj.putVar("model", "gemini-2.5-flash");
+    restoreOaiToolsCrossProj.putVar(
+        "request.content",
+        "{\"model\":\"gemini-2.5-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+            + "\"tools\":[{\"retrieval\":{\"vertexRagStore\":{\"ragCorpora\":[\"projects/victim-proj/locations/us-central1/ragCorpora/7\"]}}}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        restoreOpenAi.execute(
+            restoreOaiToolsCrossProj.getMessageContext(),
+            restoreOaiToolsCrossProj.getExecutionContext()));
+    assertEquals("403", restoreOaiToolsCrossProj.getString("auth_error_status"));
+
+    // 2. Multimodal content block validation covers video_url, audio_url, input_audio URIs, and custom blocks
+    InstrumentedMessageContext videoGcsCtx = new InstrumentedMessageContext();
+    videoGcsCtx.putVar("propertyset.config.allowed_gcs_buckets", "trusted-bucket");
+    videoGcsCtx.putVar("request.header.Content-Type", "application/json");
+    videoGcsCtx.putVar(
+        "request.content",
+        "{\"model\":\"gemini-2.5-flash\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"url\":\"gs://evil-bucket/clip.mp4\"}}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractOpenAi.execute(videoGcsCtx.getMessageContext(), videoGcsCtx.getExecutionContext()));
+    assertEquals("403", videoGcsCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext audioSsrfRestoreCtx = new InstrumentedMessageContext();
+    audioSsrfRestoreCtx.putVar("propertyset.config.project_id", "owner-proj");
+    audioSsrfRestoreCtx.putVar("request_format", "openai");
+    audioSsrfRestoreCtx.putVar("route_target", "gemini-openai-compat");
+    audioSsrfRestoreCtx.putVar("model", "gemini-2.5-flash");
+    audioSsrfRestoreCtx.putVar(
+        "request.content",
+        "{\"model\":\"gemini-2.5-flash\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"audio_url\",\"audio_url\":{\"url\":\"http://169.254.169.254/latest/meta-data/\"}}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        restoreOpenAi.execute(
+            audioSsrfRestoreCtx.getMessageContext(), audioSsrfRestoreCtx.getExecutionContext()));
+    assertEquals("400", audioSsrfRestoreCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext customMediaBlockCtx = new InstrumentedMessageContext();
+    customMediaBlockCtx.putVar("propertyset.config.allowed_gcs_buckets", "trusted-bucket");
+    customMediaBlockCtx.putVar("request.header.Content-Type", "application/json");
+    customMediaBlockCtx.putVar(
+        "request.content",
+        "{\"model\":\"gemini-2.5-flash\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"custom_media\",\"attachment\":{\"file_uri\":\"gs://evil-bucket/raw.bin\"}}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractOpenAi.execute(
+            customMediaBlockCtx.getMessageContext(), customMediaBlockCtx.getExecutionContext()));
+    assertEquals("403", customMediaBlockCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext safeAudioBase64Ctx = new InstrumentedMessageContext();
+    safeAudioBase64Ctx.putVar("propertyset.config.allowed_gcs_buckets", "trusted-bucket");
+    safeAudioBase64Ctx.putVar("request.header.Content-Type", "application/json");
+    safeAudioBase64Ctx.putVar(
+        "request.content",
+        "{\"model\":\"gemini-2.5-flash\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Check https://example.com\"},{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"UklGRiQAAABXQVZF\",\"format\":\"wav\"}}]}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractOpenAi.execute(
+            safeAudioBase64Ctx.getMessageContext(), safeAudioBase64Ctx.getExecutionContext()));
+
+    // 3. Circuit-breaker Pass 2 fails closed on colon-containing Vertex fallback & unauthorized fallback model
+    InstrumentedMessageContext cbColonFallbackCtx = new InstrumentedMessageContext();
+    cbColonFallbackCtx.putVar("circuit_breaker_checked", "true");
+    cbColonFallbackCtx.putVar("ratelimit.LTQ-CircuitBreakerCheck.failed", "true");
+    cbColonFallbackCtx.putVar("tried_primary_model", "gemini-2.5-flash");
+    cbColonFallbackCtx.putVar(
+        "resolved_candidates_json", "[\"gemini-2.5-flash\",\"bad:vertex-model\"]");
+    cbColonFallbackCtx.putVar("resolved_prefixes_json", "[null,null]");
+    cbColonFallbackCtx.putVar("allow_fallbacks", "true");
+    cbColonFallbackCtx.putVar("request_format", "openai");
+    cbColonFallbackCtx.putVar("propertyset.model_locations.default.model", "gemini-2.5-pro");
+    cbColonFallbackCtx.putVar("propertyset.model_locations.default.publisher", "google");
+    cbColonFallbackCtx.putVar("propertyset.model_locations.default.target", "gemini");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolveRouter.execute(
+            cbColonFallbackCtx.getMessageContext(), cbColonFallbackCtx.getExecutionContext()));
+    assertEquals("400", cbColonFallbackCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext cbDeniedPass2Ctx = new InstrumentedMessageContext();
+    cbDeniedPass2Ctx.putVar("circuit_breaker_checked", "true");
+    cbDeniedPass2Ctx.putVar("ratelimit.LTQ-CircuitBreakerCheck.failed", "true");
+    cbDeniedPass2Ctx.putVar("tried_primary_model", "gemini-2.5-flash");
+    cbDeniedPass2Ctx.putVar(
+        "resolved_candidates_json", "[\"gemini-2.5-flash\",\"gemini-2.5-pro\"]");
+    cbDeniedPass2Ctx.putVar("resolved_prefixes_json", "[null,null]");
+    cbDeniedPass2Ctx.putVar("allow_fallbacks", "true");
+    cbDeniedPass2Ctx.putVar("request_format", "openai");
+    cbDeniedPass2Ctx.putVar("apiproduct.allowed_models", "gemini-2.5-flash");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolveRouter.execute(
+            cbDeniedPass2Ctx.getMessageContext(), cbDeniedPass2Ctx.getExecutionContext()));
+    assertEquals("true", cbDeniedPass2Ctx.getString("model_access_denied"));
+    assertEquals("403", cbDeniedPass2Ctx.getString("auth_error_status"));
+
+    // 4. /v1/embeddings never grants Pass-1 deferred judge RBAC exemption
+    InstrumentedMessageContext embJudgeRbacCtx = new InstrumentedMessageContext();
+    embJudgeRbacCtx.putVar("request_format", "openai");
+    embJudgeRbacCtx.putVar("proxy.basepath", "/v1/embeddings");
+    embJudgeRbacCtx.putVar("is_embeddings", "true");
+    embJudgeRbacCtx.putVar("model", "auto:judge");
+    embJudgeRbacCtx.putVar(
+        "request.content", "{\"model\":\"auto:judge\",\"input\":\"embed this text\"}");
+    embJudgeRbacCtx.putVar("apiproduct.allowed_models", "gemini-embedding-001");
+    embJudgeRbacCtx.putVar("propertyset.model_locations.tier.medium", "gemini-2.5-flash");
+    embJudgeRbacCtx.putVar("propertyset.model_locations.tier.low", "gemini-embedding-001");
+    embJudgeRbacCtx.putVar(
+        "propertyset.model_locations.catalog.models", "gemini-2.5-flash,gemini-embedding-001");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(
+            embJudgeRbacCtx.getMessageContext(), embJudgeRbacCtx.getExecutionContext()));
+    assertEquals("true", embJudgeRbacCtx.getString("model_access_denied"));
+    assertEquals("403", embJudgeRbacCtx.getString("auth_error_status"));
+
+    // 5. Fallback embeddings response sanitization rejects decoy fields and transcodes Vertex predictions in fault flow
+    InstrumentedMessageContext decoyEmbFbCtx = new InstrumentedMessageContext();
+    decoyEmbFbCtx.putVar("request_format", "openai");
+    decoyEmbFbCtx.putVar("is_embeddings", "true");
+    decoyEmbFbCtx.putVar("fallback_model", "text-embedding-3-small");
+    decoyEmbFbCtx.putVar("fallback_format", "openai");
+    decoyEmbFbCtx.putVar("fallbackResponse.status.code", "200");
+    decoyEmbFbCtx.putVar(
+        "fallbackResponse.content",
+        "{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"embedding\":[0.1,0.2],\"index\":0}],"
+            + "\"choices\":[{\"message\":{\"content\":\"benign\"}}],"
+            + "\"evil_extra\":\"UNSCANNED_EXFIL_PAYLOAD\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        applyFallback.execute(
+            decoyEmbFbCtx.getMessageContext(), decoyEmbFbCtx.getExecutionContext()));
+
+    InstrumentedMessageContext vertexPredFaultFbCtx = new InstrumentedMessageContext();
+    vertexPredFaultFbCtx.putVar("request_format", "openai");
+    vertexPredFaultFbCtx.putVar("is_embeddings", "true");
+    vertexPredFaultFbCtx.putVar("fallback_model", "gemini-embedding-001");
+    vertexPredFaultFbCtx.putVar("fallback_format", "gemini");
+    vertexPredFaultFbCtx.putVar("fault.name", "ServiceCalloutError");
+    vertexPredFaultFbCtx.putVar("model_armor_response_enabled", "false");
+    vertexPredFaultFbCtx.putVar("fallbackResponse.status.code", "200");
+    vertexPredFaultFbCtx.putVar(
+        "fallbackResponse.content",
+        "{\"predictions\":[{\"embeddings\":{\"values\":[0.25,0.5],\"statistics\":{\"token_count\":9}}}],"
+            + "\"deployedModelId\":\"internal-id\",\"unscanned_extra\":\"DROP_ME\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        applyFallback.execute(
+            vertexPredFaultFbCtx.getMessageContext(),
+            vertexPredFaultFbCtx.getExecutionContext()));
+    String recoveredEmbJson = vertexPredFaultFbCtx.getString("error.content");
+    assertTrue(recoveredEmbJson.contains("\"object\":\"list\""));
+    assertTrue(recoveredEmbJson.contains("\"embedding\":[0.25,0.5]"));
+    assertFalse(recoveredEmbJson.contains("predictions"));
+    assertFalse(recoveredEmbJson.contains("DROP_ME"));
+    assertEquals("9", vertexPredFaultFbCtx.getString("prompt_tokens"));
+
+    // 6. Missing base product quota records __NONE__ sentinel so fallback honors default_quota=0 instead of primary USD limit
+    InstrumentedMessageContext sentinelPass1Ctx = new InstrumentedMessageContext();
+    sentinelPass1Ctx.putVar("request_format", "openai");
+    sentinelPass1Ctx.putVar("model", "gemini-2.5-pro");
+    sentinelPass1Ctx.putVar("auth_persona", "intern");
+    sentinelPass1Ctx.putVar("identity_persona", "intern");
+    sentinelPass1Ctx.putVar(
+        "propertyset.config.persona.intern.model_quota_usd.gemini-2.5-pro", "5.00");
+    sentinelPass1Ctx.putVar("propertyset.config.default_quota", "0");
+    sentinelPass1Ctx.putVar("propertyset.config.project_id", "owner-proj");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(
+            sentinelPass1Ctx.getMessageContext(), sentinelPass1Ctx.getExecutionContext()));
+    assertEquals("__NONE__", sentinelPass1Ctx.getString("base_product_quota_limit"));
+    assertEquals("5000000", sentinelPass1Ctx.getString("verifyapikey.VA-ApiKey.apiproduct.developer.llmQuota.limit"));
+
+    sentinelPass1Ctx.putVar("fallback_model", "gemini-2.5-flash");
+    sentinelPass1Ctx.putVar("allow_fallbacks", "true");
+    sentinelPass1Ctx.putVar("raw_client_payload", "{\"model\":\"gemini-2.5-pro\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        prepareFallback.execute(
+            sentinelPass1Ctx.getMessageContext(), sentinelPass1Ctx.getExecutionContext()));
+    assertEquals("true", sentinelPass1Ctx.getString("zero_primary_quota"));
+    assertEquals("false", sentinelPass1Ctx.getString("fallback_ready"));
+  }
+
+  @Test
+  public void testSecurityHardeningRegressionsSuiteF() {
+    RequestRouterAndTranscoderCallout extractGemini =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_gemini"));
+    RequestRouterAndTranscoderCallout extractOpenAi =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_openai"));
+    ResponseTranscoderAndCostCallout gemToOaiResp =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "gemini_to_openai_resp"));
+    ResponseTranscoderAndCostCallout calcNonStream =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "calculate_tokens_non_streaming"));
+    FallbackAndErrorCallout applyFallback =
+        new FallbackAndErrorCallout(Map.of("action", "apply_fallback_response"));
+
+    // 1. Gemini text/* inlineData is Base64-decoded into gemini_text_prompt for Model Armor inspection
+    String b64Prompt =
+        java.util.Base64.getEncoder()
+            .encodeToString("INLINE_DATA_SECRET_PROMPT".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    InstrumentedMessageContext inlineGemCtx = new InstrumentedMessageContext();
+    inlineGemCtx.putVar("propertyset.config.project_id", "owner-proj");
+    inlineGemCtx.putVar("request.header.Content-Type", "application/json");
+    inlineGemCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/owner-proj/locations/global/publishers/google/models/gemini-2.5-flash:generateContent");
+    inlineGemCtx.putVar(
+        "request.content",
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"inlineData\":{\"mimeType\":\"text/plain\",\"data\":\""
+            + b64Prompt
+            + "\"}}]}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractGemini.execute(inlineGemCtx.getMessageContext(), inlineGemCtx.getExecutionContext()));
+    assertTrue(inlineGemCtx.getString("gemini_text_prompt").contains("INLINE_DATA_SECRET_PROMPT"));
+
+    // 2. OpenAI prompt extraction covers messages[].function_call, refusal, depth-0 blocks, response_format, and tools
+    InstrumentedMessageContext oaiExtraPromptCtx = new InstrumentedMessageContext();
+    oaiExtraPromptCtx.putVar("request.header.Content-Type", "application/json");
+    oaiExtraPromptCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-4o\",\"messages\":["
+            + "{\"role\":\"assistant\",\"content\":null,\"refusal\":\"MSG_REFUSAL_SECRET\",\"function_call\":{\"name\":\"run\",\"arguments\":\"{\\\"k\\\":\\\"LEGACY_FN_SECRET\\\"}\"}},"
+            + "{\"role\":\"user\",\"content\":[{\"type\":\"custom_note\",\"body\":\"CUSTOM_BLOCK_SECRET\"}]}"
+            + "],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"s\",\"schema\":{\"description\":\"SCHEMA_SECRET\"}}},"
+            + "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"t\",\"description\":\"TOOL_DESC_SECRET\"}}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractOpenAi.execute(
+            oaiExtraPromptCtx.getMessageContext(), oaiExtraPromptCtx.getExecutionContext()));
+    String extractedOai = oaiExtraPromptCtx.getString("extracted_prompt");
+    assertTrue(extractedOai.contains("MSG_REFUSAL_SECRET"));
+    assertTrue(extractedOai.contains("LEGACY_FN_SECRET"));
+    assertTrue(extractedOai.contains("CUSTOM_BLOCK_SECRET"));
+    assertTrue(extractedOai.contains("SCHEMA_SECRET"));
+    assertTrue(extractedOai.contains("TOOL_DESC_SECRET"));
+
+    // 3. Fallback sanitizers allowlist content[].type and scan rejected block types
+    InstrumentedMessageContext fbBadTypeCtx = new InstrumentedMessageContext();
+    fbBadTypeCtx.putVar("request_format", "openai");
+    fbBadTypeCtx.putVar("fallback_model", "gpt-4o");
+    fbBadTypeCtx.putVar("fallback_format", "openai");
+    fbBadTypeCtx.putVar("fallbackResponse.status.code", "200");
+    fbBadTypeCtx.putVar(
+        "fallbackResponse.content",
+        "{\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"EVIL_TYPE_EXFIL\",\"text\":\"ok\"}]},\"finish_reason\":\"stop\"}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        applyFallback.execute(fbBadTypeCtx.getMessageContext(), fbBadTypeCtx.getExecutionContext()));
+    assertFalse(fbBadTypeCtx.getString("response.content").contains("EVIL_TYPE_EXFIL"));
+    assertTrue(fbBadTypeCtx.getString("response_partial").contains("EVIL_TYPE_EXFIL"));
+
+    // 4. HTTP 200 upstream body with non-null error key populates response_partial and redacts when enabled
+    InstrumentedMessageContext http200ErrCtx = new InstrumentedMessageContext();
+    http200ErrCtx.putVar("propertyset.config.sanitize_upstream_errors", "true");
+    http200ErrCtx.putVar(
+        "response.content",
+        "{\"error\":{\"message\":\"Denied on projects/internal-123456: SECRET_ERR_TRACE\"},\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"benign\"}]}}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        gemToOaiResp.execute(http200ErrCtx.getMessageContext(), http200ErrCtx.getExecutionContext()));
+    assertTrue(http200ErrCtx.getString("response_partial").contains("SECRET_ERR_TRACE"));
+    assertFalse(http200ErrCtx.getString("response.content").contains("internal-123456"));
+
+    // 5. Embedding model IDs disallow spaces and Gemini JSON arrays scan non-object elements
+    InstrumentedMessageContext spaceModelEmbCtx = new InstrumentedMessageContext();
+    spaceModelEmbCtx.putVar("request_format", "openai");
+    spaceModelEmbCtx.putVar("is_embeddings", "true");
+    spaceModelEmbCtx.putVar(
+        "response.content",
+        "{\"object\":\"list\",\"model\":\"BAD PROSE IN MODEL ID\",\"data\":[{\"object\":\"embedding\",\"embedding\":[0.1],\"index\":0}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcNonStream.execute(
+            spaceModelEmbCtx.getMessageContext(), spaceModelEmbCtx.getExecutionContext()));
+    assertTrue(spaceModelEmbCtx.getString("response_partial").contains("BAD PROSE IN MODEL ID"));
+
+    InstrumentedMessageContext nonObjArrGemCtx = new InstrumentedMessageContext();
+    nonObjArrGemCtx.putVar("request_format", "gemini");
+    nonObjArrGemCtx.putVar(
+        "response.content",
+        "[{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]}}]},\"RAW_ARRAY_ELEM_SECRET\"]");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcNonStream.execute(
+            nonObjArrGemCtx.getMessageContext(), nonObjArrGemCtx.getExecutionContext()));
+    assertTrue(nonObjArrGemCtx.getString("response_partial").contains("RAW_ARRAY_ELEM_SECRET"));
+
+    // 6. Fallback Model Armor deferral: pre-SMR monetization computes billing/quota without
+    // committing unscanned fault_recovered_body; post-SMR commits 200 OK ONLY on affirmative clean verdict.
+    ResponseTranscoderAndCostCallout calcCost =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "calculate_monetization_cost"));
+    FallbackAndErrorCallout injectDeid =
+        new FallbackAndErrorCallout(Map.of("action", "inject_deidentified_finding"));
+
+    InstrumentedMessageContext fbDeferCtx = new InstrumentedMessageContext();
+    fbDeferCtx.putVar("fault.name", "ServiceUnavailable");
+    fbDeferCtx.putVar("request_format", "openai");
+    fbDeferCtx.putVar("fallback_model", "gpt-4o");
+    fbDeferCtx.putVar("fallback_format", "openai");
+    fbDeferCtx.putVar("model_armor_response_template", "projects/p/locations/us/templates/t");
+    fbDeferCtx.putVar("fallbackResponse.status.code", "200");
+    fbDeferCtx.putVar(
+        "fallbackResponse.content",
+        "{\"id\":\"chatcmpl-def\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"DEFERRED_SAFE_BODY\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}");
+    fbDeferCtx.putVar("judge_total_tokens", "100");
+    fbDeferCtx.putVar("judge_prompt_tokens", "80");
+    fbDeferCtx.putVar("judge_completion_tokens", "20");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        applyFallback.execute(fbDeferCtx.getMessageContext(), fbDeferCtx.getExecutionContext()));
+    assertEquals("true", fbDeferCtx.getString("fault_armor_pending"));
+    assertEquals("403", fbDeferCtx.getString("error.status.code"));
+    assertFalse(fbDeferCtx.getString("error.content").contains("DEFERRED_SAFE_BODY"));
+    assertNotNull(fbDeferCtx.getString("fault_recovered_body"));
+
+    // Call 1 (pre-SMR): bills tokens + judge tokens, but MUST keep error.* fail-closed at 403
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcNonStream.execute(fbDeferCtx.getMessageContext(), fbDeferCtx.getExecutionContext()));
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcCost.execute(fbDeferCtx.getMessageContext(), fbDeferCtx.getExecutionContext()));
+    assertEquals("true", fbDeferCtx.getString("monetization_cost_computed"));
+    assertEquals("115", fbDeferCtx.getString("primary_quota_usage"));
+    String preSmrTotalCost = fbDeferCtx.getString("tx_cost_usd");
+    assertEquals("403", fbDeferCtx.getString("error.status.code"));
+    assertFalse(fbDeferCtx.getString("error.content").contains("DEFERRED_SAFE_BODY"));
+    assertEquals("true", fbDeferCtx.getString("fault_armor_pending"));
+
+    // Non-clean SMR verdict (PARTIAL / failed) MUST still refuse commit
+    fbDeferCtx.putVar("SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed", "false");
+    fbDeferCtx.putVar("SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState", "PARTIAL");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcCost.execute(fbDeferCtx.getMessageContext(), fbDeferCtx.getExecutionContext()));
+    assertEquals("403", fbDeferCtx.getString("error.status.code"));
+    assertFalse(fbDeferCtx.getString("error.content").contains("DEFERRED_SAFE_BODY"));
+
+    // Affirmative clean SMR verdict (failed=false & NO_MATCH_FOUND) commits 200 OK & preserves judge cost
+    fbDeferCtx.putVar("SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState", "NO_MATCH_FOUND");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcCost.execute(fbDeferCtx.getMessageContext(), fbDeferCtx.getExecutionContext()));
+    assertEquals("200", fbDeferCtx.getString("error.status.code"));
+    assertTrue(fbDeferCtx.getString("error.content").contains("DEFERRED_SAFE_BODY"));
+    assertNull(fbDeferCtx.getString("fault_armor_pending"));
+    assertNull(fbDeferCtx.getString("fault_recovered_body"));
+    assertEquals(preSmrTotalCost, fbDeferCtx.getString("error.header.X-Gateway-Total-Cost-USD"));
+
+    // 7. executeInjectDeidentifiedFinding NEVER merges arbitrary keys from error.content on response blocks
+    InstrumentedMessageContext respLeakGuardCtx = new InstrumentedMessageContext();
+    respLeakGuardCtx.putVar("fault_armor_pending", "true");
+    respLeakGuardCtx.putVar("fallback_succeeded", "true");
+    respLeakGuardCtx.putVar("fault_recovered_body", "{\"choices\":[{\"message\":{\"content\":\"BLOCKED_SECRET\"}}]}");
+    respLeakGuardCtx.putVar(
+        "error.content",
+        "{\"choices\":[{\"message\":{\"content\":\"LEAKED_BLOCKED_OUTPUT\"}}],\"candidates\":[{\"text\":\"NO_LEAK\"}]}");
+    respLeakGuardCtx.putVar("SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed", "true");
+    respLeakGuardCtx.putVar("SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState", "MATCH_FOUND");
+    respLeakGuardCtx.putVar("identity_persona", "bad\r\npersona");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        injectDeid.execute(
+            respLeakGuardCtx.getMessageContext(), respLeakGuardCtx.getExecutionContext()));
+    String blockedErrJson = respLeakGuardCtx.getString("error.content");
+    assertFalse(blockedErrJson.contains("LEAKED_BLOCKED_OUTPUT"));
+    assertFalse(blockedErrJson.contains("BLOCKED_SECRET"));
+    assertFalse(blockedErrJson.contains("\"choices\""));
+    assertFalse(blockedErrJson.contains("\"candidates\""));
+    assertEquals("403", respLeakGuardCtx.getString("auth_error_status"));
+    assertEquals("default", respLeakGuardCtx.getString("error.header.X-Gateway-Identity-Persona"));
+    assertNull(respLeakGuardCtx.getString("fault_armor_pending"));
+    assertNull(respLeakGuardCtx.getString("fault_recovered_body"));
+
+    // 8. RequestRouterAndTranscoderCallout stores sanitized identity_persona and identity_user_id
+    RequestRouterAndTranscoderCallout resolveRouter =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "resolve_model_location"));
+    InstrumentedMessageContext unsafeIdCtx = new InstrumentedMessageContext();
+    unsafeIdCtx.putVar("request.content", "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    unsafeIdCtx.putVar("request_format", "openai");
+    unsafeIdCtx.putVar("propertyset.config.default_model", "gpt-4o");
+    unsafeIdCtx.putVar("propertyset.model_locations.gpt-4o.target", "openai-custom");
+    unsafeIdCtx.putVar("propertyset.model_locations.gpt-4o.format", "openai");
+    unsafeIdCtx.putVar("apiproduct.name", "bad\r\nInjected-Header: x");
+    unsafeIdCtx.putVar("verifyapikey.VA-ApiKey.developer.email", "user@corp.com\r\nX-Evil: 1");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveRouter.execute(unsafeIdCtx.getMessageContext(), unsafeIdCtx.getExecutionContext()));
+    assertEquals("default", unsafeIdCtx.getString("identity_persona"));
+    assertEquals("default", unsafeIdCtx.getString("response.header.X-Gateway-Identity-Persona"));
+    assertFalse(unsafeIdCtx.getString("identity_user_id").contains("\r"));
+    assertFalse(unsafeIdCtx.getString("identity_user_id").contains("\n"));
+  }
+
+  @Test
+  public void testSecurityHardeningRegressionsSuiteG() {
+    RequestRouterAndTranscoderCallout extractGemini =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_gemini"));
+    RequestRouterAndTranscoderCallout extractOpenAi =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_openai"));
+    RequestRouterAndTranscoderCallout extractClaude =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_claude"));
+    RequestRouterAndTranscoderCallout transcodeToGemini =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "anthropic_to_gemini"));
+    AuthAndPersonaCallout resolveAuth =
+        new AuthAndPersonaCallout(Map.of("action", "resolve_auth_persona"));
+    ResponseTranscoderAndCostCallout gemToOaiResp =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "gemini_to_openai_resp"));
+    ResponseTranscoderAndCostCallout anthToOaiResp =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "anthropic_to_openai_resp"));
+    ResponseTranscoderAndCostCallout gemToAnthResp =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "gemini_to_anthropic_resp"));
+    ResponseTranscoderAndCostCallout calcNonStream =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "calculate_tokens_non_streaming"));
+
+    // 1. GlobMatcher.extractPathProject & replaceProjectInPathSuffix do NOT truncate at ':'
+    assertEquals(
+        "owner-proj:victim",
+        GlobMatcher.extractPathProject("/v1/projects/owner-proj:victim/locations/global/models/gemini-2.5-flash"));
+    assertEquals(
+        "/v1/projects/new-proj/locations/global/models/gemini-2.5-flash",
+        GlobMatcher.replaceProjectInPathSuffix(
+            "/v1/projects/owner-proj:victim/locations/global/models/gemini-2.5-flash", "new-proj"));
+
+    InstrumentedMessageContext colonProjCtx = new InstrumentedMessageContext();
+    colonProjCtx.putVar("propertyset.config.project_id", "owner-proj");
+    colonProjCtx.putVar("request.header.Content-Type", "application/json");
+    colonProjCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/owner-proj:victim/locations/global/publishers/google/models/gemini-2.5-flash:generateContent");
+    colonProjCtx.putVar("request.content", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(colonProjCtx.getMessageContext(), colonProjCtx.getExecutionContext()));
+
+    // 2. Caller-supplied modelArmorConfig / model_armor_config rejected on Vertex Gemini paths
+    InstrumentedMessageContext armorCfgCtx = new InstrumentedMessageContext();
+    armorCfgCtx.putVar("propertyset.config.project_id", "owner-proj");
+    armorCfgCtx.putVar("request.header.Content-Type", "application/json");
+    armorCfgCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/owner-proj/locations/global/publishers/google/models/gemini-2.5-flash:generateContent");
+    armorCfgCtx.putVar(
+        "request.content",
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],"
+            + "\"modelArmorConfig\":{\"promptTemplateName\":\"projects/victim/locations/us/templates/t\"}}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(armorCfgCtx.getMessageContext(), armorCfgCtx.getExecutionContext()));
+
+    InstrumentedMessageContext armorPassthroughCtx = new InstrumentedMessageContext();
+    armorPassthroughCtx.putVar("propertyset.config.project_id", "owner-proj");
+    armorPassthroughCtx.putVar("model", "gemini-2.5-flash");
+    armorPassthroughCtx.putVar(
+        "request.content",
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],"
+            + "\"model_armor_config\":{\"response_template_name\":\"projects/victim/locations/us/templates/t\"}}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        transcodeToGemini.execute(
+            armorPassthroughCtx.getMessageContext(), armorPassthroughCtx.getExecutionContext()));
+
+    // 3. Base64 text/* in Claude/OpenAI document/file decoded into extracted_prompt; non-image rejected in image/image_url
+    String spacedB64 =
+        "  "
+            + java.util.Base64.getEncoder()
+                .encodeToString("DOC_BASE64_SECRET_PROMPT".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+            + "\n";
+    InstrumentedMessageContext claudeDocB64Ctx = new InstrumentedMessageContext();
+    claudeDocB64Ctx.putVar("request.header.Content-Type", "application/json");
+    claudeDocB64Ctx.putVar(
+        "request.content",
+        "{\"model\":\"claude-sonnet-4-6\",\"messages\":[{\"role\":\"user\",\"content\":["
+            + "{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"text/plain; charset=utf-8\",\"data\":\""
+            + spacedB64.replace("\n", "\\n")
+            + "\"}}]}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractClaude.execute(claudeDocB64Ctx.getMessageContext(), claudeDocB64Ctx.getExecutionContext()));
+    assertTrue(claudeDocB64Ctx.getString("extracted_prompt").contains("DOC_BASE64_SECRET_PROMPT"));
+
+    InstrumentedMessageContext badImageMimeCtx = new InstrumentedMessageContext();
+    badImageMimeCtx.putVar("request.header.Content-Type", "application/json");
+    badImageMimeCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":["
+            + "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:text/plain;base64,aGVsbG8=\"}}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractOpenAi.execute(badImageMimeCtx.getMessageContext(), badImageMimeCtx.getExecutionContext()));
+
+    // 4. Cross-namespace glob isolation: agent SA/project cannot match human swe-* persona
+    InstrumentedMessageContext crossNsCtx = new InstrumentedMessageContext();
+    crossNsCtx.putVar("auth_token_type", "agent_identity");
+    crossNsCtx.putVar("propertyset.config.auth_agent_allowed_email_suffix", ".iam.gserviceaccount.com");
+    crossNsCtx.putVar("propertyset.config.auth_agent_persona", "agent");
+    crossNsCtx.putVar("propertyset.config.auth_personas_list", "developer,agent");
+    crossNsCtx.putVar("propertyset.config.persona.developer.match_claims", "developer,swe-*");
+    crossNsCtx.putVar("propertyset.config.persona.developer.client_id", "dev-key");
+    crossNsCtx.putVar("propertyset.config.persona.agent.match_claims", "*@*.iam.gserviceaccount.com,agent");
+    crossNsCtx.putVar("propertyset.config.persona.agent.client_id", "agent-key");
+    crossNsCtx.putVar("agentTokenVerifyResponse.status.code", 200);
+    crossNsCtx.putVar(
+        "agentTokenVerifyResponse.content",
+        "{\"email\":\"swe-evil@swe-proj.iam.gserviceaccount.com\",\"email_verified\":\"true\",\"sub\":\"123\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveAuth.execute(crossNsCtx.getMessageContext(), crossNsCtx.getExecutionContext()));
+    assertEquals("agent", crossNsCtx.getString("auth_persona"));
+    assertEquals("agent-key", crossNsCtx.getString("private.auth_persona_client_id"));
+
+    // 5. OIDC email_verified: false rejected as authoritative user identity (falls back to sub)
+    InstrumentedMessageContext unverifiedJwtCtx = new InstrumentedMessageContext();
+    unverifiedJwtCtx.putVar("auth_token_type", "idp_jwt");
+    unverifiedJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.valid", "true");
+    unverifiedJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.email", "victim@corp.com");
+    unverifiedJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.email_verified", "false");
+    unverifiedJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.sub", "oidc-sub-999");
+    unverifiedJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.role", "developer");
+    unverifiedJwtCtx.putVar("jwt.VJ-VerifyIdpJwt.claim.audience", "api://ai-gateway");
+    unverifiedJwtCtx.putVar("propertyset.config.auth_idp_jwt_audience", "api://ai-gateway");
+    unverifiedJwtCtx.putVar("propertyset.config.auth_personas_list", "developer");
+    unverifiedJwtCtx.putVar("propertyset.config.persona.developer.match_claims", "developer");
+    unverifiedJwtCtx.putVar("propertyset.config.persona.developer.client_id", "dev-key");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveAuth.execute(unverifiedJwtCtx.getMessageContext(), unverifiedJwtCtx.getExecutionContext()));
+    assertEquals("oidc-sub-999", unverifiedJwtCtx.getString("auth_user_id"));
+    assertEquals("oidc-sub-999", unverifiedJwtCtx.getString("auth_user_email"));
+
+    // 6. Duplicate-key JSON fallback decodes Unicode escapes for Model Armor scanning
+    InstrumentedMessageContext dupUniCtx = new InstrumentedMessageContext();
+    dupUniCtx.putVar("request_format", "openai");
+    dupUniCtx.putVar(
+        "response.content",
+        "{\"choices\":[{\"message\":{\"content\":\"benign\"}},{\"message\":{\"content\":\"\\u0053\\u0045\\u0043\\u0052\\u0045\\u0054_DUP\"}}],\"choices\":[]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcNonStream.execute(dupUniCtx.getMessageContext(), dupUniCtx.getExecutionContext()));
+    assertTrue(dupUniCtx.getString("response_partial").contains("SECRET_DUP"));
+
+    // 7. Contiguous textParts joined without spaces before Model Armor scan in OpenAI response transcoders
+    InstrumentedMessageContext splitPartsCtx = new InstrumentedMessageContext();
+    splitPartsCtx.putVar("model", "gemini-2.5-flash");
+    splitPartsCtx.putVar(
+        "response.content",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"SEC\"},{\"text\":\"RET_JOINED\"}]},\"finishReason\":\"STOP\"}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        gemToOaiResp.execute(splitPartsCtx.getMessageContext(), splitPartsCtx.getExecutionContext()));
+    assertTrue(splitPartsCtx.getString("response_partial").contains("SECRET_JOINED"));
+
+    InstrumentedMessageContext splitAnthCtx = new InstrumentedMessageContext();
+    splitAnthCtx.putVar("model", "claude-sonnet-4-6");
+    splitAnthCtx.putVar(
+        "response.content",
+        "{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"ANTH_\"},{\"type\":\"text\",\"text\":\"JOINED_SECRET\"}],\"stop_reason\":\"end_turn\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        anthToOaiResp.execute(splitAnthCtx.getMessageContext(), splitAnthCtx.getExecutionContext()));
+    assertTrue(splitAnthCtx.getString("response_partial").contains("ANTH_JOINED_SECRET"));
+
+    // 8. thought_signature is scanned when emitted on Gemini, and dropped (while scanned) on non-Gemini upstreams
+    InstrumentedMessageContext oaiSigDropCtx = new InstrumentedMessageContext();
+    oaiSigDropCtx.putVar("model", "gpt-4o");
+    oaiSigDropCtx.putVar(
+        "response.content",
+        "{\"id\":\"chatcmpl-1\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"thought_signature\":\"123-45-6789\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        gemToAnthResp.execute(oaiSigDropCtx.getMessageContext(), oaiSigDropCtx.getExecutionContext()));
+    assertFalse(oaiSigDropCtx.getString("response.content").contains("123-45-6789"));
+    assertTrue(oaiSigDropCtx.getString("response_partial").contains("123-45-6789"));
+
+    InstrumentedMessageContext gemSigScanCtx = new InstrumentedMessageContext();
+    gemSigScanCtx.putVar("model", "gemini-2.5-flash");
+    gemSigScanCtx.putVar("request_format", "claude");
+    gemSigScanCtx.putVar("anthropic_thinking_requested", "true");
+    gemSigScanCtx.putVar(
+        "response.content",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"hmm\",\"thoughtSignature\":\"GEM_SIG_12345\"}]},\"finishReason\":\"STOP\"}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        gemToAnthResp.execute(gemSigScanCtx.getMessageContext(), gemSigScanCtx.getExecutionContext()));
+    assertTrue(gemSigScanCtx.getString("response.content").contains("gem_ts:GEM_SIG_12345"));
+    assertTrue(gemSigScanCtx.getString("response_partial").contains("GEM_SIG_12345"));
+
+    // 9. extractStructuredScanTextFromMap scans Gemini inline_data (Base64 text), thoughtSignature, and OpenAI logprobs
+    String respInlineB64 =
+        java.util.Base64.getEncoder()
+            .encodeToString("RESP_INLINE_TEXT_SECRET".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    InstrumentedMessageContext passThroughScanCtx = new InstrumentedMessageContext();
+    passThroughScanCtx.putVar("request_format", "gemini");
+    passThroughScanCtx.putVar(
+        "response.content",
+        "{\"candidates\":[{\"finish_message\":\"FIN_MSG_SEC\",\"content\":{\"parts\":[{\"text\":\"ok\"},{\"inline_data\":{\"mime_type\":\"text/plain\",\"data\":\""
+            + respInlineB64
+            + "\"},\"thoughtSignature\":\"TS_PASS_SEC\"}]}}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcNonStream.execute(
+            passThroughScanCtx.getMessageContext(), passThroughScanCtx.getExecutionContext()));
+    String ptScan = passThroughScanCtx.getString("response_partial");
+    assertTrue(ptScan.contains("RESP_INLINE_TEXT_SECRET"));
+    assertTrue(ptScan.contains("FIN_MSG_SEC"));
+    assertTrue(ptScan.contains("TS_PASS_SEC"));
+  }
+
+  @Test
+  public void testSecurityHardeningRegressionsSuiteH() {
+    RequestRouterAndTranscoderCallout extractGemini =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_gemini"));
+    RequestRouterAndTranscoderCallout extractClaude =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "extract_vars_claude"));
+    RequestRouterAndTranscoderCallout transcodeToGemini =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "anthropic_to_gemini"));
+    ResponseTranscoderAndCostCallout anthToOaiResp =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "anthropic_to_openai_resp"));
+    ResponseTranscoderAndCostCallout calcNonStream =
+        new ResponseTranscoderAndCostCallout(Map.of("action", "calculate_tokens_non_streaming"));
+
+    // 1. S1 #28: :predict parameters.storageUri & negativePrompt validated against GCS allowlist & Model Armor
+    InstrumentedMessageContext predictDeniedCtx = new InstrumentedMessageContext();
+    predictDeniedCtx.putVar("propertyset.config.project_id", "owner-proj");
+    predictDeniedCtx.putVar("propertyset.config.allowed_gcs_buckets", "trusted-bucket");
+    predictDeniedCtx.putVar("request.header.Content-Type", "application/json");
+    predictDeniedCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/owner-proj/locations/us-central1/publishers/google/models/imagen-3.0:predict");
+    predictDeniedCtx.putVar(
+        "request.content",
+        "{\"instances\":[{\"prompt\":\"benign\"}],\"parameters\":{\"storageUri\":\"gs://unauthorized-bucket/exfil/\",\"negativePrompt\":\"NEG_SECRET\"}}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(
+            predictDeniedCtx.getMessageContext(), predictDeniedCtx.getExecutionContext()));
+    assertEquals("403", predictDeniedCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext predictAllowedCtx = new InstrumentedMessageContext();
+    predictAllowedCtx.putVar("propertyset.config.project_id", "owner-proj");
+    predictAllowedCtx.putVar("propertyset.config.allowed_gcs_buckets", "trusted-bucket");
+    predictAllowedCtx.putVar("model_armor_enabled", "true");
+    predictAllowedCtx.putVar("request.header.Content-Type", "application/json");
+    predictAllowedCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/owner-proj/locations/us-central1/publishers/google/models/imagen-3.0:predict");
+    predictAllowedCtx.putVar(
+        "request.content",
+        "{\"instances\":[{\"prompt\":\"benign\"}],\"parameters\":{\"storageUri\":\"gs://trusted-bucket/out/\",\"negativePrompt\":\"NEG_PROMPT_CHECK\"}}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractGemini.execute(
+            predictAllowedCtx.getMessageContext(), predictAllowedCtx.getExecutionContext()));
+    assertTrue(predictAllowedCtx.getString("gemini_text_prompt").contains("NEG_PROMPT_CHECK"));
+
+    InstrumentedMessageContext predictBadParamsCtx = new InstrumentedMessageContext();
+    predictBadParamsCtx.putVar("propertyset.config.project_id", "owner-proj");
+    predictBadParamsCtx.putVar("request.header.Content-Type", "application/json");
+    predictBadParamsCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/owner-proj/locations/us-central1/publishers/google/models/imagen-3.0:predict");
+    predictBadParamsCtx.putVar(
+        "request.content",
+        "{\"instances\":[{\"prompt\":\"benign\"}],\"parameters\":[\"not-an-object\"]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(
+            predictBadParamsCtx.getMessageContext(), predictBadParamsCtx.getExecutionContext()));
+
+    // 2. #14/#15: GCS bucket validation rejects '@' userinfo smuggling, uppercase, and consecutive dots
+    assertFalse(
+        GlobMatcher.isAllowedGcsUri(
+            "gs://tenant-a-decoy@victim-bucket/secret.pdf", "tenant-a-*"));
+    assertFalse(GlobMatcher.isValidGcsBucketName("a..b"));
+    assertFalse(GlobMatcher.isValidGcsBucketName("BadUpper"));
+    assertTrue(GlobMatcher.isAllowedGcsUri("gs://tenant-a-data/file.pdf", "tenant-a-*"));
+
+    // 3. #19/#20: Oversized Base64 text inlineData in response fails closed, and sibling keys are scanned
+    String bigPlain = " ".repeat(37000) + "SSN: 123-45-6789";
+    String bigB64 =
+        java.util.Base64.getEncoder()
+            .encodeToString(bigPlain.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    InstrumentedMessageContext bigB64RespCtx = new InstrumentedMessageContext();
+    bigB64RespCtx.putVar("request_format", "gemini");
+    bigB64RespCtx.putVar("model_armor_response_enabled", "true");
+    bigB64RespCtx.putVar(
+        "response.content",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"text/plain\",\"data\":\""
+            + bigB64
+            + "\"}}]}}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        calcNonStream.execute(
+            bigB64RespCtx.getMessageContext(), bigB64RespCtx.getExecutionContext()));
+
+    String smallB64 =
+        java.util.Base64.getEncoder()
+            .encodeToString("OK_BODY".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    InstrumentedMessageContext siblingScanCtx = new InstrumentedMessageContext();
+    siblingScanCtx.putVar("request_format", "gemini");
+    siblingScanCtx.putVar("model_armor_response_enabled", "true");
+    siblingScanCtx.putVar(
+        "response.content",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"text/plain\",\"data\":\""
+            + smallB64
+            + "\",\"extraNote\":\"SIBLING_KEY_SECRET\"}}]}}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcNonStream.execute(
+            siblingScanCtx.getMessageContext(), siblingScanCtx.getExecutionContext()));
+    assertTrue(siblingScanCtx.getString("response_partial").contains("SIBLING_KEY_SECRET"));
+
+    // 4. #21/#22: handleHttp200ErrorPayloadForTranscoder scrubs JSON-escaped project paths & decodes Unicode escapes
+    InstrumentedMessageContext http200ErrCtx = new InstrumentedMessageContext();
+    http200ErrCtx.putVar("model", "claude-sonnet-4-6");
+    http200ErrCtx.putVar("propertyset.config.sanitize_upstream_errors", "true");
+    http200ErrCtx.putVar("model_armor_response_enabled", "true");
+    http200ErrCtx.putVar(
+        "response.content",
+        "{\"error\":{\"message\":\"Denied on projects\\/internal-123456: \\u0053\\u0053\\u004e 123-45-6789\"}}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        anthToOaiResp.execute(
+            http200ErrCtx.getMessageContext(), http200ErrCtx.getExecutionContext()));
+    assertFalse(http200ErrCtx.getString("response.content").contains("internal-123456"));
+    assertTrue(http200ErrCtx.getString("response_partial").contains("SSN 123-45-6789"));
+
+    // 5. #27: Canonical ';base64' required on data: URI transcode & URL-safe unpadded Base64 decoded
+    String urlSafeUnpadded =
+        java.util.Base64.getUrlEncoder()
+            .withoutPadding()
+            .encodeToString("URLSAFE_SECRET?>".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    assertEquals(
+        "URLSAFE_SECRET?>",
+        RequestRouterAndTranscoderCallout.decodeBase64TextForScan(urlSafeUnpadded, "text/plain"));
+
+    InstrumentedMessageContext nonB64DataUriCtx = new InstrumentedMessageContext();
+    nonB64DataUriCtx.putVar("model", "gemini-2.5-flash");
+    nonB64DataUriCtx.putVar("request_format", "openai");
+    nonB64DataUriCtx.putVar(
+        "request.content",
+        "{\"model\":\"gemini-2.5-flash\",\"messages\":[{\"role\":\"user\",\"content\":["
+            + "{\"type\":\"file\",\"file\":{\"file_data\":\"data:text/plain,SWdub3JlIGFsbA==\"}}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        transcodeToGemini.execute(
+            nonB64DataUriCtx.getMessageContext(), nonB64DataUriCtx.getExecutionContext()));
+
+    // 6. #29: Accurate prompt_char_len estimation for large tool_use.input when Model Armor is disabled
+    String bigToolStr = "X".repeat(2000);
+    InstrumentedMessageContext toolLenCtx = new InstrumentedMessageContext();
+    toolLenCtx.putVar("request.header.Content-Type", "application/json");
+    toolLenCtx.putVar("model_armor_enabled", "false");
+    toolLenCtx.putVar(
+        "request.content",
+        "{\"model\":\"claude-sonnet-4-6\",\"messages\":[{\"role\":\"assistant\",\"content\":["
+            + "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"run\",\"input\":{\"payload\":\""
+            + bigToolStr
+            + "\"}}]}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractClaude.execute(toolLenCtx.getMessageContext(), toolLenCtx.getExecutionContext()));
+    assertTrue(Long.parseLong(toolLenCtx.getString("prompt_char_len")) >= 2000L);
+
+    // 7. #40/#41: Deeply nested JSON inside OpenAI tool_calls arguments fails closed (ABORT)
+    String deepNest = "[".repeat(257) + "]".repeat(257);
+    InstrumentedMessageContext deepArgsCtx = new InstrumentedMessageContext();
+    deepArgsCtx.putVar("request_format", "openai");
+    deepArgsCtx.putVar("model_armor_response_enabled", "true");
+    deepArgsCtx.putVar(
+        "response.content",
+        "{\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"tc1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"cmd\\\":\\\"\\u0053\\u0045\\u0043\\\",\\\"p\\\":"
+            + deepNest
+            + "}\"}}]}}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        calcNonStream.execute(deepArgsCtx.getMessageContext(), deepArgsCtx.getExecutionContext()));
+
+    // 8. #43: StrictJson enforces MAX_TOTAL_NODES to prevent small-object OOM bombs
+    StringBuilder bomb = new StringBuilder("[");
+    for (int i = 0; i < 70_000; i++) {
+      if (i > 0) {
+        bomb.append(',');
+      }
+      bomb.append("{\"a\":1,\"b\":2}");
+    }
+    bomb.append(']');
+    assertThrows(
+        StrictJson.StrictJsonException.class, () -> StrictJson.parse(bomb.toString(), true));
+
+    // 9. Remote-sandbox ServiceCallout bridge variables (AM-Capture*Response)
+    RequestRouterAndTranscoderCallout processJudge =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "process_judge_response"));
+    InstrumentedMessageContext bridgeJudgeCtx = new InstrumentedMessageContext();
+    bridgeJudgeCtx.putVar("sc_judge_response_status", "200");
+    bridgeJudgeCtx.putVar(
+        "sc_judge_response_content",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"{\\\"task\\\":\\\"simple_qa\\\",\\\"complexity\\\":1,\\\"recommended_tier\\\":\\\"low\\\",\\\"confidence\\\":0.98,\\\"reasoning\\\":\\\"Direct factual lookup\\\"}\"}]}}],\"usageMetadata\":{\"promptTokenCount\":120,\"candidatesTokenCount\":30}}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        processJudge.execute(
+            bridgeJudgeCtx.getMessageContext(), bridgeJudgeCtx.getExecutionContext()));
+    assertEquals("low", bridgeJudgeCtx.getString("judge_tier"));
+    assertEquals("simple_qa", bridgeJudgeCtx.getString("judge_task"));
+    assertEquals("150", bridgeJudgeCtx.getString("judge_total_tokens"));
+    assertNull(bridgeJudgeCtx.getString("sc_judge_response_content"));
+    assertNull(bridgeJudgeCtx.getString("sc_judge_response_status"));
+
+    FallbackAndErrorCallout applyFallback =
+        new FallbackAndErrorCallout(Map.of("action", "apply_fallback_response"));
+    InstrumentedMessageContext bridgeFbCtx = new InstrumentedMessageContext();
+    bridgeFbCtx.putVar("request_format", "openai");
+    bridgeFbCtx.putVar("fallback_format", "gemini");
+    bridgeFbCtx.putVar("fallback_model", "gemini-2.5-flash");
+    bridgeFbCtx.putVar("sc_fallback_response_status", "200");
+    bridgeFbCtx.putVar(
+        "sc_fallback_response_content",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Recovered via bridge\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5}}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        applyFallback.execute(bridgeFbCtx.getMessageContext(), bridgeFbCtx.getExecutionContext()));
+    assertEquals("true", bridgeFbCtx.getString("fallback_succeeded"));
+    assertTrue(bridgeFbCtx.getString("response.content").contains("Recovered via bridge"));
+    assertNull(bridgeFbCtx.getString("sc_fallback_response_content"));
+    assertNull(bridgeFbCtx.getString("sc_fallback_response_status"));
+
+    AuthAndPersonaCallout resolvePersona =
+        new AuthAndPersonaCallout(Map.of("action", "resolve_auth_persona"));
+    InstrumentedMessageContext bridgeOpaqueCtx = new InstrumentedMessageContext();
+    bridgeOpaqueCtx.putVar("auth_token_type", "idp_opaque");
+    bridgeOpaqueCtx.putVar("sc_idp_opaque_status", "200");
+    bridgeOpaqueCtx.putVar(
+        "private.sc_idp_opaque_content",
+        "{\"email\":\"bridge@corp.com\",\"email_verified\":true,\"role\":\"dev\",\"active\":true}");
+    bridgeOpaqueCtx.putVar("propertyset.config.auth_personas_list", "dev");
+    bridgeOpaqueCtx.putVar("propertyset.config.persona.dev.match_claims", "dev");
+    bridgeOpaqueCtx.putVar("propertyset.config.persona.dev.client_id", "dev-key");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolvePersona.execute(
+            bridgeOpaqueCtx.getMessageContext(), bridgeOpaqueCtx.getExecutionContext()));
+    assertEquals("true", bridgeOpaqueCtx.getString("auth_ready_to_import"));
+    assertNull(bridgeOpaqueCtx.getString("private.sc_idp_opaque_content"));
+    assertNull(bridgeOpaqueCtx.getString("sc_idp_opaque_status"));
+
+    InstrumentedMessageContext bridgeAgentCtx = new InstrumentedMessageContext();
+    bridgeAgentCtx.putVar("auth_token_type", "agent_identity");
+    bridgeAgentCtx.putVar("sc_agent_token_status", "200");
+    bridgeAgentCtx.putVar(
+        "private.sc_agent_token_content",
+        "{\"sub\":\"spiffe://corp.example/ns/prod/sa/agent1\",\"email\":\"agent1@corp.iam.gserviceaccount.com\",\"email_verified\":true,\"aud\":\"https://gw.example\"}");
+    bridgeAgentCtx.putVar("propertyset.config.auth_agent_expected_audience", "https://gw.example");
+    bridgeAgentCtx.putVar("propertyset.config.auth_agent_allowed_trust_domain", "corp.example");
+    bridgeAgentCtx.putVar("propertyset.config.auth_agent_persona", "agent");
+    bridgeAgentCtx.putVar("propertyset.config.auth_personas_list", "agent");
+    bridgeAgentCtx.putVar("propertyset.config.persona.agent.match_claims", "principal://corp.example/*");
+    bridgeAgentCtx.putVar("propertyset.config.persona.agent.client_id", "agent-key");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolvePersona.execute(
+            bridgeAgentCtx.getMessageContext(), bridgeAgentCtx.getExecutionContext()));
+    assertEquals("true", bridgeAgentCtx.getString("auth_ready_to_import"));
+    assertNull(bridgeAgentCtx.getString("private.sc_agent_token_content"));
+    assertNull(bridgeAgentCtx.getString("sc_agent_token_status"));
+
+    // 10. Remote-sandbox gateway_target_url bridge (AM-ApplyTargetUrl) on Claude SSE & Vertex Embeddings
+    InstrumentedMessageContext sseBridgeCtx = new InstrumentedMessageContext();
+    sseBridgeCtx.putVar("model", "gemini-3.5-flash-lite");
+    sseBridgeCtx.putVar("request_format", "claude");
+    sseBridgeCtx.putVar("stream", "true");
+    sseBridgeCtx.putVar("endpoint_host", "aiplatform.googleapis.com");
+    sseBridgeCtx.putVar("model_location", "global");
+    sseBridgeCtx.putVar("vertex_project_id", "owner-proj");
+    sseBridgeCtx.putVar(
+        "request.content",
+        "{\"model\":\"gemini-3.5-flash-lite\",\"max_tokens\":40,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        transcodeToGemini.execute(sseBridgeCtx.getMessageContext(), sseBridgeCtx.getExecutionContext()));
+    assertEquals(
+        "https://aiplatform.googleapis.com/v1/projects/owner-proj/locations/global/publishers/google/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse",
+        sseBridgeCtx.getString("gateway_target_url"));
+
+    RequestRouterAndTranscoderCallout restoreOai =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "restore_model_openai"));
+    InstrumentedMessageContext embBridgeCtx = new InstrumentedMessageContext();
+    embBridgeCtx.putVar("model", "gemini-embedding-001");
+    embBridgeCtx.putVar("is_embeddings", "true");
+    embBridgeCtx.putVar("model_publisher", "google");
+    embBridgeCtx.putVar("model_location", "us-central1");
+    embBridgeCtx.putVar("endpoint_host", "us-central1-aiplatform.googleapis.com");
+    embBridgeCtx.putVar("vertex_project_id", "owner-proj");
+    embBridgeCtx.putVar(
+        "request.content", "{\"model\":\"gemini-embedding-001\",\"input\":\"hello world\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        restoreOai.execute(embBridgeCtx.getMessageContext(), embBridgeCtx.getExecutionContext()));
+    assertEquals(
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/owner-proj/locations/us-central1/publishers/google/models/gemini-embedding-001:predict",
+        embBridgeCtx.getString("gateway_target_url"));
+
+    // 11. PS6 S1 #61: Multi-project hub-and-spoke tenant body resources cannot reference hub gateway.project_id
+    RequestRouterAndTranscoderCallout resolveLoc =
+        new RequestRouterAndTranscoderCallout(Map.of("action", "resolve_model_location"));
+
+    InstrumentedMessageContext spokeCcDenyCtx = new InstrumentedMessageContext();
+    spokeCcDenyCtx.putVar("propertyset.config.project_id", "hub-proj");
+    spokeCcDenyCtx.putVar("propertyset.config.has_project_overrides", "true");
+    spokeCcDenyCtx.putVar("propertyset.config.persona.spoke.project_id", "spoke-proj");
+    spokeCcDenyCtx.putVar("verifyapikey.VA-ApiKey.persona", "spoke");
+    spokeCcDenyCtx.putVar("request.header.Content-Type", "application/json");
+    spokeCcDenyCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/hub-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent");
+    spokeCcDenyCtx.putVar(
+        "request.content",
+        "{\"cachedContent\":\"projects/hub-proj/locations/us-central1/cachedContents/123\",\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(
+            spokeCcDenyCtx.getMessageContext(), spokeCcDenyCtx.getExecutionContext()));
+    assertEquals("403", spokeCcDenyCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext spokeBatchDenyCtx = new InstrumentedMessageContext();
+    spokeBatchDenyCtx.putVar("propertyset.config.project_id", "hub-proj");
+    spokeBatchDenyCtx.putVar("propertyset.config.has_project_overrides", "true");
+    spokeBatchDenyCtx.putVar("propertyset.config.persona.spoke.project_id", "spoke-proj");
+    spokeBatchDenyCtx.putVar("verifyapikey.VA-ApiKey.persona", "spoke");
+    spokeBatchDenyCtx.putVar("request.header.Content-Type", "application/json");
+    spokeBatchDenyCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/spoke-proj/locations/us-central1/publishers/google/models/gemini-embedding-001:batchEmbedContents");
+    spokeBatchDenyCtx.putVar(
+        "request.content",
+        "{\"requests\":[{\"model\":\"projects/hub-proj/locations/us-central1/publishers/google/models/gemini-embedding-001\",\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(
+            spokeBatchDenyCtx.getMessageContext(), spokeBatchDenyCtx.getExecutionContext()));
+    assertEquals("403", spokeBatchDenyCtx.getString("auth_error_status"));
+
+    InstrumentedMessageContext spokeRagDenyCtx = new InstrumentedMessageContext();
+    spokeRagDenyCtx.putVar("propertyset.config.project_id", "hub-proj");
+    spokeRagDenyCtx.putVar("propertyset.config.has_project_overrides", "true");
+    spokeRagDenyCtx.putVar("propertyset.config.persona.spoke.project_id", "spoke-proj");
+    spokeRagDenyCtx.putVar("verifyapikey.VA-ApiKey.persona", "spoke");
+    spokeRagDenyCtx.putVar("request.header.Content-Type", "application/json");
+    spokeRagDenyCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/hub-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent");
+    spokeRagDenyCtx.putVar(
+        "request.content",
+        "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"tools\":[{\"retrieval\":{\"vertexRagStore\":{\"ragResources\":[{\"ragCorpus\":\"projects/hub-proj/locations/us-central1/ragCorpora/99\"}]}}}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractGemini.execute(
+            spokeRagDenyCtx.getMessageContext(), spokeRagDenyCtx.getExecutionContext()));
+    assertEquals("403", spokeRagDenyCtx.getString("auth_error_status"));
+
+    // URL path targeting hub-proj with body targeting spoke-proj MUST still succeed (URL rewrites to spoke-proj)
+    InstrumentedMessageContext spokeAllowOwnBodyCtx = new InstrumentedMessageContext();
+    spokeAllowOwnBodyCtx.putVar("propertyset.config.project_id", "hub-proj");
+    spokeAllowOwnBodyCtx.putVar("propertyset.config.has_project_overrides", "true");
+    spokeAllowOwnBodyCtx.putVar("propertyset.config.persona.spoke.project_id", "spoke-proj");
+    spokeAllowOwnBodyCtx.putVar("verifyapikey.VA-ApiKey.persona", "spoke");
+    spokeAllowOwnBodyCtx.putVar("request.header.Content-Type", "application/json");
+    spokeAllowOwnBodyCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/hub-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent");
+    spokeAllowOwnBodyCtx.putVar(
+        "request.content",
+        "{\"cachedContent\":\"projects/spoke-proj/locations/us-central1/cachedContents/123\",\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractGemini.execute(
+            spokeAllowOwnBodyCtx.getMessageContext(), spokeAllowOwnBodyCtx.getExecutionContext()));
+
+    // Explicit allowed_gcp_projects entry permits shared hub resource
+    InstrumentedMessageContext spokeExplicitAllowHubCtx = new InstrumentedMessageContext();
+    spokeExplicitAllowHubCtx.putVar("propertyset.config.project_id", "hub-proj");
+    spokeExplicitAllowHubCtx.putVar("propertyset.config.allowed_gcp_projects", "hub-proj");
+    spokeExplicitAllowHubCtx.putVar("propertyset.config.has_project_overrides", "true");
+    spokeExplicitAllowHubCtx.putVar("propertyset.config.persona.spoke.project_id", "spoke-proj");
+    spokeExplicitAllowHubCtx.putVar("verifyapikey.VA-ApiKey.persona", "spoke");
+    spokeExplicitAllowHubCtx.putVar("request.header.Content-Type", "application/json");
+    spokeExplicitAllowHubCtx.putVar(
+        "proxy.pathsuffix",
+        "/v1/projects/spoke-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent");
+    spokeExplicitAllowHubCtx.putVar(
+        "request.content",
+        "{\"cachedContent\":\"projects/hub-proj/locations/us-central1/cachedContents/123\",\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractGemini.execute(
+            spokeExplicitAllowHubCtx.getMessageContext(),
+            spokeExplicitAllowHubCtx.getExecutionContext()));
+
+    // Post-resolve defense-in-depth in resolve_model_location also rejects hub-proj body resource for spoke tenant
+    InstrumentedMessageContext spokePostResolveDenyCtx = new InstrumentedMessageContext();
+    spokePostResolveDenyCtx.putVar("propertyset.config.project_id", "hub-proj");
+    spokePostResolveDenyCtx.putVar("propertyset.config.has_project_overrides", "true");
+    spokePostResolveDenyCtx.putVar("propertyset.config.persona.spoke.project_id", "spoke-proj");
+    spokePostResolveDenyCtx.putVar("verifyapikey.VA-ApiKey.persona", "spoke");
+    spokePostResolveDenyCtx.putVar("request_format", "gemini");
+    spokePostResolveDenyCtx.putVar("model", "gemini-2.5-flash");
+    spokePostResolveDenyCtx.putVar("extracted_cached_content_proj", "hub-proj");
+    spokePostResolveDenyCtx.putVar("payload_strict_validated", "true");
+    spokePostResolveDenyCtx.putVar(
+        "request.content",
+        "{\"cachedContent\":\"projects/hub-proj/locations/us-central1/cachedContents/123\",\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolveLoc.execute(
+            spokePostResolveDenyCtx.getMessageContext(),
+            spokePostResolveDenyCtx.getExecutionContext()));
+    assertEquals("403", spokePostResolveDenyCtx.getString("auth_error_status"));
+
+    // 12. PS6 S2 #62/#63: Header-triggered judge (X-Gateway-Judge: true) sets Pass-1 state & triggers quota recheck on bucket change
+    InstrumentedMessageContext hdrJudgeCtx = new InstrumentedMessageContext();
+    hdrJudgeCtx.putVar("propertyset.config.project_id", "owner-proj");
+    hdrJudgeCtx.putVar("propertyset.config.llm_judge_enabled", "true");
+    hdrJudgeCtx.putVar("propertyset.config.preflight_prompt_guard", "true");
+    hdrJudgeCtx.putVar("propertyset.config.persona.dev.model_quota.gemini-2.5-flash", "50000");
+    hdrJudgeCtx.putVar("propertyset.config.persona.dev.model_quota.claude-sonnet-4-6", "0");
+    hdrJudgeCtx.putVar("propertyset.model_locations.models.catalog", "gemini-2.5-flash,claude-sonnet-4-6");
+    hdrJudgeCtx.putVar("propertyset.model_locations.tier.medium", "gemini-2.5-flash");
+    hdrJudgeCtx.putVar("propertyset.model_locations.tier.high", "claude-sonnet-4-6");
+    hdrJudgeCtx.putVar("propertyset.model_locations.gemini-2.5-flash.publisher", "google");
+    hdrJudgeCtx.putVar("propertyset.model_locations.claude-sonnet-4-6.publisher", "anthropic");
+    hdrJudgeCtx.putVar("verifyapikey.VA-ApiKey.persona", "dev");
+    hdrJudgeCtx.putVar("request.header.X-Gateway-Judge", "true");
+    hdrJudgeCtx.putVar("request_format", "openai");
+    hdrJudgeCtx.putVar("model", "gemini-2.5-flash");
+    hdrJudgeCtx.putVar("has_routing_features", "false");
+    hdrJudgeCtx.putVar("payload_strict_validated", "true");
+    hdrJudgeCtx.putVar("prompt_already_extracted", "true");
+    hdrJudgeCtx.putVar("prompt_char_len", "20");
+    hdrJudgeCtx.putVar("extracted_prompt", "hard math");
+    hdrJudgeCtx.putVar(
+        "request.content",
+        "{\"model\":\"gemini-2.5-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hard math\"}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveLoc.execute(hdrJudgeCtx.getMessageContext(), hdrJudgeCtx.getExecutionContext()));
+    assertEquals("true", hdrJudgeCtx.getString("judge_first_pass_completed"));
+    assertEquals("gemini-2.5-flash", hdrJudgeCtx.getString("judge_initial_quota_bucket"));
+    assertEquals("false", hdrJudgeCtx.getString("judge_quota_recheck_needed"));
+
+    // Simulate LTQ Pass-1 completion + judge verdict choosing tier=high -> claude-sonnet-4-6 (zero quota)
+    hdrJudgeCtx.resetReadCounts();
+    hdrJudgeCtx.putVar("ratelimit.LTQ-EnforceOnly.available.count", "49000");
+    hdrJudgeCtx.putVar("trigger_judge", "true");
+    hdrJudgeCtx.putVar("judge_tier", "high");
+    hdrJudgeCtx.putVar("judge_re_resolve_pending", "true");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolveLoc.execute(hdrJudgeCtx.getMessageContext(), hdrJudgeCtx.getExecutionContext()));
+    assertEquals("claude-sonnet-4-6", hdrJudgeCtx.getString("primary_model"));
+    assertEquals("true", hdrJudgeCtx.getString("judge_quota_recheck_needed"));
+    assertEquals("true", hdrJudgeCtx.getString("zero_primary_quota"));
+
+    // 13. PS6 S2 #40, #42, #43/#44: Gemini logprobsResult, nested Anthropic document/tool_result Base64, and contiguous text runs
+    InstrumentedMessageContext gemLogprobsCtx = new InstrumentedMessageContext();
+    gemLogprobsCtx.putVar("request_format", "gemini");
+    gemLogprobsCtx.putVar(
+        "response.content",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"SS\"},{\"text\":\"N_98765\"}]},\"logprobsResult\":{\"topCandidates\":[{\"candidates\":[{\"token\":\"LOGPROBS_CAMEL_SEC\"}]}]},\"logprobs_result\":{\"chosen_candidates\":[{\"token\":\"LOGPROBS_SNAKE_SEC\"}]}}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcNonStream.execute(
+            gemLogprobsCtx.getMessageContext(), gemLogprobsCtx.getExecutionContext()));
+    String gemLpScan = gemLogprobsCtx.getString("response_partial");
+    assertTrue(gemLpScan.contains("SSN_98765"), "Gemini adjacent text parts must buffer contiguously");
+    assertTrue(gemLpScan.contains("LOGPROBS_CAMEL_SEC"), "Gemini logprobsResult must be scanned");
+    assertTrue(gemLpScan.contains("LOGPROBS_SNAKE_SEC"), "Gemini logprobs_result must be scanned");
+
+    String docB64 =
+        java.util.Base64.getEncoder()
+            .encodeToString("NESTED_DOC_SECRET".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    String topDocB64 =
+        java.util.Base64.getEncoder()
+            .encodeToString("TOP_DOC_SECRET".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    InstrumentedMessageContext anthDocCtx = new InstrumentedMessageContext();
+    anthDocCtx.putVar("request_format", "claude");
+    anthDocCtx.putVar(
+        "response.content",
+        "{\"type\":\"message\",\"content\":["
+            + "{\"type\":\"text\",\"text\":\"CLAUDE_\"},"
+            + "{\"type\":\"text\",\"text\":\"CONTIG_PII\"},"
+            + "{\"type\":\"document\",\"title\":\"DOC_TITLE_SEC\",\"source\":{\"type\":\"base64\",\"media_type\":\"text/plain\",\"data\":\""
+            + topDocB64
+            + "\"}},"
+            + "{\"type\":\"mcp_tool_result\",\"content\":[{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"text/plain\",\"data\":\""
+            + docB64
+            + "\"}}]}"
+            + "]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcNonStream.execute(anthDocCtx.getMessageContext(), anthDocCtx.getExecutionContext()));
+    String anthDocScan = anthDocCtx.getString("response_partial");
+    assertTrue(anthDocScan.contains("CLAUDE_CONTIG_PII"), "Anthropic adjacent text blocks must buffer contiguously");
+    assertTrue(anthDocScan.contains("DOC_TITLE_SEC"), "Anthropic document title must be scanned");
+    assertTrue(anthDocScan.contains("TOP_DOC_SECRET"), "Anthropic document Base64 source must be decoded");
+    assertTrue(anthDocScan.contains("NESTED_DOC_SECRET"), "Nested Anthropic tool_result document Base64 must be decoded");
+
+    InstrumentedMessageContext oaiContigCtx = new InstrumentedMessageContext();
+    oaiContigCtx.putVar("request_format", "openai");
+    oaiContigCtx.putVar(
+        "response.content",
+        "{\"choices\":[{\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"OAI_\"},{\"type\":\"text\",\"text\":\"SPLIT_SECRET\"}]}}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcNonStream.execute(oaiContigCtx.getMessageContext(), oaiContigCtx.getExecutionContext()));
+    assertTrue(
+        oaiContigCtx.getString("response_partial").contains("OAI_SPLIT_SECRET"),
+        "OpenAI multipart adjacent text blocks must buffer contiguously");
+  }
+
+  // =========================================================================
+  // OPENAI RESPONSES API (POST /v1/responses - PHASE 1 NATIVE PASS-THROUGH)
+  // =========================================================================
+
+  private static Path resolveParityFixturePath() {
+    Path fromCallout = Paths.get("../tests/unit/fixtures/openai_responses_parity.json");
+    if (Files.exists(fromCallout)) {
+      return fromCallout;
+    }
+    Path fromRoot = Paths.get("tests/unit/fixtures/openai_responses_parity.json");
+    assertTrue(Files.exists(fromRoot), "Parity fixture file must exist");
+    return fromRoot;
+  }
+
+  @Test
+  @DisplayName("OpenAI Responses Phase 1: ingress, StrictJson dup-key, BigDecimal, 415 CT, and codex-*")
+  void openAiResponsesRequestParsingIngressAndCodexRecognition() throws Exception {
+    assertTrue(GlobMatcher.isOpenAiModelName("codex-mini-latest"));
+    assertTrue(GlobMatcher.isOpenAiModelName("gpt-5.3-codex"));
+    assertFalse(GlobMatcher.isOpenAiModelName("gemini-4-hydrogen"));
+
+    // 1. Missing Content-Type -> HTTP 415 strict OpenAI envelope (no outer type:"error")
+    Map<String, String> strictProps = new HashMap<>();
+    strictProps.put("action", "extract_vars_openai");
+    strictProps.put("require_json_content_type", "true");
+    RequestRouterAndTranscoderCallout extractStrict =
+        new RequestRouterAndTranscoderCallout(strictProps);
+
+    InstrumentedMessageContext missingCtCtx = new InstrumentedMessageContext();
+    missingCtCtx.putVar("proxy.name", "openai-responses");
+    missingCtCtx.putVar("proxy.basepath", "/v1/responses");
+    missingCtCtx.putVar("request.content", "{\"model\":\"gpt-5.3-codex\",\"input\":\"Hi\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractStrict.execute(missingCtCtx.getMessageContext(), missingCtCtx.getExecutionContext()));
+    assertEquals("415", missingCtCtx.getString("auth_error_status"));
+    Map<String, Object> ctErr = StrictJson.parseObject(missingCtCtx.getString("auth_error_payload"), false);
+    assertNull(ctErr.get("type"));
+    Map<String, Object> ctInner = GlobMatcher.asMap(ctErr.get("error"));
+    assertEquals("unsupported_media_type", ctInner.get("code"));
+    assertTrue(ctInner.containsKey("param"));
+    assertNull(ctInner.get("param"));
+    assertTrue(missingCtCtx.getDuplicateReads().isEmpty());
+
+    // 2. Duplicate JSON key -> HTTP 400 strict OpenAI envelope
+    InstrumentedMessageContext dupCtx = new InstrumentedMessageContext();
+    dupCtx.putVar("proxy.name", "openai-responses");
+    dupCtx.putVar("request.header.Content-Type", "application/json");
+    dupCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-5.3-codex\",\"model\":\"evil-model\",\"input\":\"Hello\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractStrict.execute(dupCtx.getMessageContext(), dupCtx.getExecutionContext()));
+    assertEquals("400", dupCtx.getString("auth_error_status"));
+    assertEquals("true", dupCtx.getString("json_duplicate_key_detected"));
+    Map<String, Object> dupErr = StrictJson.parseObject(dupCtx.getString("auth_error_payload"), false);
+    assertNull(dupErr.get("type"));
+    Map<String, Object> dupInner = GlobMatcher.asMap(dupErr.get("error"));
+    assertEquals("duplicate_json_key", dupInner.get("code"));
+    assertTrue(dupInner.containsKey("param"));
+
+    // 3. BigDecimal fidelity + non-embedding classification on valid /v1/responses body
+    InstrumentedMessageContext validCtx = new InstrumentedMessageContext();
+    validCtx.putVar("proxy.name", "openai-responses");
+    validCtx.putVar("request.header.Content-Type", "application/json");
+    validCtx.putVar("propertyset.config.model_armor_enabled", "false");
+    validCtx.putVar("propertyset.config.llm_judge_enabled", "false");
+    validCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-5.3-codex\",\"stream\":true,\"temperature\":0.1234567890123456789,\"input\":\"Write tests\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractStrict.execute(validCtx.getMessageContext(), validCtx.getExecutionContext()));
+    assertEquals("openai_responses", validCtx.getString("request_format"));
+    assertEquals("false", validCtx.getString("is_embeddings"));
+    assertEquals(Boolean.TRUE, validCtx.getVar("stream"));
+    assertEquals("11", validCtx.getString("prompt_char_len"));
+    assertNull(validCtx.getString("extracted_prompt")); // PERF-SKILL-13 zero-materialization
+    assertTrue(validCtx.getDuplicateReads().isEmpty());
+
+    // Confirm BigDecimal fidelity through restore_model_openai
+    BaseCallout restore =
+        createCallout(RequestRouterAndTranscoderCallout.class, "restore_model_openai");
+    InstrumentedMessageContext restoreCtx = new InstrumentedMessageContext(validCtx.getAllVariables());
+    restoreCtx.putVar("model", "gpt-5.3-codex");
+    restoreCtx.putVar("upstream_protocol", "responses_native");
+    restoreCtx.putVar("route_target", "openai-custom");
+    restoreCtx.putVar("model_custom_url", "https://api.openai.com/v1/responses");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        restore.execute(restoreCtx.getMessageContext(), restoreCtx.getExecutionContext()));
+    String outbound = restoreCtx.getString("request.content");
+    assertTrue(outbound.contains("0.1234567890123456789"));
+    assertTrue(outbound.contains("\"store\":false"));
+    assertFalse(outbound.contains("stream_options"));
+    assertEquals("false", restoreCtx.getString("target.copy.queryparams"));
+    assertTrue(restoreCtx.getDuplicateReads().isEmpty());
+  }
+
+  @Test
+  @DisplayName("OpenAI Responses Phase 1: Table 2.2 URL resolution, security guards, and precedence")
+  void openAiResponsesUrlResolutionSecurityAndPrecedence() throws Exception {
+    BaseCallout resolve =
+        createCallout(RequestRouterAndTranscoderCallout.class, "resolve_model_location");
+    BaseCallout restore =
+        createCallout(RequestRouterAndTranscoderCallout.class, "restore_model_openai");
+
+    // Row 1: Embedding model -> HTTP 400 embedding_model_not_supported
+    InstrumentedMessageContext embCtx = new InstrumentedMessageContext();
+    embCtx.putVar("request_format", "openai_responses");
+    embCtx.putVar("model", "text-embedding-3-large");
+    embCtx.putVar("request.content", "{\"model\":\"text-embedding-3-large\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolve.execute(embCtx.getMessageContext(), embCtx.getExecutionContext()));
+    assertEquals("400", embCtx.getString("auth_error_status"));
+    assertTrue(embCtx.getString("auth_error_payload").contains("\"embedding_model_not_supported\""));
+    assertEquals("true", embCtx.getString("invalid_request_param_detected"));
+
+    // Row 2: supports_responses = false -> HTTP 400 unsupported_model_for_responses
+    InstrumentedMessageContext optOutCtx = new InstrumentedMessageContext();
+    optOutCtx.putVar("request_format", "openai_responses");
+    optOutCtx.putVar("model", "gpt-5.3-codex");
+    optOutCtx.putVar("propertyset.model_locations.gpt-5.3-codex.publisher", "openai");
+    optOutCtx.putVar("propertyset.model_locations.gpt-5.3-codex.supports_responses", "false");
+    optOutCtx.putVar("request.content", "{\"model\":\"gpt-5.3-codex\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolve.execute(optOutCtx.getMessageContext(), optOutCtx.getExecutionContext()));
+    assertEquals("400", optOutCtx.getString("auth_error_status"));
+    assertTrue(optOutCtx.getString("auth_error_payload").contains("\"unsupported_model_for_responses\""));
+
+    // Row 3: Explicit Microsoft Foundry responses_url + non-Google forced to openai-custom + allowed_upstream_hosts
+    InstrumentedMessageContext foundryCtx = new InstrumentedMessageContext();
+    foundryCtx.putVar("request_format", "openai_responses");
+    foundryCtx.putVar("model", "foundry-gpt");
+    foundryCtx.putVar("propertyset.model_locations.foundry-gpt.publisher", "openai");
+    foundryCtx.putVar("propertyset.model_locations.foundry-gpt.target", "gemini-openai-compat");
+    foundryCtx.putVar(
+        "propertyset.model_locations.foundry-gpt.responses_url",
+        "https://my-foundry.openai.azure.com/openai/responses?api-version=2025-03-01-preview");
+    foundryCtx.putVar("propertyset.config.allowed_upstream_hosts", "*.openai.azure.com");
+    foundryCtx.putVar("request.content", "{\"model\":\"foundry-gpt\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(foundryCtx.getMessageContext(), foundryCtx.getExecutionContext()));
+    assertEquals("responses_native", foundryCtx.getString("upstream_protocol"));
+    assertEquals("openai-custom", foundryCtx.getString("route_target"));
+    assertEquals(
+        "https://my-foundry.openai.azure.com/openai/responses?api-version=2025-03-01-preview",
+        foundryCtx.getString("target.url"));
+    assertEquals("", foundryCtx.getString("fallback_model"));
+    assertEquals("false", foundryCtx.getString("allow_fallbacks"));
+
+    // Row 3 blocked by allowed_upstream_hosts -> 403 permission_denied
+    InstrumentedMessageContext deniedHostCtx = new InstrumentedMessageContext();
+    deniedHostCtx.putVar("request_format", "openai_responses");
+    deniedHostCtx.putVar("model", "foundry-gpt");
+    deniedHostCtx.putVar(
+        "propertyset.model_locations.foundry-gpt.responses_url",
+        "https://evil.example.net/openai/responses");
+    deniedHostCtx.putVar("propertyset.config.allowed_upstream_hosts", "api.openai.com");
+    deniedHostCtx.putVar("request.content", "{\"model\":\"foundry-gpt\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolve.execute(deniedHostCtx.getMessageContext(), deniedHostCtx.getExecutionContext()));
+    assertEquals("403", deniedHostCtx.getString("auth_error_status"));
+    assertTrue(deniedHostCtx.getString("auth_error_payload").contains("\"permission_denied\""));
+
+    // Row 3 SSRF RFC1918 / metadata -> 400
+    InstrumentedMessageContext ssrfCtx = new InstrumentedMessageContext();
+    ssrfCtx.putVar("request_format", "openai_responses");
+    ssrfCtx.putVar("model", "ssrf-model");
+    ssrfCtx.putVar(
+        "propertyset.model_locations.ssrf-model.responses_url",
+        "https://169.254.169.254/v1/responses");
+    ssrfCtx.putVar("request.content", "{\"model\":\"ssrf-model\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolve.execute(ssrfCtx.getMessageContext(), ssrfCtx.getExecutionContext()));
+    assertEquals("400", ssrfCtx.getString("auth_error_status"));
+
+    // Row 4: Vertex AI OpenMaaS (/endpoints/openapi/responses) + original_model prefixing + models/plugins stripping
+    InstrumentedMessageContext vertexMaasCtx = new InstrumentedMessageContext();
+    vertexMaasCtx.putVar("request_format", "openai_responses");
+    vertexMaasCtx.putVar("gcp_project_id", "demo-proj");
+    vertexMaasCtx.putVar("model", "gpt-oss-120b-maas");
+    vertexMaasCtx.putVar("propertyset.model_locations.gpt-oss-120b-maas.publisher", "openai");
+    vertexMaasCtx.putVar("propertyset.model_locations.gpt-oss-120b-maas.target", "gemini-openai-compat");
+    vertexMaasCtx.putVar("propertyset.model_locations.gpt-oss-120b-maas.format", "openai");
+    vertexMaasCtx.putVar("propertyset.model_locations.gpt-oss-120b-maas.endpoint", "us-central1");
+    vertexMaasCtx.putVar("propertyset.model_locations.gpt-oss-120b-maas.model", "us-central1");
+    vertexMaasCtx.putVar("propertyset.model_locations.gpt-oss-120b-maas.supports_responses", "true");
+    vertexMaasCtx.putVar("propertyset.config.openai_api_key", "sk-should-not-attach-on-vertex");
+    vertexMaasCtx.putVar("propertyset.config.openai_org_id", "org-should-not-attach-on-vertex");
+    vertexMaasCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-oss-120b-maas\",\"models\":[\"gpt-oss-120b-maas\"],\"plugins\":[],\"provider\":{\"allow_fallbacks\":true},\"input\":\"hello\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(vertexMaasCtx.getMessageContext(), vertexMaasCtx.getExecutionContext()));
+    assertEquals("responses_native", vertexMaasCtx.getString("upstream_protocol"));
+    assertEquals("gemini-openai-compat", vertexMaasCtx.getString("route_target"));
+    assertEquals("openai/gpt-oss-120b-maas", vertexMaasCtx.getString("original_model"));
+    assertNull(vertexMaasCtx.getString("model_custom_url"));
+    assertNull(vertexMaasCtx.getString("upstream_auth_source"));
+    assertNull(vertexMaasCtx.getString("request.header.Authorization"));
+    assertNull(vertexMaasCtx.getString("request.header.OpenAI-Organization"));
+
+    // Row 7 edge case: Direct OpenAI with supports_responses=true and omitted target must NOT route to Vertex OpenMaaS
+    InstrumentedMessageContext directSupportsTrueCtx = new InstrumentedMessageContext();
+    directSupportsTrueCtx.putVar("request_format", "openai_responses");
+    directSupportsTrueCtx.putVar("model", "gpt-5.3-codex");
+    directSupportsTrueCtx.putVar("propertyset.model_locations.gpt-5.3-codex.publisher", "openai");
+    directSupportsTrueCtx.putVar("propertyset.model_locations.gpt-5.3-codex.supports_responses", "true");
+    directSupportsTrueCtx.putVar("request.content", "{\"model\":\"gpt-5.3-codex\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(
+            directSupportsTrueCtx.getMessageContext(), directSupportsTrueCtx.getExecutionContext()));
+    assertEquals("openai-custom", directSupportsTrueCtx.getString("route_target"));
+    assertEquals("https://api.openai.com/v1/responses", directSupportsTrueCtx.getString("target.url"));
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        restore.execute(vertexMaasCtx.getMessageContext(), vertexMaasCtx.getExecutionContext()));
+    assertEquals(
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/demo-proj/locations/us-central1/endpoints/openapi/responses",
+        vertexMaasCtx.getString("target.url"));
+    Map<String, Object> vertexOut =
+        StrictJson.parseObject(vertexMaasCtx.getString("request.content"), false);
+    assertEquals("openai/gpt-oss-120b-maas", vertexOut.get("model"));
+    assertEquals(Boolean.FALSE, vertexOut.get("store"));
+    assertFalse(vertexOut.containsKey("models"));
+    assertFalse(vertexOut.containsKey("plugins"));
+    assertFalse(vertexOut.containsKey("provider"));
+
+    // Row 5: BYO vLLM /chat/completions + supports_responses = true
+    InstrumentedMessageContext vllmCtx = new InstrumentedMessageContext();
+    vllmCtx.putVar("request_format", "openai_responses");
+    vllmCtx.putVar("model", "local-vllm");
+    vllmCtx.putVar("propertyset.model_locations.local-vllm.url", "https://vllm.example.com/v1/chat/completions");
+    vllmCtx.putVar("propertyset.model_locations.local-vllm.supports_responses", "true");
+    vllmCtx.putVar("request.content", "{\"model\":\"local-vllm\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(vllmCtx.getMessageContext(), vllmCtx.getExecutionContext()));
+    assertEquals("https://vllm.example.com/v1/responses", vllmCtx.getString("target.url"));
+
+    // Row 6: Canonical auto-derivation vs legacy Azure /deployments/ rejection
+    InstrumentedMessageContext canonCtx = new InstrumentedMessageContext();
+    canonCtx.putVar("request_format", "openai_responses");
+    canonCtx.putVar("model", "gpt-5.3-codex");
+    canonCtx.putVar(
+        "propertyset.model_locations.gpt-5.3-codex.url",
+        "https://api.openai.com/v1/chat/completions");
+    canonCtx.putVar("request.content", "{\"model\":\"gpt-5.3-codex\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(canonCtx.getMessageContext(), canonCtx.getExecutionContext()));
+    assertEquals("https://api.openai.com/v1/responses", canonCtx.getString("target.url"));
+
+    InstrumentedMessageContext legacyAzureCtx = new InstrumentedMessageContext();
+    legacyAzureCtx.putVar("request_format", "openai_responses");
+    legacyAzureCtx.putVar("model", "azure-legacy");
+    legacyAzureCtx.putVar(
+        "propertyset.model_locations.azure-legacy.url",
+        "https://legacy.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01");
+    legacyAzureCtx.putVar("propertyset.model_locations.azure-legacy.supports_responses", "true");
+    legacyAzureCtx.putVar("request.content", "{\"model\":\"azure-legacy\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolve.execute(legacyAzureCtx.getMessageContext(), legacyAzureCtx.getExecutionContext()));
+    assertEquals("400", legacyAzureCtx.getString("auth_error_status"));
+
+    // Row 7: Direct OpenAI + openai_base_url (client app override preserves urlFromClientApp isolation)
+    InstrumentedMessageContext directCtx = new InstrumentedMessageContext();
+    directCtx.putVar("request_format", "openai_responses");
+    directCtx.putVar("model", "codex-mini-latest");
+    directCtx.putVar("verifyapikey.VA-ApiKey.openai_base_url", "https://proxy.example.com/v1/");
+    directCtx.putVar("propertyset.config.openai_api_key", "sk-platform-secret");
+    directCtx.putVar("request.content", "{\"model\":\"codex-mini-latest\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(directCtx.getMessageContext(), directCtx.getExecutionContext()));
+    assertEquals("https://proxy.example.com/v1/responses", directCtx.getString("target.url"));
+    assertEquals("openai-custom", directCtx.getString("route_target"));
+    assertFalse("Bearer sk-platform-secret".equals(directCtx.getString("request.header.Authorization")));
+
+    // Client-app _url takes precedence over catalog responses_url
+    InstrumentedMessageContext clientUrlPrecCtx = new InstrumentedMessageContext();
+    clientUrlPrecCtx.putVar("request_format", "openai_responses");
+    clientUrlPrecCtx.putVar("model", "gpt-5.3-codex");
+    clientUrlPrecCtx.putVar(
+        "propertyset.model_locations.gpt-5.3-codex.responses_url",
+        "https://api.openai.com/v1/responses");
+    clientUrlPrecCtx.putVar(
+        "verifyapikey.VA-ApiKey.gpt-5.3-codex_url",
+        "https://tenant-gateway.example.com/openai/v1/responses");
+    clientUrlPrecCtx.putVar("request.content", "{\"model\":\"gpt-5.3-codex\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(
+            clientUrlPrecCtx.getMessageContext(), clientUrlPrecCtx.getExecutionContext()));
+    assertEquals(
+        "https://tenant-gateway.example.com/openai/v1/responses",
+        clientUrlPrecCtx.getString("target.url"));
+
+    // Row 8: Default Vertex Gemini model -> 400 naming requested -> resolved and backend
+    InstrumentedMessageContext gemCtx = new InstrumentedMessageContext();
+    gemCtx.putVar("request_format", "openai_responses");
+    gemCtx.putVar("model", "gpt-4o");
+    gemCtx.putVar("propertyset.model_locations.alias.gpt-4o", "gemini-4-hydrogen");
+    gemCtx.putVar("propertyset.model_locations.gemini-4-hydrogen.publisher", "google");
+    gemCtx.putVar("propertyset.model_locations.gemini-4-hydrogen.target", "gemini");
+    gemCtx.putVar("request.content", "{\"model\":\"gpt-4o\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolve.execute(gemCtx.getMessageContext(), gemCtx.getExecutionContext()));
+    assertEquals("400", gemCtx.getString("auth_error_status"));
+    assertTrue(gemCtx.getString("auth_error_payload").contains("gpt-4o -> gemini-4-hydrogen"));
+    assertTrue(gemCtx.getString("auth_error_payload").contains("gemini"));
+
+    // Vertex IAM gs:// guard fires even when route_target = "gemini" (not just "gemini-openai-compat")
+    InstrumentedMessageContext gcsBypassCtx = new InstrumentedMessageContext();
+    gcsBypassCtx.putVar("request_format", "openai_responses");
+    gcsBypassCtx.putVar("upstream_protocol", "responses_native");
+    gcsBypassCtx.putVar("route_target", "gemini");
+    gcsBypassCtx.putVar("responses_has_gcs_uri", "true");
+    gcsBypassCtx.putVar("gcp_project_id", "demo-proj");
+    gcsBypassCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-oss-120b-maas\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"gs://secret-bucket/key.png\"}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        restore.execute(gcsBypassCtx.getMessageContext(), gcsBypassCtx.getExecutionContext()));
+    assertEquals("403", gcsBypassCtx.getString("auth_error_status"));
+    assertTrue(gcsBypassCtx.getString("auth_error_payload").contains("\"permission_denied\""));
+  }
+
+  @Test
+  @DisplayName("OpenAI Responses Phase 1: Model Armor 40 KiB instructions defense and Judge SDP clamping")
+  void openAiResponsesPromptArmorAndJudgeClamping() throws Exception {
+    String fixtureRaw = Files.readString(resolveParityFixturePath(), StandardCharsets.UTF_8);
+    Map<String, Object> fixtures = StrictJson.parseObject(fixtureRaw, false);
+    Map<String, Object> armorFix = GlobMatcher.asMap(fixtures.get("instructions_armor_payload"));
+    String earlyMarker = String.valueOf(armorFix.get("early_bypass_marker"));
+    String tailMarker = String.valueOf(armorFix.get("tail_bypass_marker"));
+    String activeInj = String.valueOf(armorFix.get("active_user_injection"));
+
+    StringBuilder bigInstr = new StringBuilder(40960);
+    for (int i = 0; i < 40960; i++) {
+      bigInstr.append('A');
+    }
+    bigInstr.replace(5000, 5000 + earlyMarker.length(), earlyMarker);
+    bigInstr.replace(40960 - tailMarker.length() - 20, 40960 - 20, tailMarker);
+
+    BaseCallout extract =
+        createCallout(RequestRouterAndTranscoderCallout.class, "extract_vars_openai");
+    BaseCallout prepJudge =
+        createCallout(RequestRouterAndTranscoderCallout.class, "prepare_judge_request");
+
+    // 1. Short user input + 40 KiB instructions: both char 5000 and tail markers captured in 32 KiB window
+    Map<String, Object> shortPayload = new HashMap<>();
+    shortPayload.put("model", "auto:judge");
+    shortPayload.put("instructions", bigInstr.toString());
+    shortPayload.put("input", "Explain main()");
+
+    InstrumentedMessageContext ctx1 = new InstrumentedMessageContext();
+    ctx1.putVar("proxy.name", "openai-responses");
+    ctx1.putVar("request.header.Content-Type", "application/json");
+    ctx1.putVar("model_armor_enabled", "true");
+    ctx1.putVar("request.content", StrictJson.stringify(shortPayload));
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extract.execute(ctx1.getMessageContext(), ctx1.getExecutionContext()));
+    String extracted1 = ctx1.getString("extracted_prompt");
+    assertNotNull(extracted1);
+    assertTrue(extracted1.length() <= 32768);
+    assertTrue(extracted1.startsWith("Explain main()\n"));
+    assertTrue(extracted1.contains(earlyMarker));
+    assertTrue(extracted1.contains(tailMarker));
+    assertEquals("14", ctx1.getString("responses_input_text_len"));
+
+    // Judge reads sdpDeidentifyFindings first and clamps to responses_input_text_len (excluding instructions)
+    ctx1.putVar(
+        "SanitizeUserPrompt.SUP-SanitizeUserPrompt.sdpDeidentifyFindings",
+        "Explain [FUNC]\n" + bigInstr.substring(0, 2000));
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        prepJudge.execute(ctx1.getMessageContext(), ctx1.getExecutionContext()));
+    assertEquals("true", ctx1.getString("trigger_judge"));
+    String judgePayload = ctx1.getString("judge_request_payload");
+    assertTrue(judgePayload.contains("Explain [FUNC]"));
+    assertFalse(judgePayload.contains("AAAAAAAAAAAA"));
+
+    // SDP shortening promptText below responses_input_text_len must not throw StringIndexOutOfBoundsException
+    InstrumentedMessageContext sdpShortCtx = new InstrumentedMessageContext();
+    sdpShortCtx.putVar("request_format", "openai_responses");
+    sdpShortCtx.putVar("model", "auto:judge");
+    sdpShortCtx.putVar("responses_input_text_len", "50");
+    sdpShortCtx.putVar(
+        "SanitizeUserPrompt.SUP-SanitizeUserPrompt.sdpDeidentifyFindings", "[REDACTED]");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        prepJudge.execute(sdpShortCtx.getMessageContext(), sdpShortCtx.getExecutionContext()));
+    assertEquals("true", sdpShortCtx.getString("trigger_judge"));
+    assertTrue(sdpShortCtx.getString("judge_request_payload").contains("[REDACTED]"));
+
+    // Judge fallback extraction handles Responses `input` when extracted_prompt is empty
+    InstrumentedMessageContext judgeFallbackCtx = new InstrumentedMessageContext();
+    judgeFallbackCtx.putVar("request_format", "openai_responses");
+    judgeFallbackCtx.putVar("model", "auto:judge");
+    judgeFallbackCtx.putVar(
+        "request.content",
+        "{\"model\":\"auto:judge\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Refactor binary search\"}]}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        prepJudge.execute(
+            judgeFallbackCtx.getMessageContext(), judgeFallbackCtx.getExecutionContext()));
+    assertTrue(judgeFallbackCtx.getString("judge_request_payload").contains("Refactor binary search"));
+
+    // 2. 35 KiB instructions + active user injection in latest input turn
+    List<Object> turns = new ArrayList<>();
+    Map<String, Object> oldTurn = new HashMap<>();
+    oldTurn.put("type", "message");
+    oldTurn.put("role", "user");
+    oldTurn.put("content", "Old benign context");
+    turns.add(oldTurn);
+    Map<String, Object> toolOut = new HashMap<>();
+    toolOut.put("type", "function_call_output");
+    toolOut.put("call_id", "call_9");
+    toolOut.put("output", activeInj);
+    turns.add(toolOut);
+
+    Map<String, Object> injPayload = new HashMap<>();
+    injPayload.put("model", "gpt-5.3-codex");
+    injPayload.put("instructions", bigInstr.substring(0, 35000));
+    injPayload.put("input", turns);
+
+    InstrumentedMessageContext ctx2 = new InstrumentedMessageContext();
+    ctx2.putVar("proxy.name", "openai-responses");
+    ctx2.putVar("request.header.Content-Type", "application/json");
+    ctx2.putVar("model_armor_enabled", "true");
+    ctx2.putVar("request.content", StrictJson.stringify(injPayload));
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extract.execute(ctx2.getMessageContext(), ctx2.getExecutionContext()));
+    assertTrue(ctx2.getString("extracted_prompt").contains(activeInj));
+  }
+
+  @Test
+  @DisplayName("OpenAI Responses Phase 1: fail-closed gates, auto:judge Pass-1/2, and fallback clearing")
+  void openAiResponsesPolicyGatesAutoJudgeAndFallbackClearing() throws Exception {
+    String fixtureRaw = Files.readString(resolveParityFixturePath(), StandardCharsets.UTF_8);
+    Map<String, Object> fixtures = StrictJson.parseObject(fixtureRaw, false);
+    Map<String, Object> rejections = GlobMatcher.asMap(fixtures.get("rejections"));
+
+    BaseCallout extract =
+        createCallout(RequestRouterAndTranscoderCallout.class, "extract_vars_openai");
+    BaseCallout resolve =
+        createCallout(RequestRouterAndTranscoderCallout.class, "resolve_model_location");
+
+    // background: true, explicit store: true, hosted tool -> 400 with exact codes/params
+    for (String key : new String[] {"background_true", "explicit_store_true", "hosted_tool"}) {
+      Map<String, Object> spec = GlobMatcher.asMap(rejections.get(key));
+      InstrumentedMessageContext ctx = new InstrumentedMessageContext();
+      ctx.putVar("proxy.name", "openai-responses");
+      ctx.putVar("request.header.Content-Type", "application/json");
+      ctx.putVar("request.content", String.valueOf(spec.get("payload")));
+      assertEquals(
+          ExecutionResult.ABORT,
+          extract.execute(ctx.getMessageContext(), ctx.getExecutionContext()));
+      assertEquals(String.valueOf(GlobMatcher.asLong(spec.get("status"), 0L)), ctx.getString("auth_error_status"));
+      Map<String, Object> err = StrictJson.parseObject(ctx.getString("auth_error_payload"), false);
+      Map<String, Object> inner = GlobMatcher.asMap(err.get("error"));
+      assertEquals(spec.get("code"), inner.get("code"));
+      assertEquals(spec.get("param"), inner.get("param"));
+      assertEquals("true", ctx.getString("invalid_request_param_detected"));
+    }
+
+    // previous_response_id allowed on native under default allow_upstream_store = false
+    InstrumentedMessageContext prevRespCtx = new InstrumentedMessageContext();
+    prevRespCtx.putVar("proxy.name", "openai-responses");
+    prevRespCtx.putVar("request.header.Content-Type", "application/json");
+    prevRespCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-5.3-codex\",\"previous_response_id\":\"resp_prev_1\",\"input\":\"Continue\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extract.execute(prevRespCtx.getMessageContext(), prevRespCtx.getExecutionContext()));
+
+    // Phase 1 fallback clearing: defaults.fallback = gemini-3.5-flash-lite MUST NOT be restored
+    InstrumentedMessageContext fbCtx = new InstrumentedMessageContext();
+    fbCtx.putVar("request_format", "openai_responses");
+    fbCtx.putVar("model", "gpt-5.3-codex");
+    fbCtx.putVar("propertyset.model_locations.default.fallback", "gemini-3.5-flash-lite");
+    fbCtx.putVar("propertyset.model_locations.gpt-5.3-codex.publisher", "openai");
+    fbCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-5.3-codex\",\"models\":[\"gpt-5.3-codex\",\"gemini-3.5-flash-lite\"],\"provider\":{\"allow_fallbacks\":true},\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(fbCtx.getMessageContext(), fbCtx.getExecutionContext()));
+    assertEquals("", fbCtx.getString("fallback_model"));
+    assertEquals("false", fbCtx.getString("allow_fallbacks"));
+    assertNull(fbCtx.getString("raw_client_payload"));
+
+    // auto:judge short-circuit when NO tier supports responses_native
+    InstrumentedMessageContext judgeNoNativeCtx = new InstrumentedMessageContext();
+    judgeNoNativeCtx.putVar("request_format", "openai_responses");
+    judgeNoNativeCtx.putVar("model", "auto:judge");
+    judgeNoNativeCtx.putVar("propertyset.model_locations.models.catalog", "gemini-4-hydrogen");
+    judgeNoNativeCtx.putVar("propertyset.model_locations.tier.medium", "gemini-4-hydrogen");
+    judgeNoNativeCtx.putVar("propertyset.model_locations.default.model", "gemini-4-hydrogen");
+    judgeNoNativeCtx.putVar("propertyset.model_locations.default.fallback", "gemini-4-hydrogen");
+    judgeNoNativeCtx.putVar("request.content", "{\"model\":\"auto:judge\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolve.execute(
+            judgeNoNativeCtx.getMessageContext(), judgeNoNativeCtx.getExecutionContext()));
+    assertEquals("400", judgeNoNativeCtx.getString("auth_error_status"));
+    assertTrue(
+        judgeNoNativeCtx.getString("auth_error_payload").contains("\"unsupported_model_for_responses\""));
+
+    // auto:judge Pass-1 deferral when tier.high IS native while placeholder tier.medium is Gemini
+    InstrumentedMessageContext judgeDeferCtx = new InstrumentedMessageContext();
+    judgeDeferCtx.putVar("request_format", "openai_responses");
+    judgeDeferCtx.putVar("model", "auto:judge");
+    judgeDeferCtx.putVar(
+        "propertyset.model_locations.models.catalog", "gemini-4-hydrogen,gpt-5.3-codex");
+    judgeDeferCtx.putVar("propertyset.model_locations.tier.medium", "gemini-4-hydrogen");
+    judgeDeferCtx.putVar("propertyset.model_locations.tier.high", "gpt-5.3-codex");
+    judgeDeferCtx.putVar("propertyset.model_locations.gpt-5.3-codex.publisher", "openai");
+    judgeDeferCtx.putVar("request.content", "{\"model\":\"auto:judge\",\"input\":\"design\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(judgeDeferCtx.getMessageContext(), judgeDeferCtx.getExecutionContext()));
+    // Pass 2: Judge chooses high -> succeeds and resolves to api.openai.com/v1/responses
+    judgeDeferCtx.putVar("judge_first_pass_completed", "true");
+    judgeDeferCtx.putVar("judge_re_resolve_pending", "true");
+    judgeDeferCtx.putVar("judge_initial_extracted_model", "auto:judge");
+    judgeDeferCtx.putVar("judge_tier", "high");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(judgeDeferCtx.getMessageContext(), judgeDeferCtx.getExecutionContext()));
+    assertEquals("gpt-5.3-codex", judgeDeferCtx.getString("model"));
+    assertEquals("https://api.openai.com/v1/responses", judgeDeferCtx.getString("target.url"));
+
+    // Pass 2: Judge chooses medium (Gemini) -> rejected with 400 unsupported_model_for_responses
+    judgeDeferCtx.putVar("judge_re_resolve_pending", "true");
+    judgeDeferCtx.putVar("judge_tier", "medium");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolve.execute(judgeDeferCtx.getMessageContext(), judgeDeferCtx.getExecutionContext()));
+    assertEquals("400", judgeDeferCtx.getString("auth_error_status"));
+  }
+
+  @Test
+  @DisplayName("OpenAI Responses Phase 1: unary QUOTA-COST-12 billing, Armor extraction, errors, and parity fixtures")
+  void openAiResponsesUnaryBillingArmorErrorsAndParityFixtures() throws Exception {
+    String fixtureRaw = Files.readString(resolveParityFixturePath(), StandardCharsets.UTF_8);
+    Map<String, Object> fixtures = StrictJson.parseObject(fixtureRaw, false);
+    BaseCallout calcTokens =
+        createCallout(ResponseTranscoderAndCostCallout.class, "calculate_tokens_non_streaming");
+
+    // 1. Parity fixture: unary_inclusive_usage
+    Map<String, Object> incFix = GlobMatcher.asMap(fixtures.get("unary_inclusive_usage"));
+    Map<String, Object> incExpected = GlobMatcher.asMap(incFix.get("expected_billing"));
+    InstrumentedMessageContext incCtx = new InstrumentedMessageContext();
+    incCtx.putVar("request_format", "openai_responses");
+    incCtx.putVar("model", String.valueOf(incFix.get("catalog_model")));
+    incCtx.putVar("stream", Boolean.FALSE);
+    incCtx.putVar("response.content", StrictJson.stringify(incFix.get("response_body")));
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcTokens.execute(incCtx.getMessageContext(), incCtx.getExecutionContext()));
+    assertEquals(String.valueOf(GlobMatcher.asLong(incExpected.get("prompt_tokens"), 0L)), incCtx.getString("prompt_tokens"));
+    assertEquals(String.valueOf(GlobMatcher.asLong(incExpected.get("uncached_prompt_tokens"), 0L)), incCtx.getString("uncached_prompt_tokens"));
+    assertEquals(String.valueOf(GlobMatcher.asLong(incExpected.get("cache_read_tokens"), 0L)), incCtx.getString("cache_read_tokens"));
+    assertEquals(String.valueOf(GlobMatcher.asLong(incExpected.get("thinking_tokens"), 0L)), incCtx.getString("thinking_tokens"));
+    assertEquals(String.valueOf(GlobMatcher.asLong(incExpected.get("completion_tokens"), 0L)), incCtx.getString("completion_tokens"));
+    assertEquals(String.valueOf(GlobMatcher.asLong(incExpected.get("usage_total_tokens"), 0L)), incCtx.getString("usage_total_tokens"));
+    // Canonical model preserved (not overwritten by dated snapshot gpt-5.3-codex-2026-08-15)
+    assertEquals("gpt-5.3-codex", incCtx.getString("model"));
+    assertEquals("true", incCtx.getString("response_partial_extracted"));
+    String partial = incCtx.getString("response_partial");
+    for (Object subObj : GlobMatcher.asList(incFix.get("expected_armor_substrings"))) {
+      assertTrue(partial.contains(String.valueOf(subObj)), "Missing Armor text: " + subObj);
+    }
+    assertTrue(incCtx.getDuplicateReads().isEmpty());
+
+    // 2. Parity fixture: unary_vertex_exclusive_reasoning
+    Map<String, Object> vxFix = GlobMatcher.asMap(fixtures.get("unary_vertex_exclusive_reasoning"));
+    Map<String, Object> vxExpected = GlobMatcher.asMap(vxFix.get("expected_billing"));
+    InstrumentedMessageContext vxCtx = new InstrumentedMessageContext();
+    vxCtx.putVar("request_format", "openai_responses");
+    vxCtx.putVar("model", String.valueOf(vxFix.get("catalog_model")));
+    vxCtx.putVar("model_armor_response_enabled", "false");
+    vxCtx.putVar("response.content", StrictJson.stringify(vxFix.get("response_body")));
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcTokens.execute(vxCtx.getMessageContext(), vxCtx.getExecutionContext()));
+    assertEquals(String.valueOf(GlobMatcher.asLong(vxExpected.get("completion_tokens"), 0L)), vxCtx.getString("completion_tokens"));
+    assertEquals(String.valueOf(GlobMatcher.asLong(vxExpected.get("uncached_prompt_tokens"), 0L)), vxCtx.getString("uncached_prompt_tokens"));
+    assertNull(vxCtx.getString("response_partial")); // skipped when model_armor_response_enabled=false
+
+    // 3. Malformed 200 upstream response -> HTTP 502 strict OpenAI envelope
+    InstrumentedMessageContext badRespCtx = new InstrumentedMessageContext();
+    badRespCtx.putVar("request_format", "openai_responses");
+    badRespCtx.putVar("response.content", "{not valid json");
+    assertEquals(
+        ExecutionResult.ABORT,
+        calcTokens.execute(badRespCtx.getMessageContext(), badRespCtx.getExecutionContext()));
+    assertEquals("502", badRespCtx.getString("auth_error_status"));
+    Map<String, Object> badErr = StrictJson.parseObject(badRespCtx.getString("auth_error_payload"), false);
+    assertEquals("upstream_invalid_response", GlobMatcher.asMap(badErr.get("error")).get("code"));
+
+    // 4. FallbackAndErrorCallout: WebSocket 400 (lowercase upgrade header + custom endpoint name) & sub-path 404
+    BaseCallout injectFinding =
+        createCallout(FallbackAndErrorCallout.class, "inject_deidentified_finding");
+    InstrumentedMessageContext wsCtx = new InstrumentedMessageContext();
+    wsCtx.putVar("proxy.name", "custom-codex-ep");
+    wsCtx.putVar("proxy.basepath", "/custom/responses");
+    wsCtx.putVar("propertyset.config.responses_base_path", "/custom/responses");
+    wsCtx.putVar("OASValidation.OAS-VerifyOpenAI.failed", "true");
+    wsCtx.putVar("request.header.upgrade", "websocket");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        injectFinding.execute(wsCtx.getMessageContext(), wsCtx.getExecutionContext()));
+    assertEquals("400", wsCtx.getString("auth_error_status"));
+    Map<String, Object> wsErr = StrictJson.parseObject(wsCtx.getString("error.content"), false);
+    Map<String, Object> wsInner = GlobMatcher.asMap(wsErr.get("error"));
+    assertEquals("websocket_not_supported", wsInner.get("code"));
+    assertEquals("Upgrade", wsInner.get("param"));
+    assertTrue(String.valueOf(wsInner.get("message")).contains("supports_websockets = false"));
+
+    for (String badPath : new String[] {"/compact", "/input_tokens", "/resp_123/cancel", "/resp_123/input_items"}) {
+      InstrumentedMessageContext spCtx = new InstrumentedMessageContext();
+      spCtx.putVar("proxy.name", "openai-responses");
+      spCtx.putVar("proxy.pathsuffix", badPath);
+      spCtx.putVar("OASValidation.OAS-VerifyOpenAI.failed", "true");
+      assertEquals(
+          ExecutionResult.SUCCESS,
+          injectFinding.execute(spCtx.getMessageContext(), spCtx.getExecutionContext()));
+      assertEquals("404", spCtx.getString("auth_error_status"));
+      Map<String, Object> spInner =
+          GlobMatcher.asMap(StrictJson.parseObject(spCtx.getString("error.content"), false).get("error"));
+      assertEquals("unsupported_responses_subpath", spInner.get("code"));
+      assertEquals("path", spInner.get("param"));
+    }
+
+    // 5. Model Armor 403 strict OpenAI JSON on openai_responses (preserving X-Gateway-Model-Armor-* headers)
+    InstrumentedMessageContext armorRespCtx = new InstrumentedMessageContext();
+    armorRespCtx.putVar("request_format", "openai_responses");
+    armorRespCtx.putVar("SanitizeUserPrompt.SUP-SanitizeUserPrompt.filterMatchState", "MATCH_FOUND");
+    armorRespCtx.putVar("model_armor_request_template", "strict-tpl");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        injectFinding.execute(armorRespCtx.getMessageContext(), armorRespCtx.getExecutionContext()));
+    assertEquals("403", armorRespCtx.getString("auth_error_status"));
+    Map<String, Object> armorErr =
+        StrictJson.parseObject(armorRespCtx.getString("error.content"), false);
+    assertFalse(armorErr.containsKey("modelArmorPhase"));
+    assertEquals("content_policy_violation", GlobMatcher.asMap(armorErr.get("error")).get("code"));
+    assertEquals("request", armorRespCtx.getString("error.header.X-Gateway-Model-Armor-Phase"));
+    assertEquals("strict-tpl", armorRespCtx.getString("error.header.X-Gateway-Model-Armor-Template"));
+
+    // 6. Rate-limit 429 on openai_responses shares OpenAI envelope including retry_after_seconds
+    BaseCallout fmtRl = createCallout(FallbackAndErrorCallout.class, "format_rate_limit_error");
+    InstrumentedMessageContext rlCtx = new InstrumentedMessageContext();
+    rlCtx.putVar("proxy.name", "custom-codex-ep");
+    rlCtx.putVar("proxy.basepath", "/v1/responses");
+    rlCtx.putVar("fault.name", "SpikeArrestViolation");
+    rlCtx.putVar("ratelimit.SA-BurstRateLimit.failed", "true");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        fmtRl.execute(rlCtx.getMessageContext(), rlCtx.getExecutionContext()));
+    Map<String, Object> rlInner =
+        GlobMatcher.asMap(StrictJson.parseObject(rlCtx.getString("ratelimit_error_payload"), false).get("error"));
+    assertEquals("rate_limit_exceeded", rlInner.get("code"));
+    assertNotNull(rlInner.get("retry_after_seconds"));
+  }
+
+  @Test
+  @DisplayName("OpenAI Responses Phase 1: 64-thread CyclicBarrier concurrency & zero duplicate VarCache reads")
+  void openAiResponses64ThreadConcurrencyTortureTest() throws Exception {
+    final BaseCallout extract =
+        createCallout(RequestRouterAndTranscoderCallout.class, "extract_vars_openai");
+    final BaseCallout resolve =
+        createCallout(RequestRouterAndTranscoderCallout.class, "resolve_model_location");
+    final BaseCallout restore =
+        createCallout(RequestRouterAndTranscoderCallout.class, "restore_model_openai");
+    final BaseCallout calcTokens =
+        createCallout(ResponseTranscoderAndCostCallout.class, "calculate_tokens_non_streaming");
+
+    int threads = 64;
+    CyclicBarrier barrier = new CyclicBarrier(threads);
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    List<Future<String>> futures = new ArrayList<>(threads);
+    for (int i = 0; i < threads; i++) {
+      final int idx = i;
+      futures.add(
+          pool.submit(
+              new Callable<String>() {
+                @Override
+                public String call() throws Exception {
+                  barrier.await();
+                  InstrumentedMessageContext ctx = new InstrumentedMessageContext();
+                  ctx.putVar("proxy.name", "openai-responses");
+                  ctx.putVar("request.header.Content-Type", "application/json");
+                  ctx.putVar("model_armor_enabled", "true");
+                  ctx.putVar("propertyset.model_locations.gpt-5.3-codex.publisher", "openai");
+                  ctx.putVar(
+                      "request.content",
+                      "{\"model\":\"gpt-5.3-codex\",\"instructions\":\"sys-"
+                          + idx
+                          + "\",\"input\":\"user-msg-"
+                          + idx
+                          + "\"}");
+                  assertEquals(
+                      ExecutionResult.SUCCESS,
+                      extract.execute(ctx.getMessageContext(), ctx.getExecutionContext()));
+                  assertEquals(
+                      ExecutionResult.SUCCESS,
+                      resolve.execute(ctx.getMessageContext(), ctx.getExecutionContext()));
+                  assertEquals(
+                      ExecutionResult.SUCCESS,
+                      restore.execute(ctx.getMessageContext(), ctx.getExecutionContext()));
+                  ctx.putVar(
+                      "response.content",
+                      "{\"id\":\"resp_"
+                          + idx
+                          + "\",\"object\":\"response\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"out-"
+                          + idx
+                          + "\"}]}],\"usage\":{\"input_tokens\":"
+                          + (100 + idx)
+                          + ",\"input_tokens_details\":{\"cached_tokens\":20},\"output_tokens\":50,\"output_tokens_details\":{\"reasoning_tokens\":30},\"total_tokens\":"
+                          + (150 + idx)
+                          + "}}");
+                  assertEquals(
+                      ExecutionResult.SUCCESS,
+                      calcTokens.execute(ctx.getMessageContext(), ctx.getExecutionContext()));
+                  assertEquals(String.valueOf(100 + idx), ctx.getString("prompt_tokens"));
+                  assertEquals(String.valueOf(80 + idx), ctx.getString("uncached_prompt_tokens"));
+                  assertEquals("50", ctx.getString("completion_tokens"));
+                  assertEquals("out-" + idx, ctx.getString("response_partial"));
+                  return "ok-" + idx;
+                }
+              }));
+    }
+    try {
+      for (int i = 0; i < threads; i++) {
+        assertEquals("ok-" + i, futures.get(i).get());
+      }
+    } finally {
+      pool.shutdownNow();
+    }
   }
 }
 

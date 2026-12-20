@@ -1,5 +1,5 @@
 /*
- * Copyright 2027 Google LLC
+ * Copyright 2026 Google LLC
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -107,6 +107,7 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
 
         // Native Vertex :predict route on /ai-gateway
         const nativePredictVars = {
+            'propertyset.config.project_id': 'demo-proj',
             'proxy.pathsuffix': '/v1/projects/demo-proj/locations/us-central1/publishers/google/models/text-embedding-005:predict',
             'request.content': JSON.stringify({
                 instances: [{ content: 'Native Vertex embedding test' }]
@@ -169,7 +170,7 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
         const clientBVars = {
             'proxy.pathsuffix': '/',
             'propertyset.config.client_b_openai_secret': 'sk-proj-client-B-secret',
-            'verifyapikey.VA-ApiKey.openai_api_key_ref': 'propertyset.config.client_b_openai_secret',
+            'apiproduct.openai_api_key_ref': 'propertyset.config.client_b_openai_secret',
             'verifyapikey.VA-ApiKey.openai_org_id': 'org-client-B',
             'request.content': JSON.stringify({
                 model: 'openai/gpt-4o-mini',
@@ -516,6 +517,7 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
     test('ROUTE-TRANSCODE-07: :streamGenerateContent without ?alt=sse JSON-Array PostFlow Accounting & Single-Model defaults.fallback Activation', () => {
         // 1. :streamGenerateContent WITHOUT ?alt=sse stays on non-SSE PostFlow (stream=false) and parses cumulative JSON array usage + response_partial
         const jsonArrGemVars = {
+            'propertyset.config.project_id': 'my-gcp-project',
             'proxy.pathsuffix': '/v1/projects/my-gcp-project/locations/global/publishers/google/models/gemini-2.5-flash:streamGenerateContent',
             'request.content': JSON.stringify({
                 contents: [{ role: 'user', parts: [{ text: 'Stream as JSON array' }] }]
@@ -542,10 +544,11 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
         assertEqual(jsonArrGemVars['thinking_tokens'], '8');
         assertEqual(jsonArrGemVars['completion_tokens'], '20');
         assertEqual(jsonArrGemVars['usage_total_tokens'], '35');
-        assertEqual(jsonArrGemVars['response_partial'], 'Hello World!', 'response_partial must concatenate non-thought parts across JSON array chunks for Model Armor');
+        assert(jsonArrGemVars['response_partial'].includes('internal reasoning') && jsonArrGemVars['response_partial'].includes('Hello') && jsonArrGemVars['response_partial'].includes('World!'), 'response_partial must scan all client-delivered parts including thought parts across native Gemini JSON array chunks');
 
         // 2. :streamGenerateContent WITH ?alt=sse sets stream=true for EventFlow SSE
         const sseGemVars = {
+            'propertyset.config.project_id': 'my-gcp-project',
             'proxy.pathsuffix': '/v1/projects/my-gcp-project/locations/global/publishers/google/models/gemini-2.5-flash:streamGenerateContent',
             'request.queryparam.alt': 'sse',
             'request.content': JSON.stringify({
@@ -809,14 +812,17 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
         runScript('gemini_to_anthropic_resp.js', gemThoughtRespVars);
         assert(!gemThoughtRespVars['response.content'].includes('INTERNAL_SECRET_REASONING'), 'Gemini thought:true must never leak into default Anthropic text blocks');
         assert(!gemThoughtRespVars['response_partial'].includes('INTERNAL_SECRET_REASONING'), 'Gemini thought:true must never enter response_partial');
-        assertEqual(gemThoughtRespVars['response_partial'], 'Checking weather now. get_weather: {"city":"NYC"}');
+        // Emitted thoughtSignature (sig_xyz) on tool_use is intentionally scanned in response_partial,
+        // while stripped thought:true reasoning stays excluded from both response.content and response_partial.
+        assertEqual(gemThoughtRespVars['response_partial'], 'Checking weather now. sig_xyz get_weather: {"city":"NYC"}');
         const parsedAnthResp = JSON.parse(gemThoughtRespVars['response.content']);
         assertEqual(parsedAnthResp.content.length, 2);
         assertEqual(parsedAnthResp.content[0].type, 'text');
         assertEqual(parsedAnthResp.content[1].type, 'tool_use');
+        assertEqual(parsedAnthResp.content[1].thought_signature, 'sig_xyz');
         assertEqual(parsedAnthResp.stop_reason, 'tool_use');
 
-        // 2. When anthropic_thinking_requested=true on Claude, thought:true maps to native type:"thinking" block (and still stays out of response_partial)
+        // 2. When anthropic_thinking_requested=true on Claude, thought:true maps to native type:"thinking" block and IS scanned in response_partial (since delivered to client)
         const explicitThinkingVars = {
             'request_format': 'claude',
             'anthropic_thinking_requested': 'true',
@@ -841,7 +847,7 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
         assertEqual(explicitThinkingResp.content[0].thinking, 'Explicitly requested reasoning');
         assertEqual(explicitThinkingResp.content[1].type, 'text');
         assertEqual(explicitThinkingResp.content[1].text, '42');
-        assertEqual(explicitThinkingVars['response_partial'], '42');
+        assert(explicitThinkingVars['response_partial'].includes('Explicitly requested reasoning') && explicitThinkingVars['response_partial'].includes('42'), 'Client-delivered thinking block must be scanned in response_partial');
 
         // 3. Fallback apply_fallback_response strips Gemini thought:true parts
         const fbThoughtVars = {
@@ -1276,7 +1282,7 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
         assertEqual(gemTurn2Body.generationConfig.responseSchema.type, 'object');
         assertEqual(gemTurn2Body.generationConfig.responseSchema.additionalProperties, undefined);
 
-        // 2. Streaming combine_resp.js: when anthropic_thinking_requested="true", emits thinking_delta + gem_ts: signature_delta (kept out of tmp_buffer_pre!)
+        // 2. Streaming combine_resp.js: when anthropic_thinking_requested="true", emits thinking_delta + gem_ts: signature_delta AND scans client-delivered thinking in tmp_buffer_pre
         const sseThinkingState = {
             'request_format': 'claude',
             'anthropic_thinking_requested': 'true',
@@ -1297,7 +1303,7 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
         assert(sseThinkingState['response.event.current.content'].includes('"type":"thinking"'));
         assert(sseThinkingState['response.event.current.content'].includes('"type":"thinking_delta"'));
         assert(sseThinkingState['response.event.current.content'].includes('"signature":"gem_ts:sig_stream_t1"'));
-        assertEqual(sseThinkingState['tmp_buffer_pre'], '', 'Thought text must still stay out of Model Armor buffer');
+        assert(sseThinkingState['tmp_buffer_pre'].includes('Step-by-step reasoning...'), 'Client-delivered thinking_delta text must be scanned in Model Armor buffer');
 
         sseThinkingState['response.event.current.count'] = 2;
         sseThinkingState['response.event.current.content'] = 'data: ' + JSON.stringify({
@@ -2161,6 +2167,271 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
         assertEqual(String(judgeSseVars['primary_quota_usage']), '1150');
         // 800 * 0.25/1M + 200 * 1.50/1M = 0.0002 + 0.0003 = 0.000500
         assertEqual(Number(judgeSseVars['tx_judge_cost_usd']).toFixed(6), '0.000500');
+    });
+
+    test('ROUTE-TRANSCODE-20: Native POST /v1/responses Table 2.2 precedence, codex-* recognition, WebSocket/sub-path envelopes, Phase 1 fallback suppression, >64 KiB SSE passthrough & non-regression', () => {
+        const fixture = JSON.parse(
+            fs.readFileSync(path.join(__dirname, 'fixtures/openai_responses_parity.json'), 'utf8')
+        );
+
+        // 1. Row 1: Embedding rejection
+        const row1 = {
+            'request_format': 'openai_responses',
+            'model': 'text-embedding-3-large',
+            'request.content': '{"model":"text-embedding-3-large","input":"hi"}'
+        };
+        assertEqual(runScript('resolve_model_location.js', row1), 'ABORT');
+        assertEqual(row1['auth_error_status'], '400');
+        assert(row1['auth_error_payload'].includes('"embedding_model_not_supported"'));
+
+        // 2. Row 2: supports_responses=false rejection
+        const row2 = {
+            'request_format': 'openai_responses',
+            'model': 'gpt-5.3-codex',
+            'propertyset.model_locations.gpt-5.3-codex.publisher': 'openai',
+            'propertyset.model_locations.gpt-5.3-codex.supports_responses': 'false',
+            'request.content': '{"model":"gpt-5.3-codex","input":"hi"}'
+        };
+        assertEqual(runScript('resolve_model_location.js', row2), 'ABORT');
+        assertEqual(row2['auth_error_status'], '400');
+        assert(row2['auth_error_payload'].includes('"unsupported_model_for_responses"'));
+
+        // 3. Row 3: Explicit Microsoft Foundry responses_url + Phase 1 fallback suppression
+        const row3 = {
+            'request_format': 'openai_responses',
+            'model': 'foundry-codex',
+            'propertyset.model_locations.default.fallback': 'gemini-3.5-flash-lite',
+            'propertyset.model_locations.foundry-codex.publisher': 'openai',
+            'propertyset.model_locations.foundry-codex.responses_url': 'https://my-foundry.services.ai.azure.com/openai/v1/responses',
+            'request.content': '{"model":"foundry-codex","provider":{"allow_fallbacks":true},"input":"hi"}'
+        };
+        assertEqual(runScript('resolve_model_location.js', row3), 'CONTINUE');
+        assertEqual(row3['upstream_protocol'], 'responses_native');
+        assertEqual(row3['route_target'], 'openai-custom');
+        assertEqual(row3['target.url'], 'https://my-foundry.services.ai.azure.com/openai/v1/responses');
+        assertEqual(row3['fallback_model'], '');
+        assertEqual(row3['allow_fallbacks'], 'false');
+
+        // 4. Row 4: Vertex AI OpenMaaS (/endpoints/openapi/responses)
+        const row4 = {
+            'request_format': 'openai_responses',
+            'gcp_project_id': 'demo-proj',
+            'model': 'gpt-oss-120b-maas',
+            'propertyset.model_locations.gpt-oss-120b-maas.publisher': 'openai',
+            'propertyset.model_locations.gpt-oss-120b-maas.target': 'gemini-openai-compat',
+            'propertyset.model_locations.gpt-oss-120b-maas.format': 'openai',
+            'propertyset.model_locations.gpt-oss-120b-maas.endpoint': 'us-central1',
+            'propertyset.model_locations.gpt-oss-120b-maas.model': 'us-central1',
+            'propertyset.model_locations.gpt-oss-120b-maas.supports_responses': 'true',
+            'request.content': '{"model":"gpt-oss-120b-maas","input":"hello"}'
+        };
+        assertEqual(runScript('resolve_model_location.js', row4), 'CONTINUE');
+        assertEqual(row4['route_target'], 'gemini-openai-compat');
+        assertEqual(row4['original_model'], 'openai/gpt-oss-120b-maas');
+        assertEqual(runScript('restore_model_openai.js', row4), 'CONTINUE');
+        assertEqual(
+            row4['target.url'],
+            'https://us-central1-aiplatform.googleapis.com/v1/projects/demo-proj/locations/us-central1/endpoints/openapi/responses'
+        );
+        assertEqual(
+            row4['gateway_target_url'],
+            'https://us-central1-aiplatform.googleapis.com/v1/projects/demo-proj/locations/us-central1/endpoints/openapi/responses'
+        );
+
+        // 5. Row 5: BYO vLLM /chat/completions + supports_responses=true
+        const row5 = {
+            'request_format': 'openai_responses',
+            'model': 'local-vllm',
+            'propertyset.model_locations.local-vllm.url': 'https://vllm.example.com/v1/chat/completions',
+            'propertyset.model_locations.local-vllm.supports_responses': 'true',
+            'request.content': '{"model":"local-vllm","input":"hi"}'
+        };
+        assertEqual(runScript('resolve_model_location.js', row5), 'CONTINUE');
+        assertEqual(row5['target.url'], 'https://vllm.example.com/v1/responses');
+
+        // 6. Row 6: Canonical auto-derivation vs legacy Azure /deployments/ rejection
+        const row6Ok = {
+            'request_format': 'openai_responses',
+            'model': 'canon-openai',
+            'propertyset.model_locations.canon-openai.url': 'https://api.openai.com/v1/chat/completions',
+            'request.content': '{"model":"canon-openai","input":"hi"}'
+        };
+        assertEqual(runScript('resolve_model_location.js', row6Ok), 'CONTINUE');
+        assertEqual(row6Ok['target.url'], 'https://api.openai.com/v1/responses');
+
+        const row6LegacyAzure = {
+            'request_format': 'openai_responses',
+            'model': 'legacy-azure',
+            'propertyset.model_locations.legacy-azure.url': 'https://my.openai.azure.com/openai/deployments/gpt4/chat/completions',
+            'request.content': '{"model":"legacy-azure","input":"hi"}'
+        };
+        assertEqual(runScript('resolve_model_location.js', row6LegacyAzure), 'ABORT');
+        assertEqual(row6LegacyAzure['auth_error_status'], '400');
+
+        // 7. Row 7: Direct OpenAI codex-* model recognition + custom openai_base_url
+        const row7Codex = {
+            'request_format': 'openai_responses',
+            'model': 'codex-mini-latest',
+            'propertyset.config.openai_base_url': 'https://proxy.openai.example.com/v1/',
+            'request.content': '{"model":"codex-mini-latest","input":"hi"}'
+        };
+        assertEqual(runScript('resolve_model_location.js', row7Codex), 'CONTINUE');
+        assertEqual(row7Codex['model_publisher'], 'openai');
+        assertEqual(row7Codex['target.url'], 'https://proxy.openai.example.com/v1/responses');
+
+        // 8. Row 8: Non-native Vertex Gemini rejection
+        const row8 = {
+            'request_format': 'openai_responses',
+            'model': 'gemini-4-hydrogen',
+            'propertyset.model_locations.gemini-4-hydrogen.publisher': 'google',
+            'propertyset.model_locations.gemini-4-hydrogen.target': 'gemini',
+            'propertyset.model_locations.gemini-4-hydrogen.format': 'gemini',
+            'request.content': '{"model":"gemini-4-hydrogen","input":"hi"}'
+        };
+        assertEqual(runScript('resolve_model_location.js', row8), 'ABORT');
+        assertEqual(row8['auth_error_status'], '400');
+        assert(row8['auth_error_payload'].includes('"unsupported_model_for_responses"'));
+
+        // 9. auto:judge Pass-1 short-circuit (no native catalog model) & Pass-1 deferral (native model present)
+        const judgeShortCircuit = {
+            'request_format': 'openai_responses',
+            'model': 'auto:judge',
+            'propertyset.model_locations.models.catalog': 'gemini-4-hydrogen,claude-sonnet-5-5',
+            'propertyset.model_locations.default.model': 'gemini-4-hydrogen',
+            'propertyset.model_locations.default.fallback': 'gemini-4-hydrogen',
+            'propertyset.model_locations.gemini-4-hydrogen.publisher': 'google',
+            'propertyset.model_locations.claude-sonnet-5-5.publisher': 'anthropic',
+            'request.content': '{"model":"auto:judge","input":"hi"}'
+        };
+        assertEqual(runScript('resolve_model_location.js', judgeShortCircuit), 'ABORT');
+        assertEqual(judgeShortCircuit['auth_error_status'], '400');
+
+        const judgeDefer = {
+            'request_format': 'openai_responses',
+            'model': 'auto:judge',
+            'propertyset.model_locations.models.catalog': 'gemini-4-hydrogen,gpt-5.3-codex',
+            'propertyset.model_locations.default.model': 'gemini-4-hydrogen',
+            'propertyset.model_locations.tier.high': 'gpt-5.3-codex',
+            'propertyset.model_locations.gpt-5.3-codex.publisher': 'openai',
+            'propertyset.model_locations.gpt-5.3-codex.responses_url': 'https://api.openai.com/v1/responses',
+            'request.content': '{"model":"auto:judge","input":"hi"}'
+        };
+        assertEqual(runScript('resolve_model_location.js', judgeDefer), 'CONTINUE');
+        assertEqual(judgeDefer['judge_routing_requested'], 'true');
+
+        // 10. WebSocket 400 and sub-path 404 envelopes (including custom endpoint name via responses_base_path)
+        const wsFault = {
+            'proxy.name': 'custom-codex-ep',
+            'proxy.basepath': '/custom/responses',
+            'propertyset.config.responses_base_path': '/custom/responses',
+            'OASValidation.OAS-VerifyOpenAI.failed': 'true',
+            'request.header.upgrade': 'websocket'
+        };
+        assertEqual(runScript('inject_deidentified_finding.js', wsFault), 'CONTINUE');
+        assertEqual(wsFault['auth_error_status'], String(fixture.rejections.websocket_upgrade.status));
+        const wsJson = JSON.parse(wsFault['auth_error_payload']);
+        assertEqual(wsJson.type, undefined);
+        assertEqual(wsJson.error.code, fixture.rejections.websocket_upgrade.code);
+        assertEqual(wsJson.error.param, fixture.rejections.websocket_upgrade.param);
+        assert(wsJson.error.message.includes(fixture.rejections.websocket_upgrade.message_contains));
+
+        const subPathFault = {
+            'proxy.name': 'custom-codex-ep',
+            'proxy.basepath': '/custom/responses',
+            'propertyset.config.responses_base_path': '/custom/responses',
+            'proxy.pathsuffix': '/compact',
+            'OASValidation.OAS-VerifyOpenAI.failed': 'true'
+        };
+        assertEqual(runScript('inject_deidentified_finding.js', subPathFault), 'CONTINUE');
+        assertEqual(subPathFault['auth_error_status'], String(fixture.rejections.unsupported_subpath.status));
+        const subJson = JSON.parse(subPathFault['auth_error_payload']);
+        assertEqual(subJson.error.code, fixture.rejections.unsupported_subpath.code);
+        assertEqual(subJson.error.param, fixture.rejections.unsupported_subpath.param);
+
+        // 11. Multi-chunk >64 KiB native SSE passthrough from shared parity fixture (zero wire mutation + spoofed usage defense)
+        const ovFix = fixture.streaming_oversized_completed;
+        const hugePad = 'p'.repeat(ovFix.padding_bytes);
+        const hugeFrame =
+            'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_ov","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"' +
+            hugePad + ' ' + ovFix.spoofed_usage_in_output.replace(/"/g, '\\"') +
+            '"}]}],"usage":' + JSON.stringify(ovFix.real_tail_usage) + '}}\n\n';
+        const c1 = hugeFrame.substring(0, 24000);
+        const c2 = hugeFrame.substring(24000, 52000);
+        const c3 = hugeFrame.substring(52000);
+        const ovVars = {
+            'request_format': 'openai_responses',
+            'upstream_protocol': 'responses_native',
+            'route_target': 'openai-custom',
+            'model': 'gpt-5.3-codex',
+            'propertyset.monetization_rates.gpt-5.3-codex.input_rate_per_m': '1.75',
+            'propertyset.monetization_rates.gpt-5.3-codex.output_rate_per_m': '14.00',
+            'propertyset.monetization_rates.gpt-5.3-codex.cache_read_rate_per_m': '0.175'
+        };
+        let forwarded = '';
+        for (const [idx, chunk] of [[1, c1], [2, c2], [3, c3]]) {
+            ovVars['response.event.current.count'] = idx;
+            ovVars['response.event.current.content'] = chunk;
+            runScript('combine_resp.js', ovVars);
+            forwarded += ovVars['response.event.current.content'];
+        }
+        assertEqual(forwarded, hugeFrame, '>64 KiB native SSE frame must pass through untouched byte-for-byte');
+        assertEqual(ovVars['sse_frame_dropped'], 'false');
+        assertEqual(ovVars['rsp_native_oversized'], 'true');
+        assertEqual(ovVars['prompt_tokens'], String(ovFix.expected_billing.prompt_tokens));
+        assertEqual(ovVars['uncached_prompt_tokens'], String(ovFix.expected_billing.uncached_prompt_tokens));
+        assertEqual(ovVars['cache_read_tokens'], String(ovFix.expected_billing.cache_read_tokens));
+        assertEqual(ovVars['thinking_tokens'], String(ovFix.expected_billing.thinking_tokens));
+        assertEqual(ovVars['completion_tokens'], String(ovFix.expected_billing.completion_tokens));
+        assertEqual(ovVars['usage_total_tokens'], String(ovFix.expected_billing.usage_total_tokens));
+        assertEqual(ovVars['release_concurrency_slot'], 'true');
+
+        // 12. Non-regression across existing /v1/chat/completions, /v1/embeddings, /v1/messages, /ai-gateway, /v1/models
+        const chatNonReg = {
+            'proxy.name': 'openai-compat',
+            'proxy.basepath': '/v1/chat/completions',
+            'propertyset.config.responses_base_path': '/v1/responses',
+            'request.header.Content-Type': 'application/json',
+            'request.content': '{"model":"gemini-4-hydrogen","messages":[{"role":"user","content":"ping"}]}'
+        };
+        assertEqual(runScript('extract_vars_openai.js', chatNonReg), 'CONTINUE');
+        assertEqual(chatNonReg['request_format'], 'openai');
+        assertEqual(chatNonReg['is_embeddings'], 'false');
+
+        const embNonReg = {
+            'proxy.name': 'openai-embeddings',
+            'proxy.basepath': '/v1/embeddings',
+            'propertyset.config.responses_base_path': '/v1/responses',
+            'request.header.Content-Type': 'application/json',
+            'request.content': '{"model":"gemini-embedding-001","input":"embed me"}'
+        };
+        assertEqual(runScript('extract_vars_openai.js', embNonReg), 'CONTINUE');
+        assertEqual(embNonReg['request_format'], 'openai');
+        assertEqual(embNonReg['is_embeddings'], 'true');
+
+        const claudeNonReg = {
+            'proxy.name': 'claude-messages',
+            'request.header.Content-Type': 'application/json',
+            'request.content': '{"model":"claude-haiku-5-5","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}'
+        };
+        assertEqual(runScript('extract_vars_claude.js', claudeNonReg), 'CONTINUE');
+        assertEqual(claudeNonReg['request_format'], 'claude');
+
+        const gemNonReg = {
+            'proxy.name': 'gemini-native',
+            'gcp_project_id': 'p',
+            'proxy.pathsuffix': '/v1/projects/p/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent',
+            'request.header.Content-Type': 'application/json',
+            'request.content': '{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}'
+        };
+        assertEqual(runScript('extract_vars_gemini.js', gemNonReg), 'CONTINUE');
+        assertEqual(gemNonReg['request_format'], 'gemini');
+
+        const modelsNonReg = {
+            'request.verb': 'GET',
+            'propertyset.model_locations.models.catalog': 'gemini-4-hydrogen,gpt-5.3-codex'
+        };
+        assertEqual(runScript('models_endpoint.js', modelsNonReg), 'CONTINUE');
+        assertEqual(modelsNonReg['response.status.code'], 200);
     });
 });
 

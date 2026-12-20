@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright 2027 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -100,9 +100,9 @@ else
     exit 1
 fi
 
-# Check Policies (57 expected in default rendered bundle; MLC-EnforceMonetizationLimits is opt-in)
+# Check Policies (62 expected in default rendered bundle; MLC-EnforceMonetizationLimits is opt-in)
 POLICY_COUNT=$(find "$MVP_OUT/apiproxy/policies" -name "*.xml" | wc -l | tr -d ' ')
-EXPECTED_POLICY_COUNT=57
+EXPECTED_POLICY_COUNT=62
 if [ "$POLICY_COUNT" -eq "$EXPECTED_POLICY_COUNT" ]; then
     echo -e "${GREEN}✓ Policies ($POLICY_COUNT/$EXPECTED_POLICY_COUNT default policies rendered from templates/ai-gateway/policies/)${NC}"
 else
@@ -173,12 +173,125 @@ else
     exit 1
 fi
 
-if grep -q "^stream_prompt_checkpoint=false$" "$MVP_OUT/apiproxy/resources/properties/config.properties"; then
-    echo -e "${GREEN}✓ config.properties: stream_prompt_checkpoint defaults safely to false.${NC}"
+if grep -q "^stream_prompt_checkpoint=false$" "$MVP_OUT/apiproxy/resources/properties/config.properties" && \
+   grep -q "^responses_allow_hosted_tools=false$" "$MVP_OUT/apiproxy/resources/properties/config.properties" && \
+   grep -q "^responses_allow_upstream_store=false$" "$MVP_OUT/apiproxy/resources/properties/config.properties" && \
+   grep -q "^responses_base_path=/v1/responses$" "$MVP_OUT/apiproxy/resources/properties/config.properties" && \
+   [ ! -f "$MVP_OUT/apiproxy/proxies/openai-responses.xml" ]; then
+    echo -e "${GREEN}✓ config.properties: stream_prompt_checkpoint and Phase 1 responses_* defaults verified (openai-responses absent by default).${NC}"
 else
-    echo -e "${RED}✗ config.properties missing stream_prompt_checkpoint=false default!${NC}"
+    echo -e "${RED}✗ config.properties missing Phase 1 responses_* defaults or openai-responses rendered unexpectedly!${NC}"
     exit 1
 fi
+
+# 4b. Opt-in OpenAI Responses Render Profiles (Temp-Staged to Preserve Tracked PropertySets)
+echo -e "\n${YELLOW}Step 4b: Validating Opt-In OpenAI Responses Render Profiles (3 Temp-Staged Variants)...${NC}"
+RSP_STAGE_1="$TMP_DIR/stage_rsp_baseline"
+cp -R "$REPO_ROOT/templates/ai-gateway" "$RSP_STAGE_1"
+python3 - "$RSP_STAGE_1/values.yaml" << 'PYEOF'
+import sys
+p = sys.argv[1]
+txt = open(p).read()
+txt = txt.replace('  openai_responses:\n    enabled: false', '  openai_responses:\n    enabled: true', 1)
+txt += """
+  - name: "gpt-5.3-codex"
+    displayName: "GPT-5.3 Codex"
+    publisher: "openai"
+    target: "openai-custom"
+    format: "openai"
+    responses_url: "https://api.openai.com/v1/responses"
+    supports_responses: true
+    pricing:
+      input_rate: 1.750
+      output_rate: 14.000
+  - name: "legacy-chat-only"
+    displayName: "Legacy Chat Only"
+    publisher: "openai"
+    target: "openai-custom"
+    format: "openai"
+    custom_url: "https://api.openai.com/v1/chat/completions"
+    supports_responses: false
+    pricing:
+      input_rate: 1.000
+      output_rate: 2.000
+"""
+open(p, 'w').write(txt)
+PYEOF
+RSP_OUT_1="$TMP_DIR/rsp_baseline_bundle"
+$APIGEE_GEN render apiproxy --template "$RSP_STAGE_1/apiproxy.yaml" --values "$RSP_STAGE_1/values.yaml" --output "$RSP_OUT_1" --validate=true
+RSP1_PROXIES=$(find "$RSP_OUT_1/apiproxy/proxies" -name "*.xml" | wc -l | tr -d ' ')
+RSP1_TARGETS=$(find "$RSP_OUT_1/apiproxy/targets" -name "*.xml" | wc -l | tr -d ' ')
+RSP1_POLICIES=$(find "$RSP_OUT_1/apiproxy/policies" -name "*.xml" | wc -l | tr -d ' ')
+RSP1_DFR=$(grep -l "<DefaultFaultRule" "$RSP_OUT_1/apiproxy/proxies/"*.xml "$RSP_OUT_1/apiproxy/targets/"*.xml | wc -l | tr -d ' ')
+RSP1_LOC="$RSP_OUT_1/apiproxy/resources/properties/model_locations.properties"
+if [ "$RSP1_PROXIES" -eq 6 ] && [ "$RSP1_TARGETS" -eq 5 ] && [ "$RSP1_POLICIES" -eq 62 ] && [ "$RSP1_DFR" -eq 11 ] && \
+   grep -q "^gpt-5.3-codex.responses_url=https://api.openai.com/v1/responses$" "$RSP1_LOC" && \
+   grep -q "^gpt-5.3-codex.supports_responses=true$" "$RSP1_LOC" && \
+   grep -q "^legacy-chat-only.supports_responses=false$" "$RSP1_LOC" && \
+   ! grep -q "EV-ExtractMetadataNonStreamingOpenAI" "$RSP_OUT_1/apiproxy/proxies/openai-responses.xml"; then
+    echo -e "${GREEN}✓ Opt-in Responses baseline verified (6 Proxies, 5 Targets, 62 Policies, 11 DefaultFaultRules, supports_responses true/false emitted).${NC}"
+else
+    echo -e "${RED}✗ Opt-in Responses baseline check failed (P=$RSP1_PROXIES T=$RSP1_TARGETS Pol=$RSP1_POLICIES DFR=$RSP1_DFR)!${NC}"
+    exit 1
+fi
+
+RSP_STAGE_2="$TMP_DIR/stage_rsp_sse"
+cp -R "$RSP_STAGE_1" "$RSP_STAGE_2"
+python3 - "$RSP_STAGE_2/values.yaml" << 'PYEOF'
+import sys
+p = sys.argv[1]
+txt = open(p).read().replace('dedicated_sse_targets: false', 'dedicated_sse_targets: true', 1)
+open(p, 'w').write(txt)
+PYEOF
+RSP_OUT_2="$TMP_DIR/rsp_sse_bundle"
+$APIGEE_GEN render apiproxy --template "$RSP_STAGE_2/apiproxy.yaml" --values "$RSP_STAGE_2/values.yaml" --output "$RSP_OUT_2" --validate=true
+RSP2_TARGETS=$(find "$RSP_OUT_2/apiproxy/targets" -name "*.xml" | wc -l | tr -d ' ')
+RSP2_DFR=$(grep -l "<DefaultFaultRule" "$RSP_OUT_2/apiproxy/proxies/"*.xml "$RSP_OUT_2/apiproxy/targets/"*.xml | wc -l | tr -d ' ')
+python3 - "$RSP_OUT_2/apiproxy" << 'PYEOF'
+import glob, os, re, sys
+root = sys.argv[1]
+resp_xml = open(os.path.join(root, 'proxies/openai-responses.xml')).read()
+routes = re.findall(r'<RouteRule\s+name="([^"]+)"', resp_xml)
+assert routes == ['openai-custom-sse', 'gemini-openai-compat-sse', 'openai-custom', 'gemini-openai-compat'], f"Bad openai-responses RouteRule order: {routes}"
+for sse_target in glob.glob(os.path.join(root, 'targets/*-sse.xml')):
+    txml = open(sse_target).read()
+    pf = re.search(r'<PostFlow[^>]*>.*?</PostFlow>', txml, re.S)
+    assert pf is not None, f"Missing PostFlow in {sse_target}"
+    pf_resp = re.search(r'<Response>(.*?)</Response>', pf.group(0), re.S)
+    if pf_resp is not None:
+        assert '<Step>' not in pf_resp.group(1), f"SSE target {sse_target} must have zero PostFlow Response steps"
+PYEOF
+if [ "$RSP2_TARGETS" -eq 10 ] && [ "$RSP2_DFR" -eq 16 ]; then
+    echo -e "${GREEN}✓ Opt-in Responses + dedicated_sse_targets verified (10 Targets, 16 DefaultFaultRules, *-sse RouteRule order & empty *-sse PostFlow).${NC}"
+else
+    echo -e "${RED}✗ Opt-in Responses + dedicated_sse_targets check failed (T=$RSP2_TARGETS DFR=$RSP2_DFR)!${NC}"
+    exit 1
+fi
+
+RSP_STAGE_3="$TMP_DIR/stage_rsp_all_streaming"
+cp -R "$RSP_STAGE_1" "$RSP_STAGE_3"
+python3 - "$RSP_STAGE_3/values.yaml" << 'PYEOF'
+import sys
+p = sys.argv[1]
+txt = open(p).read()
+txt = txt.replace('  model_armor:\n    enabled: false', '  model_armor:\n    enabled: true', 1)
+txt = txt.replace('    secondary_window:\n      enabled: false', '    secondary_window:\n      enabled: true', 1)
+txt = txt.replace('    concurrency:\n      enabled: false', '    concurrency:\n      enabled: true', 1)
+open(p, 'w').write(txt)
+PYEOF
+RSP_OUT_3="$TMP_DIR/rsp_all_streaming_bundle"
+$APIGEE_GEN render apiproxy --template "$RSP_STAGE_3/apiproxy.yaml" --values "$RSP_STAGE_3/values.yaml" --output "$RSP_OUT_3" --validate=true
+python3 - "$RSP_OUT_3/apiproxy" << 'PYEOF'
+import glob, os, re, sys
+root = sys.argv[1]
+for target in glob.glob(os.path.join(root, 'targets/*.xml')):
+    txml = open(target).read()
+    ef = re.search(r'<EventFlow[^>]*>.*?</EventFlow>', txml, re.S)
+    if ef:
+        steps = re.findall(r'<Step>', ef.group(0))
+        assert len(steps) <= 5, f"{target} EventFlow has {len(steps)} steps (> 5)"
+PYEOF
+echo -e "${GREEN}✓ Opt-in Responses + all optional streaming features verified (<= 5 EventFlow steps on all targets).${NC}"
 
 # 5. Test Minimal Quickstart Template Rendering
 echo -e "\n${YELLOW}Step 5: Testing Minimal Quickstart Template (20 lines)...${NC}"
@@ -388,18 +501,25 @@ if [ -f "$SECONDARY_OUT/apiproxy/policies/MLC-EnforceMonetizationLimits.xml" ] &
    grep -q "<Name>RQ-ReleaseConcurrencySlot</Name>" "$SECONDARY_OUT/apiproxy/targets/claude.xml" && \
    grep -q "LTQ-SecondaryCountOnly" "$SECONDARY_OUT/apiproxy/targets/claude.xml" && \
    grep -q "x-quota-secondary-available" "$SECONDARY_OUT/apiproxy/policies/AM-SetQuotaHeaders.xml" && \
-   awk '/<PostFlow name="PostFlow">/,/<\/PostFlow>/' "$SECONDARY_OUT/apiproxy/proxies/claude-messages.xml" | grep -Fq "ratelimit.Q-ConcurrencyLimit.used.count != null"; then
+   awk '/<PostFlow name="PostFlow">/,/<\/PostFlow>/' "$SECONDARY_OUT/apiproxy/proxies/claude-messages.xml" | grep -Fq "ratelimit.Q-ConcurrencyLimit.used.count != null" && \
+   awk '/<PostFlow name="PostFlow">/,/<\/PostFlow>/' "$SECONDARY_OUT/apiproxy/proxies/claude-messages.xml" | grep -Fq "ratelimit.Q-ConcurrencyLimit.failed != true" && \
+   awk '/<PostFlow name="PostFlow">/,/<\/PostFlow>/' "$SECONDARY_OUT/apiproxy/proxies/claude-messages.xml" | grep -Fq 'response.header.Content-Type.values.count = 1' && \
+   awk '/<PostFlow name="PostFlow">/,/<\/PostFlow>/' "$SECONDARY_OUT/apiproxy/proxies/claude-messages.xml" | grep -Fq 'text/event-stream(\s*;.*)?$'; then
     echo -e "${GREEN}✓ Opt-in enforce_apigee_wallet, Model Armor, secondary rolling-window quota (Synchronous=true), async individual quota (Synchronous=false), burst, prompt_tokens, preflight_prompt_guard, sanitize_upstream_errors, and PostFlow concurrency release verified.${NC}"
 else
     echo -e "${RED}✗ Opt-in MLC, Model Armor, secondary quota, async individual quota, burst, prompt_tokens, sanitize_upstream_errors, or concurrency policies/steps failed to render when enabled!${NC}"
     exit 1
 fi
 
-# Verify Apigee X EventFlow 5-policy ceiling across all 5 TargetEndpoints when ALL features (including secondary_window & monetization) are enabled
+# Verify Apigee X EventFlow 5-policy ceiling and disallow ResetQuota inside EventFlow across all 5 TargetEndpoints
 for tgt_xml in "$SECONDARY_OUT"/apiproxy/targets/*.xml; do
     EF_STEPS=$(awk '/<EventFlow/,/<\/EventFlow>/' "$tgt_xml" | grep -c "<Step>" || true)
     if [ "$EF_STEPS" -gt 5 ]; then
         echo -e "${RED}✗ Target $(basename "$tgt_xml") EventFlow has $EF_STEPS steps (exceeds Apigee 5-policy EventFlow limit)!${NC}"
+        exit 1
+    fi
+    if awk '/<EventFlow/,/<\/EventFlow>/' "$tgt_xml" | grep -q "RQ-ReleaseConcurrencySlot"; then
+        echo -e "${RED}✗ Target $(basename "$tgt_xml") EventFlow contains disallowed ResetQuota step RQ-ReleaseConcurrencySlot!${NC}"
         exit 1
     fi
 done
@@ -1126,7 +1246,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(204, None)
         if "/keys/" in p:
             if mode == "fail_key_bind":
-                return self._send(500, {"error": "backend key bind failure", "consumerSecret": "SECRET-999"})
+                return self._send(500, {"error": "backend key bind failure", "consumerKey": "bind-fail-key-99999999", "consumerSecret": "SECRET-999"})
             prods = [{"apiproduct": x, "status": "approved"} for x in body.get("apiProducts", [])]
             return self._send(200, {"consumerKey": p.rsplit("/", 1)[-1], "status": "approved", "apiProducts": prods})
         if p.endswith("/apps"):
@@ -1205,8 +1325,8 @@ s = json.load(open(sys.argv[1]))
 assert s["dev_get_calls"] == 2, f"Expected 503->200 retry on developer GET, got {s}"
 assert s["kw_prod_get_calls"] == 2, f"Expected 429->200 retry on product GET, got {s}"
 assert s["merged_kw_custom_attr"] == "preserved-across-429", f"Expected non-destructive PUT merge after 429 retry, got {s}"
-assert "POST /v1/organizations/test-project/developers/ai-gateway-personas@test-project.iam.gserviceaccount.com/apps/ai-gateway-custom-developer_team_b-app/keys/TEAM-B-ACTIVE-KEY-4444/apiproducts/ai-gateway-custom-developer_team_b?action=approve" in s["calls"], "Missing ?action=approve for revoked product binding"
-assert "POST /v1/organizations/test-project/developers/ai-gateway-personas@test-project.iam.gserviceaccount.com/apps/ai-gateway-custom-usd-developer-app/keys/USD-CREATED-KEY-5555/apiproducts/ai-gateway-custom-usd-developer?action=approve" in s["calls"], "Missing ?action=approve for pending manual-approval product"
+assert "POST /v1/organizations/test-project/developers/ai-gateway-personas%40test-project.iam.gserviceaccount.com/apps/ai-gateway-custom-developer_team_b-app/keys/TEAM-B-ACTIVE-KEY-4444/apiproducts/ai-gateway-custom-developer_team_b?action=approve" in s["calls"], "Missing ?action=approve for revoked product binding"
+assert "POST /v1/organizations/test-project/developers/ai-gateway-personas%40test-project.iam.gserviceaccount.com/apps/ai-gateway-custom-usd-developer-app/keys/USD-CREATED-KEY-5555/apiproducts/ai-gateway-custom-usd-developer?action=approve" in s["calls"], "Missing ?action=approve for pending manual-approval product"
 ' "$MOCK_API_STATE"; then
     echo -e "${GREEN}✓ sync-personas.sh live REST matrix verified (429/503 retries, PUT merge preservation, empty credentials[], revoked/expired key filtering, and ?action=approve).${NC}"
 else
@@ -1241,8 +1361,9 @@ else
 fi
 
 if ! run_mock_sync_case "fail_key_bind" && \
-   ! echo "$MOCK_SYNC_OUT" | grep -q "SECRET-999"; then
-    echo -e "${GREEN}✓ sync-personas.sh fails closed when key-to-product binding POST returns 500 (no silent || true swallow).${NC}"
+   ! echo "$MOCK_SYNC_OUT" | grep -q "SECRET-999" && \
+   ! echo "$MOCK_SYNC_OUT" | grep -q "bind-fail-key-99999999"; then
+    echo -e "${GREEN}✓ sync-personas.sh fails closed when key-to-product binding POST returns 500 and redacts both consumerKey and consumerSecret.${NC}"
 else
     echo -e "${RED}✗ sync-personas.sh failed to abort on key-product binding error!${NC}"
     echo "${MOCK_SYNC_OUT:-}"
@@ -1278,6 +1399,46 @@ if [[ "$TOK_RC" -eq 0 ]] && \
 else
     echo -e "${RED}✗ sync-personas.sh automatic gcloud token refresh failed (rc=$TOK_RC)!${NC}"
     echo "${TOK_OUT:-}"
+    exit 1
+fi
+
+# 7g. sync-personas.sh hardening: literal get_prop (no ERE dot collision), fail-closed unmatched wildcard, and path-traversal rejection
+SYNC_SEC_DIR="$TMP_DIR/sync_sec_bundle/apiproxy"
+mkdir -p "$SYNC_SEC_DIR/resources/properties"
+cat << 'SYNC_SEC_CFG' > "$SYNC_SEC_DIR/resources/properties/config.properties"
+project_id=test-project
+auth_personas_list=team.1,team_1,unmatched-glob
+persona.team.1.models=gemini-3.5-flash-lite
+persona.team.1.quota_limit=100
+persona.team_1.models=*
+persona.team_1.quota_limit=999999
+persona.unmatched-glob.models=nonexistent-vendor-*
+SYNC_SEC_CFG
+cat << 'SYNC_SEC_MOD' > "$SYNC_SEC_DIR/resources/properties/model_locations.properties"
+models.catalog=gemini-3.5-flash-lite,claude-opus-5-5
+SYNC_SEC_MOD
+
+SYNC_SEC_OUT=$(bash "$REPO_ROOT/scripts/sync-personas.sh" --bundle "$SYNC_SEC_DIR" --org "test-project" --env "qa" --dry-run)
+if echo "$SYNC_SEC_OUT" | python3 -c '
+import sys, json, re
+text = sys.stdin.read()
+blocks = re.findall(r"Upsert API Product ([^\n:]+):\n((?:    .*\n)+)", text)
+prods = {name: json.loads("\n".join(line[4:] for line in body.splitlines())) for name, body in blocks}
+def attr(p, k):
+    for a in prods[p]["attributes"]:
+        if a["name"] == k:
+            return a["value"]
+    return None
+assert attr("ai-gateway-team.1", "allowed_models") == "gemini-3.5-flash-lite", prods["ai-gateway-team.1"]
+assert prods["ai-gateway-team.1"]["quota"] == "100", prods["ai-gateway-team.1"]
+assert attr("ai-gateway-team_1", "allowed_models") == "*", prods["ai-gateway-team_1"]
+assert attr("ai-gateway-unmatched-glob", "allowed_models") == "nonexistent-vendor-*", prods["ai-gateway-unmatched-glob"]
+team1_models = {op["model"] for cfg in prods["ai-gateway-team.1"]["llmOperationGroup"]["operationConfigs"] for op in cfg["llmOperations"]}
+assert "claude-opus-5-5" not in team1_models, f"Unauthorized model leaked into llmOperationGroup: {team1_models}"
+' && ! bash "$REPO_ROOT/scripts/sync-personas.sh" --bundle "$SYNC_SEC_DIR" --org "../evil" --env "qa" --dry-run >/dev/null 2>&1; then
+    echo -e "${GREEN}✓ sync-personas.sh hardening verified (literal get_prop, fail-closed unmatched wildcard, restricted llmOperationGroup, and path-traversal rejection).${NC}"
+else
+    echo -e "${RED}✗ sync-personas.sh security hardening check failed!${NC}"
     exit 1
 fi
 

@@ -367,6 +367,80 @@ Select a provider recipe below to copy its `values.yaml` configuration:
           output_rate: 0.000
     ```
 
+=== "8. Native OpenAI Responses (`POST /v1/responses`)"
+    **How it works:** Enable `endpoints.openai_responses.enabled: true` in `values.yaml` and configure native Responses backends with explicit `responses_url` and/or strict boolean `supports_responses: true`. Use `supports_responses: false` to block `/v1/responses` on legacy Chat-only models.
+
+    ```yaml
+    endpoints:
+      openai_responses:
+        enabled: true
+        name: "openai-responses"
+        base_path: "/v1/responses"
+
+    models:
+      # 1. Direct OpenAI (GPT-5.3 Codex / codex-mini-latest)
+      - name: "gpt-5.3-codex"
+        displayName: "OpenAI GPT-5.3 Codex"
+        publisher: "openai"
+        target: "openai-custom"
+        format: "openai"
+        custom_url: "https://api.openai.com/v1/chat/completions"
+        responses_url: "https://api.openai.com/v1/responses"
+        supports_responses: true
+        auth:
+          type: "bearer"
+          token_ref: "propertyset.provider_keys.openai_api_key"
+        pricing:
+          input_rate: 1.750
+          output_rate: 14.000
+          cache_read_rate: 0.175
+
+      # 2. Microsoft Foundry (/openai/v1/responses)
+      - name: "foundry-gpt-5-codex"
+        displayName: "Microsoft Foundry GPT-5 Codex"
+        publisher: "openai"
+        target: "openai-custom"
+        format: "openai"
+        responses_url: "https://my-resource.services.ai.azure.com/openai/v1/responses"
+        supports_responses: true
+        auth:
+          type: "header"
+          header_name: "api-key"
+          token_ref: "propertyset.provider_keys.foundry_api_key"
+        pricing:
+          input_rate: 1.750
+          output_rate: 14.000
+          cache_read_rate: 0.175
+
+      # 3. Vertex AI OpenMaaS (/endpoints/openapi/responses, GCP IAM Auth)
+      - name: "gpt-oss-120b-maas"
+        displayName: "GPT-OSS 120B (Vertex AI OpenMaaS)"
+        publisher: "openai"
+        target: "gemini-openai-compat"
+        format: "openai"
+        region: "us-central1"
+        supports_responses: true
+        pricing:
+          input_rate: 0.150
+          output_rate: 0.600
+
+      # 4. Self-Hosted vLLM / Ollama Server Supporting /v1/responses
+      - name: "vllm-responses-llama"
+        displayName: "Llama 4 Maverick (vLLM /v1/responses)"
+        publisher: "custom"
+        target: "openai-custom"
+        format: "openai"
+        custom_url: "https://vllm.internal.corp/v1/chat/completions"
+        upstream_model: "meta-llama/Llama-4-Maverick-17B-128E-Instruct"
+        supports_responses: true
+        auth:
+          type: "bearer"
+          token_ref: "propertyset.provider_keys.vllm_api_key"
+        pricing:
+          input_rate: 0.050
+          output_rate: 0.150
+    ```
+
 ---
 
 ## 2. Storing Provider API Keys in an Apigee PropertySet
@@ -429,6 +503,7 @@ Regardless of which provider hosts a model, developers can call it from their pr
 | :--- | :---: | :---: | :---: |
 | **`POST /v1/messages`**<br>*(Claude Code, Anthropic SDK)* | Automatic translation | Native format | Automatic translation |
 | **`POST /v1/chat/completions`**<br>*(Antigravity, Copilot, OpenAI SDK)* | Automatic translation | Automatic translation | Native format |
+| **`POST /v1/responses`** *(opt-in Phase 1)*<br>*(Codex CLI, OpenAI Responses SDK)* | HTTP `400` *(Phase 2 planned)* | HTTP `400` *(Phase 2 planned)* | Native pass-through *(Direct OpenAI, Foundry, Vertex OpenMaaS, native BYO)* |
 | **`POST /v1/embeddings`**<br>*(OpenAI Embeddings SDK)* | Automatic translation (`:predict`) | N/A | Native format (`/embeddings`) |
 | **`POST /ai-gateway`**<br>*(Agent Platform / Google GenAI SDK)* | Native format | Native format (`:rawPredict`) | Use `/v1/chat/completions` |
 

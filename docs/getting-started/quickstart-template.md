@@ -62,11 +62,14 @@ models:
       input_rate: 0.150
       output_rate: 0.000
 
-  # 4. Bonus: Custom Self-Hosted Model in 4 lines!
+  # 4. Bonus: Custom Self-Hosted Model (explicit publisher & auth isolates OpenAI credentials)
   - name: "my-vllm-model"
     displayName: "Llama 4 (Self-Hosted)"
+    publisher: "custom"
     format: "openai"
     custom_url: "https://vllm.internal.corp/v1/chat/completions"
+    auth:
+      type: "none"
 ```
 
 ---

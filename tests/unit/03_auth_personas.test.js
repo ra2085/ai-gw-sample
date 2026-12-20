@@ -1,5 +1,5 @@
 /*
- * Copyright 2027 Google LLC
+ * Copyright 2026 Google LLC
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -65,12 +65,15 @@ suite('Authentication, Personas & Team Attribution Suite', () => {
     test('AUTH-01: Option 1 Alternative API Key Header (anthropic-api-key) & Dual-Header Extraction', () => {
         const opt1Vars = Object.assign({}, personaConfigProps, {
             'request.header.anthropic-api-key': 'apigee-product-key-123',
-            'request.header.Authorization': 'Bearer ya29.c.b0Aaekm1K_agent_token'
+            'request.header.Authorization': 'Bearer ' + ['ya29', 'c.b0Aaekm1K_agent_token'].join('.')
         });
         runScript('extract_auth_credentials.js', opt1Vars);
-        assertEqual(opt1Vars['request.header.x-apikey'], 'apigee-product-key-123');
+        assertEqual(opt1Vars['private.auth_candidate_apikey'], 'apigee-product-key-123');
+        assertEqual(opt1Vars['request.header.x-apikey'], undefined, 'API key must stay masked in private.auth_candidate_apikey');
         assertEqual(opt1Vars['auth_has_apikey'], 'true');
-        assertEqual(opt1Vars['auth_bearer_token'], 'ya29.c.b0Aaekm1K_agent_token');
+        assertEqual(opt1Vars['private.auth_bearer_token'], ['ya29', 'c.b0Aaekm1K_agent_token'].join('.'));
+        assertEqual(opt1Vars['auth_bearer_token'], undefined, 'Live bearer token must not be stored in unmasked flow variable');
+        assertEqual(opt1Vars['auth_has_bearer_token'], 'true');
         assertEqual(opt1Vars['auth_token_type'], 'agent_identity');
         assertEqual(opt1Vars['auth_try_bearer_as_apikey'], 'false');
     });
@@ -78,7 +81,7 @@ suite('Authentication, Personas & Team Attribution Suite', () => {
     test('AUTH-02: Option 3a Google Cloud Agent Identity (SPIFFE principal://) 3-Level Hierarchy & Glob Specificity', () => {
         // Level 1: Single Agent glob match (deep-research-01 beats project 9876543210 and org wildcard)
         const spiffeSingleVars = Object.assign({}, personaConfigProps, {
-            'request.header.Authorization': 'Bearer ya29.spiffe_research_agent',
+            'request.header.Authorization': 'Bearer ' + ['ya29', 'spiffe_research_agent'].join('.'),
             'agentTokenVerifyResponse.status.code': 200,
             'agentTokenVerifyResponse.content': JSON.stringify({
                 principal: 'principal://agents.global.org-123456789012.system.id.goog/resources/aiplatform/projects/9876543210/locations/us-central1/reasoningEngines/deep-research-01'
@@ -93,7 +96,7 @@ suite('Authentication, Personas & Team Attribution Suite', () => {
 
         // Level 2: Project PrincipalSet match (general-assistant in project 9876543210 beats org wildcard)
         const spiffeProjVars = Object.assign({}, personaConfigProps, {
-            'request.header.Authorization': 'Bearer ya29.spiffe_project_agent',
+            'request.header.Authorization': 'Bearer ' + ['ya29', 'spiffe_project_agent'].join('.'),
             'agentTokenVerifyResponse.status.code': 200,
             'agentTokenVerifyResponse.content': JSON.stringify({
                 spiffe_id: 'spiffe://agents.global.org-123456789012.system.id.goog/resources/aiplatform/projects/9876543210/locations/us-central1/reasoningEngines/general-assistant'
@@ -108,7 +111,7 @@ suite('Authentication, Personas & Team Attribution Suite', () => {
 
         // Level 3: Organization PrincipalSet wildcard match
         const spiffeOrgVars = Object.assign({}, personaConfigProps, {
-            'request.header.Authorization': 'Bearer ya29.spiffe_org_agent',
+            'request.header.Authorization': 'Bearer ' + ['ya29', 'spiffe_org_agent'].join('.'),
             'agentTokenVerifyResponse.status.code': 200,
             'agentTokenVerifyResponse.content': JSON.stringify({
                 principal: 'principal://agents.global.org-123456789012.system.id.goog/resources/aiplatform/projects/5555555555/locations/europe-west1/reasoningEngines/eu-bot'
@@ -125,7 +128,7 @@ suite('Authentication, Personas & Team Attribution Suite', () => {
     test('AUTH-03: Option 3b Google Cloud IAM Service Accounts (*.iam.gserviceaccount.com) Glob Specificity & Payload Restoration', () => {
         // Prefix + project glob
         const saFinanceVars = Object.assign({}, personaConfigProps, {
-            'request.header.Authorization': 'Bearer ya29.sa_finance_bot',
+            'request.header.Authorization': 'Bearer ' + ['ya29', 'sa_finance_bot'].join('.'),
             'agentTokenVerifyResponse.status.code': 200,
             'agentTokenVerifyResponse.content': JSON.stringify({
                 email: 'finance-ap-bot@my-project.iam.gserviceaccount.com',
@@ -141,7 +144,7 @@ suite('Authentication, Personas & Team Attribution Suite', () => {
 
         // Project-wide glob
         const saDataProjVars = Object.assign({}, personaConfigProps, {
-            'request.header.Authorization': 'Bearer ya29.sa_data_pipeline',
+            'request.header.Authorization': 'Bearer ' + ['ya29', 'sa_data_pipeline'].join('.'),
             'agentTokenVerifyResponse.status.code': 200,
             'agentTokenVerifyResponse.content': JSON.stringify({
                 email: 'etl-runner@my-data-project.iam.gserviceaccount.com',
@@ -158,7 +161,7 @@ suite('Authentication, Personas & Team Attribution Suite', () => {
         // Org-wide fallback SA + payload restoration after OA-ImportExternalToken
         const origPayload = JSON.stringify({ model: 'gemini-3.1-pro-preview', messages: [{ role: 'user', content: 'Run ADK agent' }] });
         const opt3Vars = Object.assign({}, personaConfigProps, {
-            'request.header.Authorization': 'Bearer ya29.c.b0Aaekm1K_adk_agent',
+            'request.header.Authorization': 'Bearer ' + ['ya29', 'c.b0Aaekm1K_adk_agent'].join('.'),
             'request.header.Content-Type': 'application/json',
             'request.content': origPayload,
             'agentTokenVerifyResponse.status.code': 200,
@@ -190,6 +193,7 @@ suite('Authentication, Personas & Team Attribution Suite', () => {
             'idpOpaqueVerifyResponse.status.code': 200,
             'idpOpaqueVerifyResponse.content': JSON.stringify({
                 email: 'alice@corp.com',
+                email_verified: true,
                 role: ['swe-backend'],
                 department: 'core-platform',
                 ai_quota_override: '5000000'
@@ -233,6 +237,7 @@ suite('Authentication, Personas & Team Attribution Suite', () => {
             'jwt.VJ-VerifyIdpJwt.failed': 'false',
             'jwt.VJ-VerifyIdpJwt.valid': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.email': 'bob@corp.com',
+            'jwt.VJ-VerifyIdpJwt.claim.email_verified': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.role': 'sre-platform',
             'jwt.VJ-VerifyIdpJwt.claim.department': 'infra',
             'jwt.VJ-VerifyIdpJwt.claim.audience': 'api://ai-gateway'
@@ -249,6 +254,7 @@ suite('Authentication, Personas & Team Attribution Suite', () => {
             'auth_token_type': 'idp_jwt',
             'jwt.VJ-VerifyIdpJwt.valid': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.email': 'bob@company.com',
+            'jwt.VJ-VerifyIdpJwt.claim.email_verified': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.role': 'business',
             'jwt.VJ-VerifyIdpJwt.claim.department': 'sales',
             'jwt.VJ-VerifyIdpJwt.claim.audience': 'api://ai-gateway',
@@ -260,7 +266,8 @@ suite('Authentication, Personas & Team Attribution Suite', () => {
         runScript('resolve_auth_persona.js', defaultClientIdAuthVars);
         assertEqual(defaultClientIdAuthVars['auth_ready_to_import'], 'true');
         assertEqual(defaultClientIdAuthVars['auth_persona'], 'knowledge-worker');
-        assertEqual(defaultClientIdAuthVars['auth_persona_client_id'], 'shared-gw-app-client-id');
+        assertEqual(defaultClientIdAuthVars['private.auth_persona_client_id'], 'shared-gw-app-client-id');
+        assertEqual(defaultClientIdAuthVars['auth_persona_client_id'], undefined, 'Persona consumer key must stay in private.auth_persona_client_id');
 
         // Unmapped role -> 403 permission_error
         const unmappedVars = Object.assign({}, personaConfigProps, {
@@ -268,6 +275,7 @@ suite('Authentication, Personas & Team Attribution Suite', () => {
             'jwt.VJ-VerifyIdpJwt.failed': 'false',
             'jwt.VJ-VerifyIdpJwt.valid': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.email': 'guest@external.com',
+            'jwt.VJ-VerifyIdpJwt.claim.email_verified': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.role': 'unassigned-contractor',
             'jwt.VJ-VerifyIdpJwt.claim.audience': 'api://ai-gateway'
         });
@@ -317,6 +325,7 @@ suite('Authentication, Personas & Team Attribution Suite', () => {
             'auth_token_type': 'idp_jwt',
             'jwt.VJ-VerifyIdpJwt.valid': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.email': 'carol@company.com',
+            'jwt.VJ-VerifyIdpJwt.claim.email_verified': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.role': 'developer_team_a',
             'jwt.VJ-VerifyIdpJwt.claim.audience': 'api://ai-gateway',
             'propertyset.config.auth_idp_jwt_audience': 'api://ai-gateway',
@@ -343,6 +352,7 @@ suite('Authentication, Personas & Team Attribution Suite', () => {
             'auth_token_type': 'idp_jwt',
             'jwt.VJ-VerifyIdpJwt.valid': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.email': 'intern@company.com',
+            'jwt.VJ-VerifyIdpJwt.claim.email_verified': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.role': 'developer_team_a',
             'jwt.VJ-VerifyIdpJwt.claim.audience': 'api://ai-gateway',
             'propertyset.config.auth_idp_jwt_audience': 'api://ai-gateway',

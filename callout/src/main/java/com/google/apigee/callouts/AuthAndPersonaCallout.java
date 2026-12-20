@@ -1,5 +1,5 @@
 /*
- * Copyright 2027 Google LLC
+ * Copyright 2026 Google LLC
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -105,6 +105,7 @@ public final class AuthAndPersonaCallout extends BaseCallout {
       }
       if ("extract_auth_credentials".equals(action) || "extract_credentials".equals(action)) {
         vars.set("auth_has_apikey", "false");
+        vars.set("auth_has_bearer_token", "false");
         vars.set("auth_token_type", "none");
       } else if ("resolve_auth_persona".equals(action) || "resolve_persona".equals(action)) {
         vars.set("auth_ready_to_import", "false");
@@ -126,12 +127,13 @@ public final class AuthAndPersonaCallout extends BaseCallout {
     vars.set("auth_error_payload", StrictJson.stringify(errOuter));
 
     String qpApiKey = vars.firstNonEmptyKey("request.queryparam.apikey", "request.queryparam.key");
+    String hXApiKeyBare = vars.getNonEmpty("request.header.x-apikey");
     String hXApiKey = vars.getNonEmpty("request.header.x-api-key");
     String hAnthKey = vars.getNonEmpty("request.header.anthropic-api-key");
     String hGoogKey = vars.getNonEmpty("request.header.x-goog-api-key");
     String hApiKey = vars.getNonEmpty("request.header.api-key");
     String explicitApiKey = firstNonEmpty(
-        vars.getNonEmpty("request.header.x-apikey"),
+        hXApiKeyBare,
         hXApiKey,
         hAnthKey,
         hGoogKey,
@@ -141,6 +143,9 @@ public final class AuthAndPersonaCallout extends BaseCallout {
     if (qpApiKey != null) {
       vars.remove("request.queryparam.apikey");
       vars.remove("request.queryparam.key");
+    }
+    if (hXApiKeyBare != null) {
+      vars.remove("request.header.x-apikey");
     }
     if (hXApiKey != null) {
       vars.remove("request.header.x-api-key");
@@ -154,22 +159,36 @@ public final class AuthAndPersonaCallout extends BaseCallout {
     if (hApiKey != null) {
       vars.remove("request.header.api-key");
     }
+    vars.remove("request.header.Cookie");
+    vars.remove("request.header.cookie");
     vars.remove("request.header.X-Upstream-Provider");
     vars.remove("request.header.X-Goog-FieldMask");
+    vars.remove("request.header.x-goog-fieldmask");
     vars.remove("request.header.X-Goog-User-Project");
+    vars.remove("request.header.x-goog-user-project");
+    vars.remove("request.header.X-Vertex-AI-LLM-Request-Type");
+    vars.remove("request.header.x-vertex-ai-llm-request-type");
+    vars.remove("request.header.X-Vertex-AI-LLM-Shared-Request-Type");
+    vars.remove("request.header.x-vertex-ai-llm-shared-request-type");
+    vars.remove("request.header.X-Original-URL");
+    vars.remove("request.header.X-Rewrite-URL");
+    vars.remove("request.header.X-Forwarded-Prefix");
+    vars.remove("request.header.OpenAI-Organization");
+    vars.remove("request.header.openai-organization");
+    vars.remove("request.header.OpenAI-Project");
+    vars.remove("request.header.openai-project");
 
     boolean hasApiKey = false;
     if (explicitApiKey != null && !explicitApiKey.trim().isEmpty()) {
       String cleanKey = explicitApiKey.trim();
-      vars.set("request.header.x-apikey", cleanKey);
-      vars.set("client_id", cleanKey);
-      vars.set("auth_extracted_apikey", cleanKey);
+      vars.set("private.auth_candidate_apikey", cleanKey);
       vars.set("auth_has_apikey", "true");
       hasApiKey = true;
     } else {
       vars.set("auth_has_apikey", "false");
     }
 
+    vars.set("auth_has_bearer_token", "false");
     String authHeader =
         vars.firstNonEmptyKey("request.header.Authorization", "request.header.authorization");
     if (authHeader != null) {
@@ -178,7 +197,8 @@ public final class AuthAndPersonaCallout extends BaseCallout {
           && Character.isWhitespace(trimmedAuth.charAt(6))) {
         String bearerToken = trimmedAuth.substring(6).trim();
         if (!bearerToken.isEmpty()) {
-          vars.set("auth_bearer_token", bearerToken);
+          vars.set("private.auth_bearer_token", bearerToken);
+          vars.set("auth_has_bearer_token", "true");
 
           String[] parts = bearerToken.split("\\.", -1);
           String tokenType = "idp_opaque";
@@ -192,9 +212,7 @@ public final class AuthAndPersonaCallout extends BaseCallout {
           if (!hasApiKey && "idp_opaque".equals(tokenType)) {
             String allowBearerApiKey = vars.getString("propertyset.config.auth_allow_bearer_api_key");
             if (!"false".equals(allowBearerApiKey)) {
-              vars.set("request.header.x-apikey", bearerToken);
-              vars.set("client_id", bearerToken);
-              vars.set("auth_extracted_apikey", bearerToken);
+              vars.set("private.auth_candidate_apikey", bearerToken);
               vars.set("auth_try_bearer_as_apikey", "true");
             } else {
               vars.set("auth_try_bearer_as_apikey", "false");
@@ -202,7 +220,13 @@ public final class AuthAndPersonaCallout extends BaseCallout {
           } else {
             vars.set("auth_try_bearer_as_apikey", "false");
           }
+        } else {
+          vars.remove("request.header.Authorization");
+          vars.remove("request.header.authorization");
         }
+      } else {
+        vars.remove("request.header.Authorization");
+        vars.remove("request.header.authorization");
       }
     }
   }
@@ -223,10 +247,17 @@ public final class AuthAndPersonaCallout extends BaseCallout {
     String modelArmorResponseTemplate = "";
     String tokenTtlMs = "3600000";
     long upstreamRemainingMs = NO_UPSTREAM_EXPIRY;
+    String spiffeTrustDomainLower = "";
 
     if ("agent_identity".equals(tokenType)) {
-      long agentStatus = GlobMatcher.asLong(vars.get("agentTokenVerifyResponse.status.code"), 0L);
-      String agentContent = vars.getNonEmpty("agentTokenVerifyResponse.content");
+      long agentStatus =
+          GlobMatcher.asLong(
+              vars.firstNonEmptyKey("sc_agent_token_status", "agentTokenVerifyResponse.status.code"),
+              0L);
+      String agentContent =
+          vars.firstNonEmptyKey("private.sc_agent_token_content", "agentTokenVerifyResponse.content");
+      vars.remove("private.sc_agent_token_content");
+      vars.remove("sc_agent_token_status");
       if (agentStatus == 200L && agentContent != null) {
         Map<String, Object> agentData = StrictJson.parseObject(agentContent, true);
         String expectedAgentAud = vars.getNonEmpty("propertyset.config.auth_agent_expected_audience");
@@ -245,8 +276,10 @@ public final class AuthAndPersonaCallout extends BaseCallout {
           String rawPrincipal = firstNonEmpty(
               GlobMatcher.asString(agentData.get("principal")),
               GlobMatcher.asString(agentData.get("spiffe_id")),
-              (sub.startsWith("spiffe://") || sub.startsWith("principal://") || sub.contains(".system.id.goog")) ? sub : "",
-              (email.startsWith("spiffe://") || email.startsWith("principal://") || email.contains(".system.id.goog")) ? email : "",
+              (sub.regionMatches(true, 0, "spiffe://", 0, 9)
+                      || sub.regionMatches(true, 0, "principal://", 0, 12))
+                  ? sub
+                  : "",
               "");
 
           String allowedSuffix = vars.getNonEmpty("propertyset.config.auth_agent_allowed_email_suffix");
@@ -255,44 +288,60 @@ public final class AuthAndPersonaCallout extends BaseCallout {
             allowedSuffix = gwProj != null ? ("@" + gwProj + ".iam.gserviceaccount.com") : "";
           }
           String allowedTrustDomain = vars.getOrDefault("propertyset.config.auth_agent_allowed_trust_domain", "");
-          defaultAgentPersona = vars.getOrDefault("propertyset.config.auth_agent_persona", "agent");
+          defaultAgentPersona = vars.getOrDefault("propertyset.config.auth_agent_persona", "").trim();
           tokenTtlMs = vars.getOrDefault("propertyset.config.auth_agent_token_ttl_ms", "3600000");
           upstreamRemainingMs = computeMapRemainingMs(agentData);
 
           if (!rawPrincipal.isEmpty()) {
-            String normalizedPrincipal = rawPrincipal;
+            String normalizedPrincipal = rawPrincipal.trim();
             if (normalizedPrincipal.regionMatches(true, 0, "spiffe://", 0, 9)) {
               normalizedPrincipal = "principal://" + normalizedPrincipal.substring(9);
-            } else if (!normalizedPrincipal.startsWith("principal://")
-                && normalizedPrincipal.contains(".system.id.goog")) {
-              normalizedPrincipal = "principal://" + normalizedPrincipal.replaceFirst("^/+", "");
+            } else if (normalizedPrincipal.regionMatches(true, 0, "principal://", 0, 12)) {
+              normalizedPrincipal = "principal://" + normalizedPrincipal.substring(12);
+            } else {
+              normalizedPrincipal = "";
             }
 
-            Matcher spiffeMatch = SPIFFE_FULL_PATTERN.matcher(normalizedPrincipal);
-            boolean hasSpiffeMatch = spiffeMatch.matches();
-            String trustDomain = hasSpiffeMatch ? spiffeMatch.group(1) : "";
-            boolean trustValid = matchesAllowedTrustDomain(
-                normalizedPrincipal, trustDomain, hasSpiffeMatch, allowedTrustDomain);
+            boolean principalWellFormed =
+                !normalizedPrincipal.isEmpty()
+                    && !GlobMatcher.containsUnsafeVertexResourceChars(
+                        normalizedPrincipal.substring("principal://".length()));
+            Matcher spiffeMatch =
+                principalWellFormed
+                    ? SPIFFE_FULL_PATTERN.matcher(normalizedPrincipal)
+                    : null;
+            boolean hasSpiffeMatch = spiffeMatch != null && spiffeMatch.matches();
+            String trustDomain = "";
+            if (principalWellFormed) {
+              if (hasSpiffeMatch) {
+                trustDomain = spiffeMatch.group(1);
+              } else {
+                String afterScheme = normalizedPrincipal.substring("principal://".length());
+                int firstSlash = afterScheme.indexOf('/');
+                trustDomain = firstSlash != -1 ? afterScheme.substring(0, firstSlash) : afterScheme;
+              }
+            }
+            boolean trustValid =
+                principalWellFormed
+                    && matchesAllowedTrustDomain(
+                        normalizedPrincipal, trustDomain, hasSpiffeMatch, allowedTrustDomain);
 
             if (trustValid) {
               isVerified = true;
               userId = normalizedPrincipal;
               userEmail = normalizedPrincipal;
+              if (trustDomain != null && !trustDomain.isEmpty()) {
+                spiffeTrustDomainLower = trustDomain.toLowerCase(Locale.ROOT);
+              }
               List<String> claimsList = new ArrayList<>();
               claimsList.add(normalizedPrincipal);
               claimsList.add("spiffe://" + normalizedPrincipal.substring("principal://".length()));
               if (hasSpiffeMatch) {
                 String svcName = spiffeMatch.group(2);
                 String projNum = spiffeMatch.group(3);
-                String tailPath = spiffeMatch.group(5);
-                String[] tailSegments = tailPath.split("/");
-                String engineId = tailSegments.length > 0 ? tailSegments[tailSegments.length - 1] : "";
                 String projectPrincipalSet =
                     "principalSet://" + trustDomain + "/attribute.platformContainer/" + svcName + "/projects/" + projNum;
                 String orgPrincipalSet = "principalSet://" + trustDomain + "/*";
-                if (!engineId.isEmpty()) {
-                  claimsList.add(engineId);
-                }
                 claimsList.add(projectPrincipalSet);
                 claimsList.add("project:" + projNum);
                 claimsList.add(orgPrincipalSet);
@@ -301,7 +350,9 @@ public final class AuthAndPersonaCallout extends BaseCallout {
               } else {
                 team = firstNonEmpty(GlobMatcher.asString(agentData.get("azp")), "agents");
               }
-              claimsList.add(defaultAgentPersona);
+              if (!defaultAgentPersona.isEmpty()) {
+                claimsList.add(defaultAgentPersona);
+              }
               rawPersonaClaim = claimsList;
             }
           } else {
@@ -313,23 +364,21 @@ public final class AuthAndPersonaCallout extends BaseCallout {
               isVerified = true;
               userId = !email.isEmpty() ? email : sub;
               userEmail = userId;
-              String emailPrefix = (!email.isEmpty() && email.indexOf('@') != -1) ? email.substring(0, email.indexOf('@')) : "";
               Matcher saProjMatcher = SA_PROJECT_PATTERN.matcher(email);
               String saProject = saProjMatcher.find() ? saProjMatcher.group(1) : "";
               List<String> claimsList = new ArrayList<>();
               if (!email.isEmpty()) {
                 claimsList.add(email);
               }
-              if (!emailPrefix.isEmpty()) {
-                claimsList.add(emailPrefix);
-              }
               if (!saProject.isEmpty()) {
                 claimsList.add("project:" + saProject);
               }
               if (!sub.isEmpty() && !sub.equals(email)) {
-                claimsList.add(sub);
+                claimsList.add("sub:" + sub);
               }
-              claimsList.add(defaultAgentPersona);
+              if (!defaultAgentPersona.isEmpty()) {
+                claimsList.add(defaultAgentPersona);
+              }
               rawPersonaClaim = claimsList;
               team = !saProject.isEmpty()
                   ? ("project:" + saProject)
@@ -339,32 +388,63 @@ public final class AuthAndPersonaCallout extends BaseCallout {
         }
       }
     } else if ("idp_opaque".equals(tokenType)) {
-      long idpStatus = GlobMatcher.asLong(vars.get("idpOpaqueVerifyResponse.status.code"), 0L);
-      String idpContent = vars.getNonEmpty("idpOpaqueVerifyResponse.content");
+      long idpStatus =
+          GlobMatcher.asLong(
+              vars.firstNonEmptyKey("sc_idp_opaque_status", "idpOpaqueVerifyResponse.status.code"),
+              0L);
+      String idpContent =
+          vars.firstNonEmptyKey("private.sc_idp_opaque_content", "idpOpaqueVerifyResponse.content");
+      vars.remove("private.sc_idp_opaque_content");
+      vars.remove("sc_idp_opaque_status");
       if (idpStatus == 200L && idpContent != null) {
         Map<String, Object> idpData = StrictJson.parseObject(idpContent, true);
+        boolean activeOk = true;
+        if (idpData.containsKey("active")) {
+          Object actVal = idpData.get("active");
+          activeOk =
+              Boolean.TRUE.equals(actVal)
+                  || (actVal instanceof String && "true".equalsIgnoreCase(((String) actVal).trim()));
+        }
+        String expectedOpaqueAud = vars.getNonEmpty("propertyset.config.auth_idp_opaque_audience");
+        String requiredOpaqueScopes =
+            vars.getNonEmpty("propertyset.config.auth_idp_opaque_required_scopes");
+        Object opaqueAudObj =
+            idpData.get("aud") != null
+                ? idpData.get("aud")
+                : (idpData.get("client_id") != null ? idpData.get("client_id") : idpData.get("azp"));
+        Object opaqueScopeObj =
+            idpData.get("scope") != null ? idpData.get("scope") : idpData.get("scp");
+        boolean opaqueClaimsOk =
+            activeOk
+                && (expectedOpaqueAud == null
+                    || matchesExpectedAgentAudience(opaqueAudObj, expectedOpaqueAud))
+                && (requiredOpaqueScopes == null
+                    || matchesRequiredAgentScopes(opaqueScopeObj, requiredOpaqueScopes));
+
         String uClaim = vars.getOrDefault("propertyset.config.auth_idp_opaque_user_claim", "email");
         String pClaim = vars.getOrDefault("propertyset.config.auth_idp_opaque_persona_claim", "role");
         String tClaim = vars.getOrDefault("propertyset.config.auth_idp_opaque_team_claim", "department");
         String qClaim = vars.getOrDefault("propertyset.config.auth_idp_opaque_quota_override_claim", "ai_quota_override");
         String qExpClaim = vars.getOrDefault(
             "propertyset.config.auth_idp_opaque_quota_override_expires_at_claim", "ai_quota_override_expires_at");
+        boolean requireEmailVerified =
+            !"false".equalsIgnoreCase(vars.getString("propertyset.config.auth_idp_require_email_verified"));
+        String opaqueEmailVerifiedRaw = GlobMatcher.asString(idpData.get("email_verified"));
+        boolean opaqueEmailTrusted = isTrustedOidcEmail(opaqueEmailVerifiedRaw, requireEmailVerified);
+        String trustedOpaqueEmail = opaqueEmailTrusted ? GlobMatcher.asString(idpData.get("email")) : null;
+        String opaqueSub = GlobMatcher.asString(idpData.get("sub"));
 
-        userId = firstNonEmpty(
-            GlobMatcher.asString(idpData.get(uClaim)),
-            GlobMatcher.asString(idpData.get("email")),
-            GlobMatcher.asString(idpData.get("sub")),
-            "");
-        if (!userId.isEmpty()) {
+        userId = "email".equals(uClaim)
+            ? firstNonEmpty(trustedOpaqueEmail, opaqueSub, "")
+            : firstNonEmpty(
+                GlobMatcher.asString(idpData.get(uClaim)),
+                trustedOpaqueEmail,
+                opaqueSub,
+                "");
+        if (opaqueClaimsOk && !userId.isEmpty()) {
           isVerified = true;
-          userEmail = firstNonEmpty(GlobMatcher.asString(idpData.get("email")), userId);
+          userEmail = firstNonEmpty(trustedOpaqueEmail, userId);
           Object pVal = idpData.get(pClaim);
-          if (pVal == null) {
-            pVal = idpData.get("role");
-          }
-          if (pVal == null) {
-            pVal = idpData.get("groups");
-          }
           rawPersonaClaim = pVal != null ? pVal : "";
           team = firstNonEmpty(
               GlobMatcher.asString(idpData.get(tClaim)),
@@ -383,6 +463,16 @@ public final class AuthAndPersonaCallout extends BaseCallout {
               "");
           tokenTtlMs = vars.getOrDefault("propertyset.config.auth_idp_opaque_token_ttl_ms", "3600000");
           upstreamRemainingMs = computeMapRemainingMs(idpData);
+          if (upstreamRemainingMs == NO_UPSTREAM_EXPIRY) {
+            long maxNoExpTtl =
+                GlobMatcher.asLong(
+                    vars.getNonEmpty("propertyset.config.auth_idp_opaque_no_exp_max_ttl_ms"),
+                    60000L);
+            long configuredTtl = GlobMatcher.asLong(tokenTtlMs, 60000L);
+            if (configuredTtl <= 0L || configuredTtl > maxNoExpTtl) {
+              tokenTtlMs = String.valueOf(Math.max(1000L, maxNoExpTtl));
+            }
+          }
         }
       }
     } else if ("idp_jwt".equals(tokenType)) {
@@ -401,22 +491,23 @@ public final class AuthAndPersonaCallout extends BaseCallout {
           String jqExpClaim = vars.getOrDefault(
               "propertyset.config.auth_idp_jwt_quota_override_expires_at_claim", "ai_quota_override_expires_at");
 
-          String jwtEmailClaim = vars.getNonEmpty("jwt.VJ-VerifyIdpJwt.claim.email");
+          boolean requireEmailVerified =
+              !"false".equalsIgnoreCase(vars.getString("propertyset.config.auth_idp_require_email_verified"));
+          String jwtEmailVerifiedRaw = vars.getString("jwt.VJ-VerifyIdpJwt.claim.email_verified");
+          boolean jwtEmailTrusted = isTrustedOidcEmail(jwtEmailVerifiedRaw, requireEmailVerified);
+          String jwtEmailClaim =
+              jwtEmailTrusted ? vars.getNonEmpty("jwt.VJ-VerifyIdpJwt.claim.email") : null;
+          String jwtSubClaim = vars.getOrDefault("jwt.VJ-VerifyIdpJwt.claim.sub", "");
           userId = "email".equals(juClaim)
-              ? firstNonEmpty(jwtEmailClaim, vars.getOrDefault("jwt.VJ-VerifyIdpJwt.claim.sub", ""))
-              : vars.firstNonEmptyKeyOrDefault(
-                  "",
-                  "jwt.VJ-VerifyIdpJwt.claim." + juClaim,
-                  "jwt.VJ-VerifyIdpJwt.claim.email",
-                  "jwt.VJ-VerifyIdpJwt.claim.sub");
+              ? firstNonEmpty(jwtEmailClaim, jwtSubClaim)
+              : firstNonEmpty(
+                  vars.getNonEmpty("jwt.VJ-VerifyIdpJwt.claim." + juClaim),
+                  jwtEmailClaim,
+                  jwtSubClaim);
           if (!userId.isEmpty()) {
             isVerified = true;
             userEmail = firstNonEmpty(jwtEmailClaim, userId);
-            rawPersonaClaim = vars.firstNonEmptyKeyOrDefault(
-                "",
-                "jwt.VJ-VerifyIdpJwt.claim." + jpClaim,
-                !"role".equals(jpClaim) ? "jwt.VJ-VerifyIdpJwt.claim.role" : null,
-                !"groups".equals(jpClaim) ? "jwt.VJ-VerifyIdpJwt.claim.groups" : null);
+            rawPersonaClaim = vars.getOrDefault("jwt.VJ-VerifyIdpJwt.claim." + jpClaim, "");
             team = vars.getOrDefault("jwt.VJ-VerifyIdpJwt.claim." + jtClaim, "");
             quotaOverride = vars.getOrDefault("jwt.VJ-VerifyIdpJwt.claim." + jqClaim, "");
             quotaOverrideExpiresAt =
@@ -485,8 +576,10 @@ public final class AuthAndPersonaCallout extends BaseCallout {
 
       for (String claimVal : claimValues) {
         for (String pattern : matchCandidates) {
-          if (GlobMatcher.matchesGlob(claimVal, pattern)) {
-            int score = computeMatchScore(claimVal, pattern, defaultAgentPersona);
+          if (isNamespaceCompatible(claimVal, pattern, defaultAgentPersona, spiffeTrustDomainLower)
+              && GlobMatcher.matchesGlob(claimVal, pattern)) {
+            int score =
+                computeMatchScore(claimVal, pattern, defaultAgentPersona, spiffeTrustDomainLower);
             if (score > bestScore) {
               bestScore = score;
               matchedPersona = pName;
@@ -546,7 +639,7 @@ public final class AuthAndPersonaCallout extends BaseCallout {
       vars.set(
           "auth_model_armor_response_template",
           !modelArmorResponseTemplate.isEmpty() ? modelArmorResponseTemplate : "unset");
-      vars.set("auth_persona_client_id", personaClientId);
+      vars.set("private.auth_persona_client_id", personaClientId);
       vars.set("auth_token_ttl_ms", tokenTtlMs);
       vars.set("auth_ready_to_import", "true");
     } else {
@@ -600,9 +693,87 @@ public final class AuthAndPersonaCallout extends BaseCallout {
     return out;
   }
 
-  private static int computeMatchScore(String claim, String pattern, String defaultAgentPersona) {
+  private static boolean isTrustedOidcEmail(
+      String emailVerifiedRaw, boolean requireEmailVerified) {
+    if (emailVerifiedRaw != null && !emailVerifiedRaw.trim().isEmpty()) {
+      return "true".equalsIgnoreCase(emailVerifiedRaw.trim());
+    }
+    return !requireEmailVerified;
+  }
+
+  private static boolean isNamespaceCompatible(
+      String claim, String pattern, String defaultAgentPersona, String spiffeTrustDomainLower) {
+    if (claim == null || pattern == null || claim.isEmpty() || pattern.isEmpty()) {
+      return false;
+    }
+    boolean claimIsUri =
+        claim.startsWith("principal://")
+            || claim.startsWith("spiffe://")
+            || claim.startsWith("principalset://");
+    boolean patIsUri =
+        pattern.startsWith("principal://")
+            || pattern.startsWith("spiffe://")
+            || pattern.startsWith("principalset://");
+    if (claimIsUri || patIsUri) {
+      if (!claimIsUri || !patIsUri) {
+        return false;
+      }
+      String claimScheme = claim.substring(0, claim.indexOf("://") + 3);
+      String patScheme = pattern.substring(0, pattern.indexOf("://") + 3);
+      return claimScheme.equals(patScheme);
+    }
+
+    if (claim.startsWith("project:") || pattern.startsWith("project:")) {
+      return claim.startsWith("project:") && pattern.startsWith("project:");
+    }
+    if (claim.startsWith("sub:") || pattern.startsWith("sub:")) {
+      return claim.startsWith("sub:") && pattern.startsWith("sub:");
+    }
+    if (claim.startsWith("persona:") || pattern.startsWith("persona:")) {
+      return claim.startsWith("persona:") && pattern.startsWith("persona:");
+    }
+
+    boolean claimIsSa = claim.contains(".iam.gserviceaccount.com");
+    boolean patIsSa = pattern.contains(".iam.gserviceaccount.com");
+    if (claimIsSa || patIsSa) {
+      int cAt = claim.indexOf('@');
+      int pAt = pattern.indexOf('@');
+      if (cAt <= 0 || pAt <= 0 || claim.indexOf('@', cAt + 1) != -1 || pattern.indexOf('@', pAt + 1) != -1) {
+        return false;
+      }
+      return GlobMatcher.matchesGlob(claim.substring(0, cAt), pattern.substring(0, pAt))
+          && GlobMatcher.matchesGlob(claim.substring(cAt + 1), pattern.substring(pAt + 1));
+    }
+
+    boolean claimIsTrustDomain =
+        (spiffeTrustDomainLower != null
+                && !spiffeTrustDomainLower.isEmpty()
+                && claim.equals(spiffeTrustDomainLower))
+            || claim.endsWith(".system.id.goog")
+            || claim.endsWith(".id.goog");
+    if (claimIsTrustDomain) {
+      return pattern.contains(".id.goog")
+          || (spiffeTrustDomainLower != null
+              && !spiffeTrustDomainLower.isEmpty()
+              && pattern.equals(spiffeTrustDomainLower));
+    }
+
+    if (defaultAgentPersona != null
+        && !defaultAgentPersona.isEmpty()
+        && claim.equals(defaultAgentPersona.toLowerCase(Locale.ROOT))) {
+      return pattern.equals(claim);
+    }
+    return true;
+  }
+
+  private static int computeMatchScore(
+      String claim, String pattern, String defaultAgentPersona, String spiffeTrustDomainLower) {
     boolean isExact = (pattern.indexOf('*') == -1);
     int literalLen = pattern.replace("*", "").length();
+
+    if (literalLen == 0) {
+      return 1000;
+    }
 
     if (defaultAgentPersona != null
         && !defaultAgentPersona.isEmpty()
@@ -613,7 +784,7 @@ public final class AuthAndPersonaCallout extends BaseCallout {
     if (claim.startsWith("principal://")
         || claim.startsWith("spiffe://")
         || claim.startsWith("principalset://")) {
-      if (pattern.contains("reasoningengines/")) {
+      if (pattern.contains("reasoningengines/") || pattern.contains("/agents/")) {
         return 40000 + (isExact ? 500 : 0) + literalLen;
       }
       if (pattern.contains("/locations/")) {
@@ -625,11 +796,22 @@ public final class AuthAndPersonaCallout extends BaseCallout {
       return 10000 + (isExact ? 500 : 0) + literalLen;
     }
 
-    if (claim.contains(".iam.gserviceaccount.com") && pattern.indexOf('@') != -1) {
+    if ((spiffeTrustDomainLower != null
+            && !spiffeTrustDomainLower.isEmpty()
+            && claim.equals(spiffeTrustDomainLower))
+        || claim.endsWith(".system.id.goog")
+        || claim.endsWith(".id.goog")) {
+      return 10000 + (isExact ? 500 : 0) + literalLen;
+    }
+
+    if (claim.contains(".iam.gserviceaccount.com")) {
       if (isExact) {
         return 40500 + literalLen;
       }
       int atIdx = pattern.indexOf('@');
+      if (atIdx == -1) {
+        return 10000 + literalLen;
+      }
       String localLit = pattern.substring(0, atIdx).replace("*", "");
       String domainPart = pattern.substring(atIdx + 1);
       if (domainPart.toLowerCase(Locale.ROOT).endsWith(".iam.gserviceaccount.com")) {
@@ -650,6 +832,10 @@ public final class AuthAndPersonaCallout extends BaseCallout {
 
     if (claim.startsWith("project:") || pattern.startsWith("project:")) {
       return 20000 + (isExact ? 500 : 0) + literalLen;
+    }
+
+    if (claim.startsWith("persona:") || pattern.startsWith("persona:")) {
+      return 15000 + (isExact ? 500 : 0) + literalLen;
     }
 
     return (isExact ? 40500 : 30000) + literalLen;
@@ -683,13 +869,30 @@ public final class AuthAndPersonaCallout extends BaseCallout {
       vars.remove("saved_request_content_type");
     }
 
-    String resolvedClientId =
-        vars.firstNonEmptyKey("auth_persona_client_id", "auth_resolved_client_id");
-    if (resolvedClientId != null && !resolvedClientId.trim().isEmpty()) {
-      String cleanId = resolvedClientId.trim();
-      vars.set("client_id", cleanId);
-      vars.set("request.header.x-apikey", cleanId);
+    boolean apiKeyAlreadyVerified =
+        "false".equalsIgnoreCase(vars.getString("verifyapikey.VA-ApiKey.failed"));
+    boolean oauthVerified =
+        "false".equalsIgnoreCase(vars.getString("oauthV2.OA-ImportExternalToken.failed"))
+            || "false".equalsIgnoreCase(vars.getString("oauthV2.OA-VerifyAccessToken.failed"));
+    if (!apiKeyAlreadyVerified) {
+      if (oauthVerified) {
+        String resolvedClientId =
+            vars.firstNonEmptyKey(
+                "private.auth_persona_client_id",
+                "auth_persona_client_id",
+                "auth_resolved_client_id",
+                "client_id");
+        if (resolvedClientId != null && !resolvedClientId.trim().isEmpty()) {
+          String cleanId = resolvedClientId.trim();
+          vars.set("private.auth_candidate_apikey", cleanId);
+          vars.remove("request.header.x-apikey");
+        }
+      } else {
+        vars.remove("private.auth_candidate_apikey");
+      }
     }
+    vars.remove("request.header.Authorization");
+    vars.remove("request.header.authorization");
   }
 
   private static String resolveGatewayProjectId(VarCache vars) {
@@ -716,31 +919,42 @@ public final class AuthAndPersonaCallout extends BaseCallout {
     if (allowedTrustDomainsCsv == null || allowedTrustDomainsCsv.trim().isEmpty()) {
       return false;
     }
-    String lowerPrincipal = normalizedPrincipal.toLowerCase(Locale.ROOT);
-    String lowerDomain = trustDomain != null ? trustDomain.toLowerCase(Locale.ROOT) : "";
+    String lowerDomain = trustDomain != null ? trustDomain.trim().toLowerCase(Locale.ROOT) : "";
+    if (lowerDomain.isEmpty()
+        || lowerDomain.indexOf('/') != -1
+        || lowerDomain.indexOf('@') != -1
+        || lowerDomain.indexOf(':') != -1
+        || lowerDomain.indexOf('?') != -1
+        || lowerDomain.indexOf('#') != -1
+        || lowerDomain.contains("..")) {
+      return false;
+    }
     for (String rawPat : allowedTrustDomainsCsv.split(",")) {
       String pat = rawPat.trim().toLowerCase(Locale.ROOT);
       if (pat.isEmpty()) {
+        continue;
+      }
+      if (pat.startsWith("principal://")) {
+        pat = pat.substring("principal://".length());
+      } else if (pat.startsWith("spiffe://")) {
+        pat = pat.substring("spiffe://".length());
+      }
+      if (pat.isEmpty() || pat.indexOf('/') != -1) {
         continue;
       }
       if ("*".equals(pat)) {
         return true;
       }
       if (pat.indexOf('*') != -1) {
-        if (GlobMatcher.matchesGlob(lowerPrincipal, pat)
-            || (!lowerDomain.isEmpty() && GlobMatcher.matchesGlob(lowerDomain, pat))) {
+        if (GlobMatcher.matchesGlob(lowerDomain, pat)) {
           return true;
         }
       } else if (pat.startsWith(".")) {
-        if (hasSpiffeMatch ? lowerDomain.endsWith(pat) : lowerPrincipal.contains(pat)) {
+        if (lowerDomain.endsWith(pat) && lowerDomain.length() > pat.length()) {
           return true;
         }
-      } else {
-        if ((!lowerDomain.isEmpty() && lowerDomain.equals(pat))
-            || lowerPrincipal.equals("principal://" + pat)
-            || lowerPrincipal.startsWith("principal://" + pat + "/")) {
-          return true;
-        }
+      } else if (lowerDomain.equals(pat)) {
+        return true;
       }
     }
     return false;
@@ -794,11 +1008,64 @@ public final class AuthAndPersonaCallout extends BaseCallout {
     return false;
   }
 
+  private static List<String> extractStrictAudienceValues(
+      Object rawAudObj, boolean allowJsonArrayString) {
+    List<String> out = new ArrayList<>();
+    if (rawAudObj == null) {
+      return out;
+    }
+    if (rawAudObj instanceof List) {
+      for (Object item : (List<?>) rawAudObj) {
+        if (item instanceof String) {
+          String s = ((String) item).trim().toLowerCase(Locale.ROOT);
+          if (!s.isEmpty()) {
+            out.add(s);
+          }
+        }
+      }
+      return out;
+    }
+    if (!(rawAudObj instanceof String)) {
+      return out;
+    }
+    String str = ((String) rawAudObj).trim();
+    if (str.isEmpty()) {
+      return out;
+    }
+    if (allowJsonArrayString && str.startsWith("[") && str.endsWith("]")) {
+      try {
+        Object parsed = StrictJson.parse(str, false);
+        if (parsed instanceof List) {
+          List<?> parsedList = (List<?>) parsed;
+          boolean allStrings = true;
+          List<String> arrOut = new ArrayList<>(parsedList.size());
+          for (Object item : parsedList) {
+            if (!(item instanceof String)) {
+              allStrings = false;
+              break;
+            }
+            String s = ((String) item).trim().toLowerCase(Locale.ROOT);
+            if (!s.isEmpty()) {
+              arrOut.add(s);
+            }
+          }
+          if (allStrings) {
+            return arrOut;
+          }
+        }
+      } catch (Exception ignored) {
+        // Malformed array-like string remains a single literal scalar audience (no comma split)
+      }
+    }
+    out.add(str.toLowerCase(Locale.ROOT));
+    return out;
+  }
+
   private static boolean matchesExpectedAgentAudience(Object rawAudObj, String expectedAudienceCsv) {
     if (expectedAudienceCsv == null || expectedAudienceCsv.trim().isEmpty()) {
       return true;
     }
-    List<String> tokenAudiences = normalizeClaimValues(rawAudObj);
+    List<String> tokenAudiences = extractStrictAudienceValues(rawAudObj, false);
     if (tokenAudiences.isEmpty()) {
       return false;
     }
@@ -906,7 +1173,7 @@ public final class AuthAndPersonaCallout extends BaseCallout {
     if (rawAud == null || rawAud.trim().isEmpty()) {
       return false;
     }
-    List<String> tokenAudiences = normalizeClaimValues(rawAud);
+    List<String> tokenAudiences = extractStrictAudienceValues(rawAud, true);
     if (tokenAudiences.isEmpty()) {
       return false;
     }
@@ -992,6 +1259,15 @@ public final class AuthAndPersonaCallout extends BaseCallout {
       }
       if (val instanceof java.math.BigDecimal) {
         java.math.BigDecimal bd = (java.math.BigDecimal) val;
+        if (bd.signum() == 0) {
+          return 0L;
+        }
+        if (bd.scale() > 0 && bd.precision() <= bd.scale()) {
+          return bd.signum() < 0 ? -1L : 0L;
+        }
+        if (Math.abs((long) bd.scale()) > StrictJson.MAX_DECIMAL_SCALE) {
+          return NO_UPSTREAM_EXPIRY;
+        }
         if (bd.compareTo(MIN_SIGNED_LONG_BD) < 0 || bd.compareTo(MAX_SIGNED_LONG_BD) > 0) {
           return NO_UPSTREAM_EXPIRY;
         }

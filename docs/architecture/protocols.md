@@ -12,6 +12,7 @@ Any client endpoint can call any configured model provider—across **Gemini Ent
 | :--- | :---: | :---: | :---: |
 | **`POST /v1/messages`**<br>*(Claude Code, Claude Desktop, Anthropic SDK)* | Automatic translation | Native format | Automatic translation |
 | **`POST /v1/chat/completions`**<br>*(Antigravity, GitHub Copilot, Cursor, OpenAI SDK)* | Automatic translation | Automatic translation | Native format |
+| **`POST /v1/responses`** *(opt-in Phase 1)*<br>*(OpenAI Codex CLI, OpenAI Responses SDK)* | HTTP `400` *(Phase 2 planned)* | HTTP `400` *(Phase 2 planned)* | Native pass-through *(Direct OpenAI, Foundry, Vertex OpenMaaS, native BYO)* |
 | **`POST /v1/embeddings`**<br>*(OpenAI Embeddings SDK)* | Automatic translation | N/A | Native format |
 | **`POST /ai-gateway`**<br>*(Agent Platform / Google GenAI SDK)* | Native format | Native format | Use `/v1/chat/completions` |
 | **`GET /v1/models`**<br>*(Model Discovery)* | Dynamic catalog | Dynamic catalog | Dynamic catalog |
@@ -37,6 +38,14 @@ Click a tab below to see how each client protocol is supported:
 
     * **Streaming SSE Normalization:** Translates backend stream deltas (including content, reasoning tokens, and tool call arguments) into standard OpenAI `chat.completion.chunk` SSE events (`data: {...}\n\n` followed by `data: [DONE]\n\n`).
     * **GPT-6 Reasoning Normalization & Cross-Provider Mapping:** Automatically normalizes OpenAI GPT-6 series (`gpt-6.2-sol`, `gpt-6-luna`, `gpt-6-nano`) reasoning requests (`max_completion_tokens`, `reasoning_effort` including `minimal`, `low`, `medium`, `high`, and `"xhigh"`), and maps `reasoning_effort` and parallel `tool_calls` across Gemini 4 (`thinkingConfig.thinkingLevel`) and Claude 5.5 / Fable 5.2 (`thinking: {"type": "adaptive"}` + `output_config.effort`, mapping `"xhigh"` to `"max"`).
+
+=== "OpenAI Responses (`POST /v1/responses`, Opt-In)"
+
+    Designed for **OpenAI Codex CLI** (`wire_api = "responses"`, `supports_websockets = false`) and the **OpenAI Responses SDK**. Disabled by default (`endpoints.openai_responses.enabled: false`) in Phase 1; when enabled, operates as a stateless native pass-through gateway to backends that natively implement the Responses wire protocol (**Direct OpenAI**, **Microsoft Foundry** `/openai/v1/responses`, **Vertex AI OpenMaaS** `/endpoints/openapi/responses`, and self-hosted vLLM/Ollama servers with `supports_responses: true`).
+
+    * **Fail-Closed Enterprise Defaults:** Rejects `background: true` (`400`), rejects explicit `store: true` (`400`) and injects `store: false` when omitted (`features.responses.allow_upstream_store: false`), blocks provider-hosted tools (`web_search_preview`, `code_interpreter`, `file_search`, `image_generation`, `mcp`, `computer_use_preview`) unless `features.responses.allow_hosted_tools: true`, rejects WebSocket upgrades (`400`, `websocket_not_supported`), and rejects stateful CRUD / auxiliary sub-paths such as `/v1/responses/compact` (`404`, `unsupported_responses_subpath`).
+    * **Zero-Copy Streaming & Model Armor:** Streams native Responses SSE frames untouched from byte 0 (supporting `> 64 KiB` terminal `response.completed` frames without truncation), scans newest `input[]` turns ahead of `instructions` within Model Armor's 32,768-character budget, and captures exact token and USD billing (including cached and reasoning tokens) into the same 18 `dc_*` DataCollectors.
+    * **Non-Native Backends (`400`):** Routing a non-native model (such as Vertex Gemini, Vertex Claude, legacy Azure `/openai/deployments/{dep}/chat/completions`, or an embedding model) to `/v1/responses` fails fast with a structured HTTP `400` OpenAI error (`unsupported_model_for_responses` or `embedding_model_not_supported`). Cross-provider Responses translation is planned for Phase 2.
 
 === "Vector Embeddings (`POST /v1/embeddings`)"
 
