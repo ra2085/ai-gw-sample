@@ -34,7 +34,7 @@ limitations under the License.
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <maven.compiler.release>11</maven.compiler.release>
-    <jackson.core.version>2.17.0</jackson.core.version>
+    <jackson.core.version>2.23.1</jackson.core.version>
     <junit.jupiter.version>5.13.1</junit.jupiter.version>
   </properties>
 
