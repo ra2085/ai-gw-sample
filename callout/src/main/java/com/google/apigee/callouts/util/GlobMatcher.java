@@ -255,6 +255,7 @@ public final class GlobMatcher {
       return false;
     }
     return m.startsWith("gpt-")
+        || m.startsWith("codex-")
         || m.startsWith("o1")
         || m.startsWith("o3")
         || m.startsWith("o4")

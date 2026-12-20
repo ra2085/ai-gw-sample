@@ -97,7 +97,12 @@ public final class ResponseTranscoderAndCostCallout extends BaseCallout {
       Map<String, Object> errInner = new LinkedHashMap<>();
       errInner.put("type", "api_error");
       errInner.put("message", "Invalid or malformed upstream model response.");
-      errInner.put("code", 502L);
+      if (OpenAiResponsesSupport.isResponsesFormat(vars)) {
+        errInner.put("param", null);
+        errInner.put("code", "upstream_invalid_response");
+      } else {
+        errInner.put("code", 502L);
+      }
       errOuter.put("error", errInner);
       vars.set("auth_error_payload", StrictJson.stringify(errOuter));
       return ExecutionResult.ABORT;
@@ -1784,6 +1789,11 @@ public final class ResponseTranscoderAndCostCallout extends BaseCallout {
     }
 
     String reqFormat = vars.getOrDefault("request_format", "claude").toLowerCase(Locale.ROOT);
+    if ("openai_responses".equals(reqFormat)
+        && !"true".equals(vars.getString("response_tokens_extracted"))) {
+      OpenAiResponsesSupport.extractNativeResponsesUsageAndArmorText(
+          vars.getNonEmpty("response.content"), vars);
+    }
     long rawPromptTokens = GlobMatcher.asNonNegativeLong(vars.get("prompt_tokens"), 0L);
     long rawCompletionTokens = GlobMatcher.asNonNegativeLong(vars.get("completion_tokens"), 0L);
     boolean partialAlreadyExtracted = "true".equals(vars.getString("response_partial_extracted"));
@@ -1924,7 +1934,7 @@ public final class ResponseTranscoderAndCostCallout extends BaseCallout {
               Math.max(0L, rawPromptTokens - cacheReadTokens), toolUsePromptTokens);
       promptTokens = GlobMatcher.saturatingAdd(rawPromptTokens, toolUsePromptTokens);
       completionTokens = GlobMatcher.saturatingAdd(rawCompletionTokens, thinkingTokens);
-    } else if ("openai".equals(reqFormat)) {
+    } else if ("openai".equals(reqFormat) || "openai_responses".equals(reqFormat)) {
       String cachedPromptVar =
           vars.firstNonEmptyKey("cached_prompt_tokens", "cache_read_input_tokens");
       cacheReadTokens = GlobMatcher.asNonNegativeLong(cachedPromptVar, 0L);

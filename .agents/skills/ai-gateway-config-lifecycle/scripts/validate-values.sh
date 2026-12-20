@@ -205,8 +205,9 @@ if models is not None:
             check_gcp_project_id(f"models['{mname}'].project_id", m.get("project_id"))
 
             custom_url = str(m.get("custom_url") or "").strip()
+            responses_url = str(m.get("responses_url") or "").strip()
             region = str(m.get("region") or "").strip()
-            if region and not custom_url and (not tgt or tgt in AGENT_PLATFORM_TARGETS):
+            if region and not custom_url and not responses_url and (not tgt or tgt in AGENT_PLATFORM_TARGETS):
                 if not GCP_AGENT_PLATFORM_REGION_RE.match(region):
                     errors.append(
                         f"models['{mname}'].region={region!r} is invalid for Agent Platform target '{tgt or 'gemini'}' (expected 'global', 'us', 'eu', or a GCP region like 'us-central1')."
@@ -218,6 +219,22 @@ if models is not None:
                 if tgt in {"gemini", "gemini-openai-compat", "gemini-native-target"} and "googleapis.com" not in custom_url:
                     errors.append(
                         f"models['{mname}'] sets non-Google custom_url '{custom_url}' with IAM target '{tgt}'. Use target: 'openai-custom' or 'claude'."
+                    )
+
+            if responses_url:
+                if not responses_url.startswith("https://"):
+                    errors.append(
+                        f"models['{mname}'].responses_url must use https:// ('{responses_url}')."
+                    )
+                if tgt in {"gemini", "gemini-openai-compat", "gemini-native-target"} and "googleapis.com" not in responses_url:
+                    errors.append(
+                        f"models['{mname}'] sets non-Google responses_url '{responses_url}' with IAM target '{tgt}'. Use target: 'openai-custom'."
+                    )
+
+            if "supports_responses" in m and m["supports_responses"] is not None:
+                if not isinstance(m["supports_responses"], bool):
+                    errors.append(
+                        f"models['{mname}'].supports_responses={m['supports_responses']!r} must be a strict YAML boolean (true or false)."
                     )
 
             auth_cfg = m.get("auth")
@@ -282,6 +299,37 @@ if isinstance(features, dict):
             for idx, rcfg in enumerate(id_rules):
                 if isinstance(rcfg, dict):
                     check_gcp_project_id(f"features.model_armor.identity_rules[{idx}].project_id", rcfg.get("project_id"))
+
+    responses_feat = features.get("responses")
+    if responses_feat is not None:
+        if not isinstance(responses_feat, dict):
+            errors.append("features.responses must be a mapping.")
+        else:
+            for rbool_key in ("allow_hosted_tools", "allow_upstream_store"):
+                if rbool_key in responses_feat and responses_feat[rbool_key] is not None:
+                    if not isinstance(responses_feat[rbool_key], bool):
+                        errors.append(
+                            f"features.responses.{rbool_key}={responses_feat[rbool_key]!r} must be a strict YAML boolean (true or false)."
+                        )
+
+endpoints_cfg = data.get("endpoints")
+if isinstance(endpoints_cfg, dict) and "openai_responses" in endpoints_cfg and endpoints_cfg["openai_responses"] is not None:
+    rsp_ep = endpoints_cfg["openai_responses"]
+    if not isinstance(rsp_ep, dict):
+        errors.append("endpoints.openai_responses must be a mapping.")
+    else:
+        if "enabled" in rsp_ep and rsp_ep["enabled"] is not None and not isinstance(rsp_ep["enabled"], bool):
+            errors.append(
+                f"endpoints.openai_responses.enabled={rsp_ep['enabled']!r} must be a strict YAML boolean (true or false)."
+            )
+        if "name" in rsp_ep and rsp_ep["name"] is not None:
+            if not isinstance(rsp_ep["name"], str) or not rsp_ep["name"].strip():
+                errors.append("endpoints.openai_responses.name must be a non-empty string.")
+        if "base_path" in rsp_ep and rsp_ep["base_path"] is not None:
+            if not isinstance(rsp_ep["base_path"], str) or not rsp_ep["base_path"].strip().startswith("/"):
+                errors.append(
+                    f"endpoints.openai_responses.base_path={rsp_ep['base_path']!r} must be a path starting with '/'."
+                )
 
 auth = data.get("auth") if isinstance(data.get("auth"), dict) else (features.get("auth") if isinstance(features, dict) else {})
 if isinstance(auth, dict):

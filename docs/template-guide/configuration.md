@@ -103,6 +103,9 @@ features:
     dedicated_sse_targets: false                      # Opt-in (Apigee Known Issue #449012244): split TargetEndpoints into non-SSE + *-sse targets
   security:
     sanitize_upstream_errors: false                   # Opt-in: scrubs GCP project IDs/SA emails/URLs from unrecovered upstream 4xx/5xx errors
+  responses:
+    allow_hosted_tools: false                         # Fail-closed: blocks hosted tools (web_search_preview, code_interpreter, file_search, image_generation, mcp, computer_use_preview) on /v1/responses
+    allow_upstream_store: false                       # Fail-closed: rejects explicit store: true (400) and injects store: false when omitted on /v1/responses
 
   # 7. Authentication & AI Product Persona Mapping
   auth:
@@ -228,7 +231,7 @@ features:
 
 ## 3. Supported Ingress Endpoints (`endpoints`)
 
-All 5 client endpoints are enabled by default:
+The 5 core client endpoints are enabled by default, and `openai_responses` is opt-in (`enabled: false` by default in Phase 1):
 
 ```yaml
 endpoints:
@@ -244,6 +247,10 @@ endpoints:
     enabled: true
     name: "openai-compat"
     base_path: "/v1/chat/completions"                 # OpenAI Chat Completions API (Antigravity, Copilot, OpenAI SDK)
+  openai_responses:
+    enabled: false                                    # Opt-in in Phase 1: stateless native pass-through for OpenAI Responses API & Codex CLI
+    name: "openai-responses"
+    base_path: "/v1/responses"
   openai_embeddings:
     enabled: true
     name: "openai-embeddings"
@@ -253,6 +260,9 @@ endpoints:
     name: "claude-models"
     base_path: "/v1/models"                           # Dynamic Models Catalog Discovery
 ```
+
+> [!NOTE]
+> **API Product Path Allowlist:** If your Apigee API Products use explicit resource path allowlists (instead of `/`), add `/v1/responses` (or your custom `endpoints.openai_responses.base_path`) to each authorized API Product when enabling `endpoints.openai_responses.enabled: true`. Enabling `openai_responses` adds a 6th `ProxyEndpoint` against your Apigee org's `basePathsPerOrgQuota`.
 
 ---
 
@@ -304,6 +314,8 @@ models:
     target: "openai-custom"
     format: "openai"
     custom_url: "https://api.openai.com/v1/chat/completions" # Full URL for OpenAI, Claude Platform (api.anthropic.com), Microsoft Foundry, or vLLM
+    responses_url: "https://api.openai.com/v1/responses"     # Optional: explicit native /v1/responses upstream URL (Direct OpenAI, Foundry /openai/v1/responses, or custom proxy)
+    supports_responses: true                          # Optional strict boolean (true/false): opt in BYO or Vertex OpenMaaS models, or explicitly disable /v1/responses on a model
     upstream_model: "gpt-6.2-sol"                     # Optional: backend model ID if different from catalog `name`
     anthropic_version: ""                             # Optional (Claude Platform): sets anthropic-version header (default: 2023-06-01)
     anthropic_beta: ""                                # Optional (Claude Platform): injects anthropic-beta HTTP header for opt-in beta features

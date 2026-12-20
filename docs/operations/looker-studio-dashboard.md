@@ -194,7 +194,7 @@ When you click **Connect** in Step 1, Looker Studio opens the **Data Source Fiel
 | Field Name to Enter | Formula to Paste |
 | :--- | :--- |
 | **`Workload Type`** | `CASE WHEN REGEXP_CONTAINS(LOWER(dc_identity_user_id), "principal://|spiffe://|\\.system\\.id\\.goog") THEN "Google Cloud Agent (Agent Platform Identity)" WHEN ENDS_WITH(LOWER(dc_identity_user_id), ".iam.gserviceaccount.com") OR REGEXP_CONTAINS(LOWER(dc_identity_persona), "agent") THEN "Google Cloud Agent (Service Account)" ELSE "Human Developer" END` |
-| **`Model Provider`** | `CASE WHEN REGEXP_CONTAINS(LOWER(dc_model), "gemini") THEN "Agent Platform (Google Gemini)" WHEN REGEXP_CONTAINS(LOWER(dc_model), "claude") THEN "Anthropic (Agent Platform / Claude Platform)" WHEN REGEXP_CONTAINS(LOWER(dc_model), "foundry|azure") THEN "Microsoft Foundry" WHEN REGEXP_CONTAINS(LOWER(dc_model), "gpt|text-embedding-3") THEN "OpenAI" WHEN REGEXP_CONTAINS(LOWER(dc_model), "maas|llama|deepseek|mistral") THEN "Agent Platform MaaS" ELSE "Custom / Self-Hosted" END` |
+| **`Model Provider`** | `CASE WHEN REGEXP_CONTAINS(LOWER(dc_model), "gemini") THEN "Agent Platform (Google Gemini)" WHEN REGEXP_CONTAINS(LOWER(dc_model), "claude") THEN "Anthropic (Agent Platform / Claude Platform)" WHEN REGEXP_CONTAINS(LOWER(dc_model), "foundry|azure") THEN "Microsoft Foundry" WHEN REGEXP_CONTAINS(LOWER(dc_model), "gpt|text-embedding-3|(^|[/-])(o1|o3|o4|codex)([-/._]|$)") THEN "OpenAI" WHEN REGEXP_CONTAINS(LOWER(dc_model), "maas|llama|deepseek|mistral") THEN "Agent Platform MaaS" ELSE "Custom / Self-Hosted" END` |
 | **`Routing Strategy`** | `CASE WHEN REGEXP_CONTAINS(LOWER(dc_requested_model), "auto") THEN "Auto-Routed (Smart Router / Judge)" ELSE "Direct Model Request" END` |
 | **`Cost Tier`** | `CASE WHEN REGEXP_CONTAINS(LOWER(dc_model), "flash-lite|haiku|nano") THEN "Tier Low (Gemini 3.5 Flash-Lite / Haiku 5.5)" WHEN REGEXP_CONTAINS(LOWER(dc_model), "hydrogen|luna") THEN "Tier Medium (Gemini 4 Hydrogen)" WHEN REGEXP_CONTAINS(LOWER(dc_model), "argon|carbon|sonnet|gpt-6\\.2") THEN "Tier High (Gemini 4 Argon / Sonnet 5.5 / GPT-6.2 Sol)" WHEN REGEXP_CONTAINS(LOWER(dc_model), "opus|fable") THEN "Tier Max (Claude Opus 5.5 / Fable 5.2)" ELSE "Other / Custom" END` |
 | **`Enforcement Status`** | `CASE WHEN response_status_code = 200 THEN "Allowed (200 OK)" WHEN response_status_code = 429 THEN "Throttled: Quota / Rate Limit (429)" WHEN response_status_code = 403 THEN "Blocked: Model Armor / Forbidden (403)" WHEN response_status_code = 401 THEN "Rejected: Unauthorized (401)" WHEN response_status_code = 400 THEN "Client Validation Error (400)" ELSE "Other / Provider Error" END` |
@@ -442,3 +442,15 @@ curl -s -X POST "https://apigee.googleapis.com/v1/organizations/$PROJECT_ID/repo
     "filter": "(apiproxy eq '\''ai-gateway'\'')"
   }'
 ```
+
+---
+
+### Detecting Mid-Stream Client Disconnects on `/v1/responses`
+
+OpenAI's native `POST /v1/responses` SSE protocol emits `usage: null` until the terminal `response.completed` event arrives. If a streaming client disconnects mid-stream before `response.completed`, Apigee records HTTP `200` with `dc_total_token_count = 0`. Monitor this pattern in Looker Studio or Apigee Custom Reports using:
+
+```sql
+response_status_code = 200 AND dc_total_token_count = 0
+```
+
+Pair this monitor with `features.rate_limits.concurrency.enabled: true` (`Q-ConcurrencyLimit`) and `features.rate_limits.burst.enabled: true` (`SA-BurstRateLimit`) to bound repeated mid-stream disconnect abuse.

@@ -241,6 +241,10 @@ case "$COMMAND" in
         "$SCRIPT_DIR/probes/test_openai_compat.sh" "$@"
         ;;
 
+    openai-responses)
+        "$SCRIPT_DIR/probes/test_openai_responses.sh" "$@"
+        ;;
+
     judge)
         "$SCRIPT_DIR/probes/test_judge.sh" "$@"
         ;;

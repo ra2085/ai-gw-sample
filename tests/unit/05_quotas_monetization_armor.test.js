@@ -1212,6 +1212,230 @@ suite('Quotas, Granular Token/Cost Telemetry, Virtual USD Wallets & Model Armor 
         assertEqual(gemToOaiChain['usage_total_tokens'], '120');
         assertEqual(gemToOaiChain['tx_completion_cost_usd'], '0.000250');
     });
+
+    test('QUOTA-COST-13: Native POST /v1/responses single-pass QUOTA-COST-12 billing, non-SSE 200 guard, streaming tail usage, strict_stream_sync & Model Armor isolation', () => {
+        const fixture = JSON.parse(
+            fs.readFileSync(path.join(__dirname, 'fixtures/openai_responses_parity.json'), 'utf8')
+        );
+
+        // 1. Unary Direct OpenAI inclusive input_tokens + reasoning_tokens (no subtraction, canonical model preserved)
+        const uInc = fixture.unary_inclusive_usage;
+        const unaryVars = {
+            'request_format': 'openai_responses',
+            'model': uInc.catalog_model,
+            'response.status.code': 200,
+            'response.header.Content-Type': 'application/json',
+            'response.content': JSON.stringify(uInc.response_body),
+            'propertyset.monetization_rates.gpt-5.3-codex.input_rate_per_m': '2.00',
+            'propertyset.monetization_rates.gpt-5.3-codex.output_rate_per_m': '10.00',
+            'propertyset.monetization_rates.gpt-5.3-codex.cache_read_rate_per_m': '0.20'
+        };
+        assertEqual(runScript('calculate_tokens_non_streaming.js', unaryVars), 'CONTINUE');
+        assertEqual(runScript('calculate_monetization_cost.js', unaryVars), 'CONTINUE');
+        assertEqual(unaryVars['model'], uInc.catalog_model, 'Canonical catalog model must not be overwritten by dated upstream snapshot');
+        assertEqual(unaryVars['prompt_tokens'], String(uInc.expected_billing.prompt_tokens));
+        assertEqual(unaryVars['uncached_prompt_tokens'], String(uInc.expected_billing.uncached_prompt_tokens));
+        assertEqual(unaryVars['cache_read_tokens'], String(uInc.expected_billing.cache_read_tokens));
+        assertEqual(unaryVars['thinking_tokens'], String(uInc.expected_billing.thinking_tokens));
+        assertEqual(unaryVars['completion_tokens'], String(uInc.expected_billing.completion_tokens));
+        assertEqual(unaryVars['usage_total_tokens'], String(uInc.expected_billing.usage_total_tokens));
+        // 600*2/1M + 400*0.2/1M + 500*10/1M = 0.0012 + 0.00008 + 0.005 = 0.006280
+        assertEqual(unaryVars['tx_cost_usd'], '0.006280');
+        for (const sub of uInc.expected_armor_substrings) {
+            assert(unaryVars['response_partial'].includes(sub), `Unary output[] Model Armor scan missing "${sub}"`);
+        }
+
+        // 2. Unary Vertex AI OpenMaaS exclusive reasoning_tokens + non-SSE 200 on stream=true
+        const uVtx = fixture.unary_vertex_exclusive_reasoning;
+        const vtxNonSseStreamVars = {
+            'request_format': 'openai_responses',
+            'stream': true,
+            'model': uVtx.catalog_model,
+            'response.status.code': 200,
+            'response.header.Content-Type': 'application/json',
+            'response.content': JSON.stringify(uVtx.response_body),
+            'propertyset.monetization_rates.gpt-oss-120b-maas.input_rate_per_m': '1.00',
+            'propertyset.monetization_rates.gpt-oss-120b-maas.output_rate_per_m': '4.00',
+            'propertyset.monetization_rates.gpt-oss-120b-maas.cache_read_rate_per_m': '0.10'
+        };
+        assertEqual(runScript('calculate_tokens_non_streaming.js', vtxNonSseStreamVars), 'CONTINUE');
+        assertEqual(runScript('calculate_monetization_cost.js', vtxNonSseStreamVars), 'CONTINUE');
+        assertEqual(vtxNonSseStreamVars['completion_tokens'], String(uVtx.expected_billing.completion_tokens));
+        assertEqual(vtxNonSseStreamVars['usage_total_tokens'], String(uVtx.expected_billing.usage_total_tokens));
+        assertEqual(vtxNonSseStreamVars['tx_completion_cost_usd'], '0.002000');
+
+        // 3. Streaming delta sequence: split <=4 KiB carry, output_item.done deduplication, strict_stream_sync flush on output_item.done
+        const seq = fixture.streaming_delta_sequence;
+        const strictVars = {
+            'request_format': 'openai_responses',
+            'upstream_protocol': 'responses_native',
+            'route_target': 'openai-custom',
+            'model': 'gpt-5.3-codex',
+            'propertyset.config.model_armor_strict_stream_sync': 'true',
+            'propertyset.config.model_armor_response_template': 'ai-gw-template',
+            'propertyset.monetization_rates.gpt-5.3-codex.input_rate_per_m': '2.00',
+            'propertyset.monetization_rates.gpt-5.3-codex.output_rate_per_m': '10.00',
+            'propertyset.monetization_rates.gpt-5.3-codex.cache_read_rate_per_m': '0.20'
+        };
+        // Chunk 1: response.created passes immediately without stalling TTFB
+        strictVars['response.event.current.count'] = 1;
+        strictVars['response.event.current.content'] = seq.events[0];
+        runScript('combine_resp.js', strictVars);
+        assertEqual(strictVars['response.event.current.content'], seq.events[0], 'response.created must forward immediately under strict_stream_sync');
+
+        // Chunk 2 & 3: split delta frame across TCP boundary -> held under strict_stream_sync
+        const splitDelta = seq.events[2];
+        const half = Math.floor(splitDelta.length / 2);
+        strictVars['response.event.current.count'] = 2;
+        strictVars['response.event.current.content'] = splitDelta.substring(0, half);
+        runScript('combine_resp.js', strictVars);
+        strictVars['response.event.current.count'] = 3;
+        strictVars['response.event.current.content'] = splitDelta.substring(half);
+        runScript('combine_resp.js', strictVars);
+        assertEqual(strictVars['response.event.current.content'], '', 'Delta frame must be held under strict_stream_sync until batch/done flush');
+
+        // Chunk 4: second delta
+        strictVars['response.event.current.count'] = 4;
+        strictVars['response.event.current.content'] = seq.events[3];
+        runScript('combine_resp.js', strictVars);
+        assertEqual(strictVars['response.event.current.content'], '');
+
+        // Chunk 5: output_item.done -> flushes held_sse_frames and deduplicates msg_1 text (not counted twice!)
+        strictVars['response.event.current.count'] = 5;
+        strictVars['response.event.current.content'] = seq.events[4];
+        runScript('combine_resp.js', strictVars);
+        assertEqual(strictVars['buff_ready'], 'true');
+        assertEqual(strictVars['response_partial'], 'Hello Codex!', 'output_item.done must deduplicate already-scanned delta text');
+        assert(strictVars['response.event.current.content'].includes('Hello '), 'output_item.done must release held_sse_frames');
+        assertEqual(strictVars['stream_out_chars'], String('Hello Codex!'.length));
+
+        // Chunk 6: response.completed -> bills exact usage
+        strictVars['response.event.current.count'] = 6;
+        strictVars['response.event.current.content'] = seq.events[5];
+        runScript('combine_resp.js', strictVars);
+        assertEqual(strictVars['prompt_tokens'], String(seq.expected_billing.prompt_tokens));
+        assertEqual(strictVars['uncached_prompt_tokens'], String(seq.expected_billing.uncached_prompt_tokens));
+        assertEqual(strictVars['cache_read_tokens'], String(seq.expected_billing.cache_read_tokens));
+        assertEqual(strictVars['thinking_tokens'], String(seq.expected_billing.thinking_tokens));
+        assertEqual(strictVars['completion_tokens'], String(seq.expected_billing.completion_tokens));
+        assertEqual(strictVars['usage_total_tokens'], String(seq.expected_billing.usage_total_tokens));
+
+        // 4. Strict sync flushes held frames on entering >64 KiB oversized passthrough
+        const strictOvVars = {
+            'request_format': 'openai_responses',
+            'upstream_protocol': 'responses_native',
+            'route_target': 'openai-custom',
+            'model': 'gpt-5.3-codex',
+            'propertyset.config.model_armor_strict_stream_sync': 'true',
+            'propertyset.config.model_armor_response_template': 'ai-gw-template',
+            'response.event.current.count': 1,
+            'response.event.current.content': seq.events[2]
+        };
+        runScript('combine_resp.js', strictOvVars);
+        assertEqual(strictOvVars['response.event.current.content'], '');
+        const ovStart = 'event: response.completed\ndata: {"type":"response.completed","response":{"output":[{"text":"' + 'z'.repeat(5000);
+        strictOvVars['response.event.current.count'] = 2;
+        strictOvVars['response.event.current.content'] = ovStart;
+        runScript('combine_resp.js', strictOvVars);
+        assert(strictOvVars['response.event.current.content'].startsWith(seq.events[2]), 'Entering oversized mode must flush held_sse_frames once');
+        assert(strictOvVars['response.event.current.content'].endsWith(ovStart));
+        assertEqual(strictOvVars['held_sse_frames'], undefined);
+
+        // 5. Tail-first input[] + 50/50 head+tail remaining-budget instructions Model Armor scan (fixture)
+        const insFix = fixture.instructions_armor_payload;
+        const padHead = 'H'.repeat(insFix.early_bypass_offset);
+        const padMid = 'M'.repeat(insFix.instructions_length - insFix.early_bypass_offset - insFix.early_bypass_marker.length - insFix.tail_bypass_marker.length);
+        const hugeInstructions = padHead + insFix.early_bypass_marker + padMid + insFix.tail_bypass_marker;
+        const armorBudgetVars = {
+            'proxy.name': 'openai-responses',
+            'request.header.Content-Type': 'application/json',
+            'propertyset.config.model_armor_enabled': 'true',
+            'request.content': JSON.stringify({
+                model: 'gpt-5.3-codex',
+                instructions: hugeInstructions,
+                input: insFix.short_user_input
+            })
+        };
+        assertEqual(runScript('extract_vars_openai.js', armorBudgetVars), 'CONTINUE');
+        assert(armorBudgetVars['extracted_prompt'].startsWith(insFix.short_user_input));
+        assert(armorBudgetVars['extracted_prompt'].includes(insFix.early_bypass_marker), 'Must capture instructions injection past char 4,096 when input[] is short');
+        assert(armorBudgetVars['extracted_prompt'].includes(insFix.tail_bypass_marker), 'Must capture instructions tail via 50/50 head+tail split');
+
+        // 6. Model Armor 403 schema isolation: strict OpenAI JSON on openai_responses vs legacy JSON preserved on openai-compat
+        const respArmor403 = {
+            'request_format': 'openai_responses',
+            'SanitizeUserPrompt.SUP-SanitizeUserPrompt.filterMatchState': 'MATCH_FOUND',
+            'model_armor_request_template': 'strict-tpl'
+        };
+        assertEqual(runScript('inject_deidentified_finding.js', respArmor403), 'CONTINUE');
+        const resp403Obj = JSON.parse(respArmor403['error.content']);
+        assertEqual(resp403Obj.type, undefined, 'openai_responses Model Armor 403 must omit outer type');
+        assertEqual(resp403Obj.modelArmorPhase, undefined, 'openai_responses Model Armor 403 must omit non-OpenAI top-level fields');
+        assertEqual(resp403Obj.error.code, 'content_policy_violation');
+        assertEqual(respArmor403['response.header.X-Gateway-Model-Armor-Phase'], 'request');
+
+        const legacyArmor403 = {
+            'request_format': 'openai',
+            'SanitizeUserPrompt.SUP-SanitizeUserPrompt.filterMatchState': 'MATCH_FOUND',
+            'model_armor_request_template': 'strict-tpl'
+        };
+        assertEqual(runScript('inject_deidentified_finding.js', legacyArmor403), 'CONTINUE');
+        const legacy403Obj = JSON.parse(legacyArmor403['error.content']);
+        assertEqual(legacy403Obj.modelArmorPhase, 'request', 'Legacy Model Armor 403 schema must remain unchanged on non-Responses endpoints');
+
+        // 7. Live Apigee EventFlow stripped-delimiter parity (events arrive WITHOUT trailing \n\n),
+        //    plus oversized (>4 KiB) non-terminal output_item.done before response.completed,
+        //    plus single-chunk >64 KiB response.completed without trailing \n\n
+        const strippedVars = Object.assign({}, rateProps, {
+            'request_format': 'openai_responses',
+            'upstream_protocol': 'responses_native',
+            'route_target': 'gemini-openai-compat',
+            'model': 'gpt-5.3-codex',
+            'primary_quota_mode': 'tokens',
+            'propertyset.extract_expressions.buffer_size': '2'
+        });
+        const strippedEvents = [
+            'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_s1","status":"in_progress"}}',
+            'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","item_id":"msg_s1","delta":"Hello "}',
+            'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","item_id":"msg_s1","delta":"Apigee!"}',
+            'event: response.output_item.done\ndata: {"type":"response.output_item.done","item":{"id":"rs_big","type":"reasoning","encrypted_content":"' + 'E'.repeat(6000) + '"}}',
+            'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_s1","status":"completed","usage":{"input_tokens":344,"input_tokens_details":{"cached_tokens":44},"output_tokens":644,"output_tokens_details":{"reasoning_tokens":636},"total_tokens":988}}}'
+        ];
+        strippedEvents.forEach((ev, idx) => {
+            strippedVars['response.event.current.count'] = idx + 1;
+            strippedVars['response.event.current.content'] = ev;
+            runScript('combine_resp.js', strippedVars);
+            assertEqual(strippedVars['response.event.current.content'], ev, 'Stripped-delimiter event #' + (idx + 1) + ' must pass through byte-0 unmodified');
+            if (idx === 1) {
+                assertEqual(strippedVars['buff_ready'], 'true', 'Delta event without trailing \\n\\n must feed Model Armor immediately');
+                assertEqual(strippedVars['response_partial'], 'Hello ');
+            }
+            if (idx === 3) {
+                assertEqual(strippedVars['stream_tokens_already_counted'], undefined, 'Oversized non-terminal output_item.done must NOT finalize tokens prematurely');
+                assertEqual(strippedVars['rsp_native_oversized'], undefined, 'Oversized non-terminal event must reset rsp_native_oversized on completion');
+            }
+        });
+        assertEqual(strippedVars['usage_total_tokens'], '988', 'Stripped-delimiter response.completed after oversized non-terminal event must bill exact usage');
+        assertEqual(strippedVars['primary_quota_usage'], '988');
+        assertEqual(strippedVars['thinking_tokens'], '636');
+        assertEqual(strippedVars['completion_tokens'], '644');
+        assertEqual(strippedVars['cache_read_tokens'], '44');
+
+        // Single-chunk >64 KiB response.completed delivered WITHOUT trailing \n\n
+        const singleHugeNoSep = Object.assign({}, rateProps, {
+            'request_format': 'openai_responses',
+            'upstream_protocol': 'responses_native',
+            'route_target': 'gemini-openai-compat',
+            'model': 'gpt-5.3-codex',
+            'primary_quota_mode': 'tokens',
+            'response.event.current.count': 1,
+            'response.event.current.content': 'event: response.completed\ndata: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"' + 'A'.repeat(70000) + '"}]}],"usage":{"input_tokens":500,"output_tokens":1500,"output_tokens_details":{"reasoning_tokens":1000},"total_tokens":2000}}}'
+        });
+        runScript('combine_resp.js', singleHugeNoSep);
+        assertEqual(singleHugeNoSep['usage_total_tokens'], '2000', 'Single-chunk >64 KiB response.completed without \\n\\n must finalize via root JSON brace depth');
+        assertEqual(singleHugeNoSep['primary_quota_usage'], '2000');
+        assertEqual(singleHugeNoSep['thinking_tokens'], '1000');
+    });
 });
 
 

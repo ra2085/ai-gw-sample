@@ -16,7 +16,9 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const {
     JSC_DIR,
     TMPL_JSC_DIR,
@@ -29,6 +31,97 @@ const {
     assert,
     assertEqual
 } = require('./helpers/harness');
+
+function findApigeeGoGenBin() {
+    const candidates = [
+        path.resolve(TMPL_DIR, '../../bin/apigee-go-gen'),
+        '/usr/local/bin/apigee-go-gen',
+        path.join(os.homedir(), 'go/bin/apigee-go-gen')
+    ];
+    for (const c of candidates) {
+        if (fs.existsSync(c)) return c;
+    }
+    return 'apigee-go-gen';
+}
+
+function withStagedBundleRender(valuesTransform, fn) {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-gw-perf-staged-'));
+    const stagedTmpl = path.join(tmpBase, 'tmpl');
+    const outDir = path.join(tmpBase, 'out');
+    try {
+        fs.cpSync(TMPL_DIR, stagedTmpl, { recursive: true });
+        const valsPath = path.join(stagedTmpl, 'values.yaml');
+        const origVals = fs.readFileSync(valsPath, 'utf8');
+        const nextVals = valuesTransform ? valuesTransform(origVals) : origVals;
+        fs.writeFileSync(valsPath, nextVals, 'utf8');
+        execFileSync(findApigeeGoGenBin(), [
+            'render', 'apiproxy',
+            '--template', path.join(stagedTmpl, 'apiproxy.yaml'),
+            '--values', valsPath,
+            '--output', outDir,
+            '--validate=true'
+        ], { stdio: 'ignore' });
+        return fn(path.join(outDir, 'apiproxy'));
+    } finally {
+        fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+}
+
+function stripJsCommentsStringsAndRegexes(src) {
+    let out = '';
+    let i = 0;
+    const n = src.length;
+    let prevNonWs = '';
+    while (i < n) {
+        const ch = src[i];
+        const next = i + 1 < n ? src[i + 1] : '';
+        if (ch === '/' && next === '/') {
+            i += 2;
+            while (i < n && src[i] !== '\n') i++;
+            continue;
+        }
+        if (ch === '/' && next === '*') {
+            i += 2;
+            while (i + 1 < n && !(src[i] === '*' && src[i + 1] === '/')) {
+                if (src[i] === '\n') out += '\n';
+                i++;
+            }
+            i += 2;
+            continue;
+        }
+        if (ch === '\'' || ch === '"') {
+            const q = ch;
+            i++;
+            while (i < n && src[i] !== q) {
+                if (src[i] === '\\') i += 2;
+                else i++;
+            }
+            i++;
+            out += '""';
+            prevNonWs = '"';
+            continue;
+        }
+        if (ch === '/' && (prevNonWs === '' || '(=,:[!&|?;{}+-*~^<>'.includes(prevNonWs))) {
+            i++;
+            let inClass = false;
+            while (i < n) {
+                if (src[i] === '\\') { i += 2; continue; }
+                if (src[i] === '[') inClass = true;
+                else if (src[i] === ']') inClass = false;
+                else if (src[i] === '/' && !inClass) { i++; break; }
+                i++;
+            }
+            while (i < n && /[a-z]/i.test(src[i])) i++;
+            out += '""';
+            prevNonWs = '"';
+            continue;
+        }
+        out += ch;
+        if (!/\s/.test(ch)) prevNonWs = ch;
+        i++;
+    }
+    return out;
+}
 
 suite('apigee-performance-engineering Skill Validation Suite', () => {
     const jsFiles = fs.readdirSync(JSC_DIR).filter(f => f.endsWith('.js')).sort();
@@ -60,6 +153,25 @@ suite('apigee-performance-engineering Skill Validation Suite', () => {
                 `${clsFile} must be declared public final class ${clsName} extends BaseCallout`
             );
         }
+
+        // 2b. Verify package-private stateless utility class OpenAiResponsesSupport invariants
+        const respSupportSrc = fs.readFileSync(path.join(calloutSrcDir, 'OpenAiResponsesSupport.java'), 'utf8');
+        assert(
+            /\bfinal\s+class\s+OpenAiResponsesSupport\b/.test(respSupportSrc) &&
+            !/public\s+final\s+class\s+OpenAiResponsesSupport\b/.test(respSupportSrc),
+            'OpenAiResponsesSupport.java must be declared package-private final class OpenAiResponsesSupport'
+        );
+        assert(
+            /private\s+OpenAiResponsesSupport\s*\(\s*\)/.test(respSupportSrc),
+            'OpenAiResponsesSupport.java must declare a private constructor'
+        );
+        const respSupportNoComments = respSupportSrc
+            .replace(/\/\*[\s\S]*?\*\//g, '')
+            .replace(/\/\/[^\n]*/g, '');
+        assert(
+            !respSupportNoComments.includes('TransportMessage'),
+            'OpenAiResponsesSupport.java must never reference Apigee TransportMessage API'
+        );
 
         // 3. Verify only combine_resp.js remains in resources/jsc (for <EventFlow> SSE) wrapped in IIFE with 'use strict'
         assertEqual(JSON.stringify(jsFiles), JSON.stringify(['combine_resp.js']), 'Only combine_resp.js should remain in apiproxy/resources/jsc');
@@ -118,6 +230,19 @@ suite('apigee-performance-engineering Skill Validation Suite', () => {
             assert(
                 !javaSrc.includes('msgCtxt.getVariable('),
                 `${clsFile} must read flow variables exclusively through VarCache.get() to guarantee at-most-once MessageContext reads`
+            );
+        }
+
+        const respSupportSrc = fs.readFileSync(path.join(calloutSrcDir, 'OpenAiResponsesSupport.java'), 'utf8');
+        for (const forbidden of [
+            'msgCtxt.getVariable(',
+            'MessageContext.getVariable(',
+            'msgCtxt.setVariable(',
+            'MessageContext.setVariable('
+        ]) {
+            assert(
+                !respSupportSrc.includes(forbidden),
+                `OpenAiResponsesSupport.java must not bypass VarCache with ${forbidden}`
             );
         }
     });
@@ -357,26 +482,40 @@ suite('apigee-performance-engineering Skill Validation Suite', () => {
     });
 
     test('PERF-SKILL-07: <FaultRules> and <DefaultFaultRule> never execute <RaiseFault> (use <AssignMessage> to avoid FlowState.ABORT)', () => {
-        const proxyDir = path.join(BUNDLE_DIR, 'proxies');
-        const targetDir = path.join(BUNDLE_DIR, 'targets');
-        const xmlFiles = [
-            ...fs.readdirSync(proxyDir).map(f => path.join(proxyDir, f)),
-            ...fs.readdirSync(targetDir).map(f => path.join(targetDir, f))
-        ];
-
-        for (const file of xmlFiles) {
-            const content = fs.readFileSync(file, 'utf8');
-            const faultBlocks = [
-                ...(content.match(/<FaultRules>[\s\S]*?<\/FaultRules>/g) || []),
-                ...(content.match(/<DefaultFaultRule[\s\S]*?<\/DefaultFaultRule>/g) || [])
+        const auditBundleNoRaiseFaultInFaultRules = (bundleRoot, expectedCount, label) => {
+            const pDir = path.join(bundleRoot, 'proxies');
+            const tDir = path.join(bundleRoot, 'targets');
+            const xmlFiles = [
+                ...fs.readdirSync(pDir).filter(x => x.endsWith('.xml')).map(f => path.join(pDir, f)),
+                ...fs.readdirSync(tDir).filter(x => x.endsWith('.xml')).map(f => path.join(tDir, f))
             ];
-            for (const block of faultBlocks) {
-                assert(
-                    !/<Name>RF-[^<]+<\/Name>/.test(block),
-                    `${path.basename(file)} executes a <RaiseFault> (RF-*) inside FaultRules/DefaultFaultRule, which triggers FlowState.ABORT!`
-                );
+            assertEqual(xmlFiles.length, expectedCount, `${label}: expected ${expectedCount} endpoints`);
+            for (const file of xmlFiles) {
+                const content = fs.readFileSync(file, 'utf8');
+                const faultBlocks = [
+                    ...(content.match(/<FaultRules>[\s\S]*?<\/FaultRules>/g) || []),
+                    ...(content.match(/<DefaultFaultRule[\s\S]*?<\/DefaultFaultRule>/g) || [])
+                ];
+                for (const block of faultBlocks) {
+                    assert(
+                        !/<Name>RF-[^<]+<\/Name>/.test(block),
+                        `${label} ${path.basename(file)} executes a <RaiseFault> (RF-*) inside FaultRules/DefaultFaultRule, which triggers FlowState.ABORT!`
+                    );
+                }
             }
-        }
+        };
+
+        auditBundleNoRaiseFaultInFaultRules(BUNDLE_DIR, 10, 'default');
+        withStagedBundleRender(
+            (v) => v.replace(/(openai_responses:\s*\n\s*enabled:\s*)false/, '$1true'),
+            (optInBundle) => auditBundleNoRaiseFaultInFaultRules(optInBundle, 11, 'opt-in openai_responses')
+        );
+        withStagedBundleRender(
+            (v) => v
+                .replace(/(openai_responses:\s*\n\s*enabled:\s*)false/, '$1true')
+                .replace(/(dedicated_sse_targets:\s*)false/, '$1true'),
+            (sseBundle) => auditBundleNoRaiseFaultInFaultRules(sseBundle, 16, 'opt-in openai_responses + dedicated_sse_targets')
+        );
     });
 
     test('PERF-SKILL-08: All <ServiceCallout> policies set clearPayload="true" to prevent unnecessary request stream buffering', () => {
@@ -671,6 +810,116 @@ suite('apigee-performance-engineering Skill Validation Suite', () => {
         const modelsData = JSON.parse(modelsAuthVars['response.content']).data;
         assertEqual(modelsData.length, 1);
         assertEqual(modelsData[0].id, 'gemini-2.5-flash');
+    });
+
+    test('PERF-SKILL-14: Native /v1/responses zero-StringBuilder skipping, Tier-1 Conditions, ES5 scan, <160-line handler & 1,000-chunk streaming benchmark', () => {
+        // 1. PERF-SKILL-13 zero-StringBuilder skipping on openai_responses when Armor and Judge are disabled
+        const fastRespVars = {
+            'proxy.name': 'openai-responses',
+            'request.header.Content-Type': 'application/json',
+            'propertyset.config.model_armor_enabled': 'false',
+            'propertyset.config.llm_judge_enabled': 'false',
+            'request.content': JSON.stringify({
+                model: 'gpt-5.3-codex',
+                instructions: 'System prompt text',
+                input: 'Zero StringBuilder Responses prompt'
+            })
+        };
+        assertEqual(runScript('extract_vars_openai.js', fastRespVars), 'CONTINUE');
+        assertEqual(fastRespVars['request_format'], 'openai_responses');
+        assertEqual(fastRespVars['extracted_prompt'], undefined, 'Responses must skip extracted_prompt when Armor and Judge are disabled');
+        assert(Number(fastRespVars['prompt_char_len']) > 0, 'prompt_char_len must still be computed');
+
+        // 2. Tier-1 <Condition> compliance on temp-staged rendered openai-responses.xml and updated TargetEndpoints
+        withStagedBundleRender(
+            (v) => v.replace(/(openai_responses:\s*\n\s*enabled:\s*)false/, '$1true'),
+            (optInBundle) => {
+                const filesToCheck = [
+                    path.join(optInBundle, 'proxies/openai-responses.xml'),
+                    path.join(optInBundle, 'targets/openai-custom.xml'),
+                    path.join(optInBundle, 'targets/gemini-openai-compat.xml')
+                ];
+                for (const file of filesToCheck) {
+                    assert(fs.existsSync(file), `Expected rendered ${path.basename(file)} to exist`);
+                    const xml = fs.readFileSync(file, 'utf8');
+                    const conditions = xml.match(/<Condition>[\s\S]*?<\/Condition>/g) || [];
+                    const allowedSseMimeGuard = '((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\\s*text/event-stream(\\s*;.*)?$")))';
+                    for (const cond of conditions) {
+                        assert(!/\b(request|response|message|error)\.content\b/.test(cond), `${path.basename(file)} references *.content in <Condition>: ${cond}`);
+                        const strippedCond = cond.split(allowedSseMimeGuard).join('');
+                        assert(!strippedCond.includes('~~'), `${path.basename(file)} uses slow Tier-4 JavaRegex (~~) outside short-circuited SSE MIME guard: ${cond}`);
+                        assert(!cond.includes('Matches "*judge*"'), `${path.basename(file)} uses wildcard Matches "*judge*": ${cond}`);
+                    }
+                }
+                const respProxyXml = fs.readFileSync(path.join(optInBundle, 'proxies/openai-responses.xml'), 'utf8');
+                assert(!respProxyXml.includes('EV-ExtractMetadataNonStreamingOpenAI'), 'openai-responses.xml must omit EV-ExtractMetadataNonStreamingOpenAI');
+                const customTargetXml = fs.readFileSync(path.join(optInBundle, 'targets/openai-custom.xml'), 'utf8');
+                assert(!customTargetXml.includes('request_format != "openai"'), 'openai-custom.xml must use explicit request_format = "claude" instead of negative != "openai"');
+                const gemCompatTargetXml = fs.readFileSync(path.join(optInBundle, 'targets/gemini-openai-compat.xml'), 'utf8');
+                assert(!gemCompatTargetXml.includes('request_format != "openai"'), 'gemini-openai-compat.xml must use explicit request_format = "claude" instead of negative != "openai"');
+            }
+        );
+
+        // 3. Scope <160-line helper ceiling strictly to handleNativeResponsesFrame in combine_resp.js
+        const combineSrc = fs.readFileSync(path.join(JSC_DIR, 'combine_resp.js'), 'utf8');
+        const handlerMatch = combineSrc.match(/\nfunction\s+handleNativeResponsesFrame\s*\([^)]*\)\s*\{[\s\S]*?(?=\nfunction\s+[a-zA-Z0-9_]+\s*\()/);
+        assert(handlerMatch !== null, 'combine_resp.js must define handleNativeResponsesFrame before subsequent helper functions');
+        const handlerLineCount = handlerMatch[0].split('\n').length;
+        assert(
+            handlerLineCount < 160,
+            `handleNativeResponsesFrame has ${handlerLineCount} lines (must be < 160 lines)`
+        );
+
+        // 4. Zero-dependency ES5 static scan on combine_resp.js (Rhino 1.7 compatibility)
+        const strippedJs = stripJsCommentsStringsAndRegexes(combineSrc);
+        const es6Patterns = [
+            { label: 'const/let/class/async/await keyword', re: /\b(const|let|class|async|await)\b/ },
+            { label: 'for...of loop', re: /for\s*\([^;)]*\bof\b/ },
+            { label: 'arrow function (=>)', re: /=>/ },
+            { label: 'template literal backtick', re: /`/ },
+            { label: 'spread/rest operator (...)', re: /\.\.\./ },
+            { label: 'ES6+ Object.entries/Object.values/.includes(', re: /\bObject\.(entries|values)\b|\.includes\s*\(/ }
+        ];
+        for (const p of es6Patterns) {
+            assert(!p.re.test(strippedJs), `combine_resp.js violates Rhino ES5 compatibility (${p.label})`);
+        }
+
+        // 5. 1,000-chunk / 100 KiB native Responses streaming benchmark (p99 < 50 ms, max < 150 ms)
+        const benchVars = {
+            'request_format': 'openai_responses',
+            'upstream_protocol': 'responses_native',
+            'route_target': 'openai-custom',
+            'model': 'gpt-5.3-codex',
+            'propertyset.monetization_rates.gpt-5.3-codex.input_rate_per_m': '1.75',
+            'propertyset.monetization_rates.gpt-5.3-codex.output_rate_per_m': '14.00',
+            'model_armor_response_enabled': 'false'
+        };
+        const latenciesMs = [];
+        const pad100 = 'x'.repeat(100);
+        for (let i = 1; i <= 999; i++) {
+            benchVars['response.event.current.count'] = i;
+            benchVars['response.event.current.content'] =
+                `event: response.output_text.delta\ndata: {"type":"response.output_text.delta","item_id":"msg_bench","delta":"${pad100}"}\n\n`;
+            const t0 = process.hrtime.bigint();
+            runScript('combine_resp.js', benchVars);
+            const dtMs = Number(process.hrtime.bigint() - t0) / 1e6;
+            latenciesMs.push(dtMs);
+        }
+        benchVars['response.event.current.count'] = 1000;
+        benchVars['response.event.current.content'] =
+            'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_bench","status":"completed","output":[],"usage":{"input_tokens":500,"output_tokens":200,"total_tokens":700}}}\n\n';
+        const tLast0 = process.hrtime.bigint();
+        runScript('combine_resp.js', benchVars);
+        latenciesMs.push(Number(process.hrtime.bigint() - tLast0) / 1e6);
+
+        latenciesMs.sort((a, b) => a - b);
+        const p99 = latenciesMs[Math.floor(latenciesMs.length * 0.99)];
+        const maxMs = latenciesMs[latenciesMs.length - 1];
+        assert(p99 < 50, `Native Responses 1,000-chunk streaming p99=${p99.toFixed(2)}ms exceeded 50ms budget`);
+        assert(maxMs < 150, `Native Responses 1,000-chunk streaming max=${maxMs.toFixed(2)}ms exceeded 150ms budget`);
+        assertEqual(benchVars['usage_total_tokens'], '700');
+        assertEqual(benchVars['stream_tokens_already_counted'], 'true');
+        assertEqual(benchVars['release_concurrency_slot'], 'true');
     });
 });
 

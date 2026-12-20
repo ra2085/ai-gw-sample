@@ -188,6 +188,105 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /v1/responses:
+    post:
+      tags:
+        - OpenAI Responses Format
+      summary: Create a model response (OpenAI Responses API, opt-in native pass-through)
+      description: Stateless native pass-through endpoint for the OpenAI Responses API (including OpenAI Codex CLI with `supports_websockets = false`) targeting Direct OpenAI, Microsoft Foundry, Vertex AI OpenMaaS (`/endpoints/openapi/responses`), and native BYO servers. Enforces fail-closed enterprise defaults (`store: false`, hosted tools disabled, `background: true` rejected) alongside authentication, persona RBAC, Model Armor, token/USD quotas, and telemetry.
+      parameters:
+        - name: api-version
+          in: query
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpenAIResponsesRequest'
+            examples:
+              safe_request:
+                summary: Standard non-streaming Responses request
+                value:
+                  model: gpt-5.3-codex
+                  instructions: You are a concise coding assistant.
+                  input: Write a unit test for add(a, b).
+                  store: false
+              streaming_request:
+                summary: Streaming Responses request
+                value:
+                  model: gpt-5.3-codex
+                  stream: true
+                  store: false
+                  input:
+                    - role: user
+                      content:
+                        - type: input_text
+                          text: List two edge cases for add(a, b).
+      responses:
+        '200':
+          description: Successful response. Returns Responses JSON (non-streaming) or Server-Sent Events stream (`text/event-stream`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpenAIResponsesResponse'
+              example:
+                id: resp_12345
+                object: response
+                status: completed
+                model: gpt-5.3-codex
+                output:
+                  - id: msg_12345
+                    type: message
+                    role: assistant
+                    status: completed
+                    content:
+                      - type: output_text
+                        text: Assert add(2, 3) == 5.
+                usage:
+                  input_tokens: 18
+                  input_tokens_details:
+                    cached_tokens: 0
+                  output_tokens: 12
+                  output_tokens_details:
+                    reasoning_tokens: 0
+                  total_tokens: 30
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          description: Bad Request. Invalid payload, WebSocket upgrade attempt (`websocket_not_supported`), blocked hosted tool, explicit `store: true`, `background: true`, or non-native model.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized. Missing or invalid authentication credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Forbidden. Prompt or response blocked by Model Armor, disallowed upstream host, or unauthorized model/persona.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Not Found. Unsupported `/v1/responses/*` CRUD or auxiliary sub-resource path.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too Many Requests. Rate limit or token/USD quota exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /v1/embeddings:
     post:
       tags:
@@ -1678,6 +1777,105 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/GeminiEmbedContentRequest'
+
+    OpenAIResponsesRequest:
+      type: object
+      additionalProperties: true
+      required:
+        - model
+      properties:
+        model:
+          type: string
+          example: gpt-5.3-codex
+        input:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: object
+                additionalProperties: true
+        instructions:
+          type: string
+        stream:
+          type: boolean
+          default: false
+        store:
+          type: boolean
+          default: false
+        background:
+          type: boolean
+          default: false
+        previous_response_id:
+          type: string
+        max_output_tokens:
+          type: integer
+        reasoning:
+          type: object
+          additionalProperties: true
+          properties:
+            effort:
+              type: string
+            summary:
+              type: string
+        tools:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        tool_choice:
+          oneOf:
+            - type: string
+            - type: object
+              additionalProperties: true
+        include:
+          type: array
+          items:
+            type: string
+        text:
+          type: object
+          additionalProperties: true
+
+    OpenAIResponsesResponse:
+      type: object
+      additionalProperties: true
+      properties:
+        id:
+          type: string
+          example: resp_12345
+        object:
+          type: string
+          example: response
+        status:
+          type: string
+          example: completed
+        model:
+          type: string
+          example: gpt-5.3-codex
+        output:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        usage:
+          type: object
+          additionalProperties: true
+          properties:
+            input_tokens:
+              type: integer
+            input_tokens_details:
+              type: object
+              properties:
+                cached_tokens:
+                  type: integer
+            output_tokens:
+              type: integer
+            output_tokens_details:
+              type: object
+              properties:
+                reasoning_tokens:
+                  type: integer
+            total_tokens:
+              type: integer
 
     ErrorResponse:
       type: object

@@ -2609,7 +2609,9 @@ public final class FallbackAndErrorCallout extends BaseCallout {
     String requestFormat = vars.getOrDefault("request_format", "");
     String proxyName = vars.getOrDefault("proxy.name", "");
     if (requestFormat.isEmpty()) {
-      if (proxyName.contains("openai")) {
+      if (OpenAiResponsesSupport.isResponsesFormat(vars)) {
+        requestFormat = "openai_responses";
+      } else if (proxyName.contains("openai")) {
         requestFormat = "openai";
       } else if (proxyName.contains("gemini")) {
         requestFormat = "gemini";
@@ -2771,7 +2773,7 @@ public final class FallbackAndErrorCallout extends BaseCallout {
     }
 
     Map<String, Object> errorPayloadObj = new LinkedHashMap<>();
-    if ("openai".equals(requestFormat)) {
+    if ("openai".equals(requestFormat) || "openai_responses".equals(requestFormat)) {
       Map<String, Object> err = new LinkedHashMap<>();
       err.put("message", message);
       err.put("type", "rate_limit_error");
@@ -2942,10 +2944,47 @@ public final class FallbackAndErrorCallout extends BaseCallout {
               || faultName.contains("badgateway")
               || faultName.contains("connection");
 
+      boolean isResponsesReq = OpenAiResponsesSupport.isResponsesFormat(vars);
       long status = 500L;
       String errType = "api_error";
       String errMsg = "Internal gateway error.";
       if (oasFailed) {
+        if (isResponsesReq) {
+          String upgradeHdr =
+              vars.firstNonEmptyKey("request.header.Upgrade", "request.header.upgrade");
+          String secWsKey =
+              vars.firstNonEmptyKey(
+                  "request.header.Sec-WebSocket-Key", "request.header.sec-websocket-key");
+          if ("websocket".equalsIgnoreCase(upgradeHdr) || secWsKey != null) {
+            String wsJson =
+                StrictJson.stringify(
+                    buildProtocolErrorEnvelope(
+                        "openai",
+                        400,
+                        "WebSocket transport is not supported on /v1/responses. Configure supports_websockets = false in ~/.codex/config.toml.",
+                        "websocket_not_supported",
+                        "Upgrade"));
+            vars.set("error.content", wsJson);
+            vars.set("auth_error_status", "400");
+            vars.set("auth_error_payload", wsJson);
+            return;
+          }
+          String respSuffix = vars.getOrDefault("proxy.pathsuffix", "").trim();
+          if (!respSuffix.isEmpty() && !"/".equals(respSuffix)) {
+            String subpathJson =
+                StrictJson.stringify(
+                    buildProtocolErrorEnvelope(
+                        "openai",
+                        404,
+                        "Responses CRUD and auxiliary sub-resources are not supported on /v1/responses. Use client-side compaction.",
+                        "unsupported_responses_subpath",
+                        "path"));
+            vars.set("error.content", subpathJson);
+            vars.set("auth_error_status", "404");
+            vars.set("auth_error_payload", subpathJson);
+            return;
+          }
+        }
         String lowerRawError = rawError.toLowerCase(Locale.ROOT);
         if (lowerRawError.contains("no api path found")
             || lowerRawError.contains("unable to find matching path")) {
@@ -2986,13 +3025,40 @@ public final class FallbackAndErrorCallout extends BaseCallout {
         errMsg = "Upstream model provider connection error.";
       }
 
-      Map<String, Object> errOuter = new LinkedHashMap<>();
-      Map<String, Object> errInner = new LinkedHashMap<>();
-      errInner.put("type", errType);
-      errInner.put("message", errMsg);
-      errInner.put("code", status);
-      errOuter.put("error", errInner);
-      String cleanJson = StrictJson.stringify(errOuter);
+      String cleanJson;
+      if (isResponsesReq) {
+        String respErrCode;
+        if (status == 400L) {
+          respErrCode = "invalid_request";
+        } else if (status == 401L) {
+          respErrCode = "authentication_error";
+        } else if (status == 402L) {
+          respErrCode = "billing_error";
+        } else if (status == 404L) {
+          respErrCode = "not_found";
+        } else if (status == 405L) {
+          respErrCode = "method_not_allowed";
+        } else if (status == 415L) {
+          respErrCode = "unsupported_media_type";
+        } else if (status == 502L) {
+          respErrCode = "upstream_connection_error";
+        } else if (status == 504L) {
+          respErrCode = "upstream_timeout";
+        } else {
+          respErrCode = "internal_error";
+        }
+        cleanJson =
+            StrictJson.stringify(
+                buildProtocolErrorEnvelope("openai", (int) status, errMsg, respErrCode, null));
+      } else {
+        Map<String, Object> errOuter = new LinkedHashMap<>();
+        Map<String, Object> errInner = new LinkedHashMap<>();
+        errInner.put("type", errType);
+        errInner.put("message", errMsg);
+        errInner.put("code", status);
+        errOuter.put("error", errInner);
+        cleanJson = StrictJson.stringify(errOuter);
+      }
       vars.set("error.content", cleanJson);
       vars.set("auth_error_status", String.valueOf(status));
       vars.set("auth_error_payload", cleanJson);
@@ -3094,16 +3160,27 @@ public final class FallbackAndErrorCallout extends BaseCallout {
       userId = "anonymous";
     }
 
-    errorObj.put("deidentifiedFinding", deidentifiedFinding);
-    if (!sdpIdentifyFindings.isEmpty()) {
-      errorObj.put("sdpIdentifyFindings", sdpIdentifyFindings);
+    String serializedError;
+    if (OpenAiResponsesSupport.isResponsesFormat(vars)) {
+      String phaseMsg =
+          isResponseBlock
+              ? "Response blocked by Model Armor safety policy."
+              : "Prompt blocked by Model Armor safety policy.";
+      serializedError =
+          StrictJson.stringify(
+              buildProtocolErrorEnvelope(
+                  "openai", 403, phaseMsg, "content_policy_violation", null));
+    } else {
+      errorObj.put("deidentifiedFinding", deidentifiedFinding);
+      if (!sdpIdentifyFindings.isEmpty()) {
+        errorObj.put("sdpIdentifyFindings", sdpIdentifyFindings);
+      }
+      errorObj.put("modelArmorPhase", phase);
+      errorObj.put("modelArmorTemplate", activeTemplate);
+      errorObj.put("modelArmorSource", armorSource);
+      errorObj.put("identityPersona", persona);
+      serializedError = StrictJson.stringify(errorObj);
     }
-    errorObj.put("modelArmorPhase", phase);
-    errorObj.put("modelArmorTemplate", activeTemplate);
-    errorObj.put("modelArmorSource", armorSource);
-    errorObj.put("identityPersona", persona);
-
-    String serializedError = StrictJson.stringify(errorObj);
     vars.set("error.content", serializedError);
     vars.set("auth_error_status", "403");
     vars.set("auth_error_payload", serializedError);
@@ -3136,7 +3213,9 @@ public final class FallbackAndErrorCallout extends BaseCallout {
     String callerFormat = vars.getOrDefault("request_format", "").toLowerCase(Locale.ROOT);
     if (callerFormat.isEmpty()) {
       String proxyName = vars.getOrDefault("proxy.name", "").toLowerCase(Locale.ROOT);
-      if (proxyName.contains("openai")) {
+      if (OpenAiResponsesSupport.isResponsesFormat(vars)) {
+        callerFormat = "openai_responses";
+      } else if (proxyName.contains("openai")) {
         callerFormat = "openai";
       } else if (proxyName.contains("gemini")) {
         callerFormat = "gemini";
@@ -3355,7 +3434,7 @@ public final class FallbackAndErrorCallout extends BaseCallout {
       err.put("message", message);
       err.put("status", mapGeminiGrpcStatus(statusCode));
       outer.put("error", err);
-    } else if ("openai".equals(callerFormat)) {
+    } else if ("openai".equals(callerFormat) || "openai_responses".equals(callerFormat)) {
       Map<String, Object> err = new LinkedHashMap<>();
       err.put("message", message);
       err.put("type", mapOpenAiErrorType(statusCode));

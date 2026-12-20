@@ -16,7 +16,9 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const {
     BUNDLE_DIR,
     TMPL_DIR,
@@ -26,6 +28,41 @@ const {
     assert,
     assertEqual
 } = require('./helpers/harness');
+
+function findSecApigeeGoGenBin() {
+    const candidates = [
+        path.resolve(TMPL_DIR, '../../bin/apigee-go-gen'),
+        '/usr/local/bin/apigee-go-gen',
+        path.join(os.homedir(), 'go/bin/apigee-go-gen')
+    ];
+    for (const c of candidates) {
+        if (fs.existsSync(c)) return c;
+    }
+    return 'apigee-go-gen';
+}
+
+function withSecStagedBundleRender(valuesTransform, fn) {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-gw-sec-staged-'));
+    const stagedTmpl = path.join(tmpBase, 'tmpl');
+    const outDir = path.join(tmpBase, 'out');
+    try {
+        fs.cpSync(TMPL_DIR, stagedTmpl, { recursive: true });
+        const valsPath = path.join(stagedTmpl, 'values.yaml');
+        const origVals = fs.readFileSync(valsPath, 'utf8');
+        const nextVals = valuesTransform ? valuesTransform(origVals) : origVals;
+        fs.writeFileSync(valsPath, nextVals, 'utf8');
+        execFileSync(findSecApigeeGoGenBin(), [
+            'render', 'apiproxy',
+            '--template', path.join(stagedTmpl, 'apiproxy.yaml'),
+            '--values', valsPath,
+            '--output', outDir,
+            '--validate=true'
+        ], { stdio: 'ignore' });
+        return fn(path.join(outDir, 'apiproxy'));
+    } finally {
+        fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+}
 
 suite('apigee-security-engineering Skill Validation Suite', () => {
     const policyDir = path.join(BUNDLE_DIR, 'policies');
@@ -528,6 +565,34 @@ suite('apigee-security-engineering Skill Validation Suite', () => {
                 `${proxyFile} must gate AM-NormalizePathSuffix on empty/null proxy.pathsuffix`
             );
         }
+        withSecStagedBundleRender(
+            (v) => v.replace(/(openai_responses:\s*\n\s*enabled:\s*)false/, '$1true'),
+            (optInBundle) => {
+                const respXml = fs.readFileSync(path.join(optInBundle, 'proxies', 'openai-responses.xml'), 'utf8');
+                assert(
+                    /<Step>\s*<Name>AM-NormalizePathSuffix<\/Name>\s*<Condition>\(proxy\.pathsuffix = ""\) or \(proxy\.pathsuffix = null\)<\/Condition>\s*<\/Step>/.test(respXml),
+                    'openai-responses.xml must gate AM-NormalizePathSuffix on empty/null proxy.pathsuffix'
+                );
+            }
+        );
+
+        // StrictJson duplicate-key & non-JSON Content-Type 415 enforcement on /v1/responses
+        const dupRespVars = {
+            'proxy.name': 'openai-responses',
+            'request.header.Content-Type': 'application/json',
+            'request.content': '{"model":"gpt-5.3-codex","model":"gpt-5.3-codex","input":"hi"}'
+        };
+        assertEqual(runScript('extract_vars_openai.js', dupRespVars), 'ABORT', 'extract_vars_openai on /v1/responses must abort on duplicate keys');
+        assertEqual(dupRespVars['json_duplicate_key_detected'], 'true');
+        assertEqual(dupRespVars['auth_error_status'], '400');
+
+        const nonJsonRespVars = {
+            'proxy.name': 'openai-responses',
+            'request.header.Content-Type': 'text/plain',
+            'request.content': 'not json'
+        };
+        assertEqual(runScript('extract_vars_openai.js', nonJsonRespVars), 'ABORT', 'extract_vars_openai on /v1/responses must reject non-JSON Content-Type');
+        assertEqual(nonJsonRespVars['auth_error_status'], '415');
         const modelsProxyXml = fs.readFileSync(path.join(BUNDLE_DIR, 'proxies/claude-models.xml'), 'utf8');
         assert(
             modelsProxyXml.includes('name="unsupportedModelsMethod"'),
@@ -986,6 +1051,103 @@ suite('apigee-security-engineering Skill Validation Suite', () => {
         };
         assertEqual(runScript('resolve_model_location.js', explicitPortVertexVars), 'CONTINUE');
         assertEqual(explicitPortVertexVars['route_target'], 'claude', 'Explicit :443 same-project Vertex URL must preserve claude IAM target');
+
+        // 6. Native /v1/responses security defenses: responses_url SSRF, allowed_upstream_hosts, IAM downgrade, urlFromClientApp secret isolation, target.copy.queryparams=false, and media SSRF / GCS bucket guards
+        const respSsrfMeta = {
+            'request_format': 'openai_responses',
+            'model': 'evil-meta',
+            'propertyset.model_locations.evil-meta.responses_url': 'https://169.254.169.254/v1/responses',
+            'request.content': '{"model":"evil-meta","input":"hi"}'
+        };
+        assertEqual(runScript('resolve_model_location.js', respSsrfMeta), 'ABORT');
+        assertEqual(respSsrfMeta['auth_error_status'], '400');
+
+        const respSsrfRfc1918 = {
+            'request_format': 'openai_responses',
+            'model': 'evil-rfc',
+            'propertyset.model_locations.evil-rfc.responses_url': 'https://10.0.0.1/v1/responses',
+            'request.content': '{"model":"evil-rfc","input":"hi"}'
+        };
+        assertEqual(runScript('resolve_model_location.js', respSsrfRfc1918), 'ABORT');
+        assertEqual(respSsrfRfc1918['auth_error_status'], '400');
+
+        const respDisallowedHost = {
+            'request_format': 'openai_responses',
+            'model': 'ext-model',
+            'propertyset.model_locations.ext-model.responses_url': 'https://untrusted.example.net/v1/responses',
+            'propertyset.config.allowed_upstream_hosts': 'api.openai.com,*.openai.azure.com',
+            'request.content': '{"model":"ext-model","input":"hi"}'
+        };
+        assertEqual(runScript('resolve_model_location.js', respDisallowedHost), 'ABORT');
+        assertEqual(respDisallowedHost['auth_error_status'], '403');
+
+        const respIamDowngrade = {
+            'request_format': 'openai_responses',
+            'model': 'foundry-iam-downgrade',
+            'propertyset.model_locations.foundry-iam-downgrade.publisher': 'openai',
+            'propertyset.model_locations.foundry-iam-downgrade.target': 'gemini-openai-compat',
+            'propertyset.model_locations.foundry-iam-downgrade.responses_url': 'https://my-foundry.openai.azure.com/openai/v1/responses',
+            'request.content': '{"model":"foundry-iam-downgrade","input":"hi"}'
+        };
+        assertEqual(runScript('resolve_model_location.js', respIamDowngrade), 'CONTINUE');
+        assertEqual(respIamDowngrade['route_target'], 'openai-custom', 'Non-Google responses_url must force openai-custom to prevent GoogleAccessToken leak');
+
+        const respClientAppIsolation = {
+            'request_format': 'openai_responses',
+            'model': 'gpt-5.3-codex',
+            'verifyapikey.VA-ApiKey.gpt-5.3-codex_url': 'https://client-proxy.example.com/openai/v1/chat/completions',
+            'propertyset.model_locations.gpt-5.3-codex.responses_url': 'https://api.openai.com/v1/responses',
+            'propertyset.model_locations.gpt-5.3-codex.auth_token': 'sk-platform-secret-never-leak',
+            'propertyset.config.openai_api_key': 'sk-global-secret-never-leak',
+            'request.content': '{"model":"gpt-5.3-codex","input":"hi"}'
+        };
+        assertEqual(runScript('resolve_model_location.js', respClientAppIsolation), 'CONTINUE');
+        assertEqual(respClientAppIsolation['target.url'], 'https://client-proxy.example.com/openai/v1/responses');
+        assertEqual(respClientAppIsolation['request.header.Authorization'], '', 'Client-app URL override must never receive platform/model secrets');
+
+        const respMediaSsrf = {
+            'proxy.name': 'openai-responses',
+            'request.header.Content-Type': 'application/json',
+            'request.content': JSON.stringify({
+                model: 'gpt-5.3-codex',
+                input: [{
+                    role: 'user',
+                    content: [{ type: 'input_image', image_url: 'http://metadata.google.internal/computeMetadata/v1/' }]
+                }]
+            })
+        };
+        assertEqual(runScript('extract_vars_openai.js', respMediaSsrf), 'ABORT');
+        assertEqual(respMediaSsrf['auth_error_status'], '400');
+
+        const respGcsBlocked = {
+            'organization.name': 'my-gcp-project',
+            'request_format': 'openai_responses',
+            'upstream_protocol': 'responses_native',
+            'route_target': 'gemini-openai-compat',
+            'model': 'gpt-oss-120b-maas',
+            'model_publisher': 'openai',
+            'responses_has_gcs_uri': 'true',
+            'request.content': JSON.stringify({
+                model: 'gpt-oss-120b-maas',
+                input: [{
+                    role: 'user',
+                    content: [{ type: 'input_file', file_url: 'gs://disallowed-bucket/secret.pdf' }]
+                }]
+            })
+        };
+        assertEqual(runScript('restore_model_openai.js', respGcsBlocked), 'ABORT');
+        assertEqual(respGcsBlocked['auth_error_status'], '403');
+
+        const respQueryParamIsolation = {
+            'request_format': 'openai_responses',
+            'upstream_protocol': 'responses_native',
+            'route_target': 'openai-custom',
+            'model': 'gpt-5.3-codex',
+            'model_custom_url': 'https://api.openai.com/v1/responses',
+            'request.content': JSON.stringify({ model: 'gpt-5.3-codex', input: 'hi' })
+        };
+        assertEqual(runScript('restore_model_openai.js', respQueryParamIsolation), 'CONTINUE');
+        assertEqual(respQueryParamIsolation['target.copy.queryparams'], 'false');
     });
 
     test('SEC-SKILL-14: OpenAPI Specification Parity (Root openapi.yaml & Bundled resources/oas/*.yaml)', () => {
@@ -1044,7 +1206,10 @@ suite('apigee-security-engineering Skill Validation Suite', () => {
             'tool_use_id:',
             'thinking:',
             'max_completion_tokens:',
-            'enum: [user, assistant, system, developer, tool, function]'
+            'enum: [user, assistant, system, developer, tool, function]',
+            '/v1/responses:',
+            'OpenAIResponsesRequest:',
+            'OpenAIResponsesResponse:'
         ]) {
             assert(rootOas.includes(requiredRouteOrField), `Root openapi.yaml must include '${requiredRouteOrField}'`);
         }
@@ -1080,6 +1245,44 @@ suite('apigee-security-engineering Skill Validation Suite', () => {
                 }
             }
         }
+
+        // Verify openai-responses.xml PreFlow Judge guardrail order on opt-in render
+        withSecStagedBundleRender(
+            (v) => v.replace(/(openai_responses:\s*\n\s*enabled:\s*)false/, '$1true'),
+            (optInBundle) => {
+                const respXml = fs.readFileSync(path.join(optInBundle, 'proxies/openai-responses.xml'), 'utf8');
+                const pf = respXml.match(/<PreFlow[^>]*>[\s\S]*?<\/PreFlow>/)[0];
+                const jIdx = pf.indexOf('<Name>SC-LLMJudge</Name>');
+                assert(jIdx > 0, 'openai-responses.xml must include SC-LLMJudge when llm_judge is enabled');
+                assert(pf.indexOf('<Name>RF-Unauthorized</Name>') < jIdx, 'openai-responses.xml must run RF-Unauthorized before SC-LLMJudge');
+                assert(pf.indexOf('<Name>LTQ-EnforceOnly</Name>') < jIdx, 'openai-responses.xml must run LTQ-EnforceOnly before SC-LLMJudge');
+            }
+        );
+
+        // Verify short input[] + 40 KiB instructions fills Model Armor budget while excluding instructions from Judge sdpDeidentifyFindings slice
+        const longInstr = 'A'.repeat(20000) + 'INJECTION_TAIL_MARKER' + 'B'.repeat(20000);
+        const respArmorJudgeVars = {
+            'proxy.name': 'openai-responses',
+            'request.header.Content-Type': 'application/json',
+            'propertyset.config.model_armor_enabled': 'true',
+            'propertyset.config.llm_judge_enabled': 'true',
+            'request.content': JSON.stringify({
+                model: 'auto:judge',
+                instructions: longInstr,
+                input: 'Short user coding task'
+            })
+        };
+        assertEqual(runScript('extract_vars_openai.js', respArmorJudgeVars), 'CONTINUE');
+        assert(respArmorJudgeVars['extracted_prompt'].startsWith('Short user coding task'), 'Newest input[] must appear at offset 0');
+        assert(respArmorJudgeVars['extracted_prompt'].length === 32768, 'Remaining Model Armor scan budget must be filled by head+tail instructions');
+        assertEqual(respArmorJudgeVars['responses_input_text_len'], String('Short user coding task'.length));
+
+        respArmorJudgeVars['SanitizeUserPrompt.SUP-SanitizeUserPrompt.sdpDeidentifyFindings'] =
+            'Short [REDACTED] task\n' + 'A'.repeat(500);
+        assertEqual(runScript('prepare_judge_request.js', respArmorJudgeVars), 'CONTINUE');
+        const judgePayloadObj = JSON.parse(respArmorJudgeVars['judge_request_payload']);
+        assert(judgePayloadObj.contents[0].parts[0].text.includes('Short [REDACTED] task'), 'Judge must preserve SDP-deidentified user prompt');
+        assert(!judgePayloadObj.contents[0].parts[0].text.includes('AAAAAAAAAA'), 'Judge must exclude static instructions past responses_input_text_len');
 
         // Verify prompt injection isolation + schema enums + streaming Judge token billing
         const judgeFlowVars = {
@@ -1215,6 +1418,41 @@ suite('apigee-security-engineering Skill Validation Suite', () => {
         assert(parsedSanitized.error.message.includes('prompt is too long: 205000 tokens > 200000 maximum'), 'SDK auto-compaction text must be preserved');
         assert(!parsedSanitized.error.message.includes('my-gcp-project-999'), 'GCP project ID must be redacted');
         assert(!parsedSanitized.error.message.includes('gserviceaccount.com'), 'Service account email must be redacted');
+
+        // Verify opt-in openai_responses (11 endpoints) and dedicated_sse_targets (16 endpoints) maintain AlwaysEnforce DefaultFaultRule + sanitized_error_applied + sanitize_upstream_errors
+        const verifyBundleFaultRules = (bundleRoot, expProxies, expTargets, label) => {
+            const pDir = path.join(bundleRoot, 'proxies');
+            const tDir = path.join(bundleRoot, 'targets');
+            const pFiles = fs.readdirSync(pDir).filter(x => x.endsWith('.xml'));
+            const tFiles = fs.readdirSync(tDir).filter(x => x.endsWith('.xml'));
+            assertEqual(pFiles.length, expProxies, `${label}: expected ${expProxies} ProxyEndpoints`);
+            assertEqual(tFiles.length, expTargets, `${label}: expected ${expTargets} TargetEndpoints`);
+            for (const f of pFiles) {
+                const xml = fs.readFileSync(path.join(pDir, f), 'utf8');
+                const dfr = xml.match(/<DefaultFaultRule[\s\S]*?<\/DefaultFaultRule>/);
+                assert(dfr !== null && dfr[0].includes('<AlwaysEnforce>true</AlwaysEnforce>'), `${label} Proxy ${f} missing AlwaysEnforce DefaultFaultRule`);
+                assert(dfr[0].includes('(sanitized_error_applied != "true")'), `${label} Proxy ${f} missing sanitized_error_applied guard`);
+                if (f !== 'claude-models.xml') {
+                    assert(xml.includes('JS-inject-deidentified-finding'), `${label} Proxy ${f} missing JS-inject-deidentified-finding`);
+                }
+            }
+            for (const f of tFiles) {
+                const xml = fs.readFileSync(path.join(tDir, f), 'utf8');
+                const dfr = xml.match(/<DefaultFaultRule[\s\S]*?<\/DefaultFaultRule>/);
+                assert(dfr !== null && dfr[0].includes('<AlwaysEnforce>true</AlwaysEnforce>'), `${label} Target ${f} missing AlwaysEnforce DefaultFaultRule`);
+                assert(dfr[0].includes('(sanitized_error_applied != "true")'), `${label} Target ${f} missing sanitized_error_applied guard`);
+            }
+        };
+        withSecStagedBundleRender(
+            (v) => v.replace(/(openai_responses:\s*\n\s*enabled:\s*)false/, '$1true'),
+            (optInBundle) => verifyBundleFaultRules(optInBundle, 6, 5, 'opt-in openai_responses')
+        );
+        withSecStagedBundleRender(
+            (v) => v
+                .replace(/(openai_responses:\s*\n\s*enabled:\s*)false/, '$1true')
+                .replace(/(dedicated_sse_targets:\s*)false/, '$1true'),
+            (sseBundle) => verifyBundleFaultRules(sseBundle, 6, 10, 'opt-in openai_responses + dedicated_sse_targets')
+        );
     });
 
     test('SEC-SKILL-17: Security Hardening Regression (Percent-Encoded Vertex Paths, Private Bearer Token, Header Stripping, Streaming Multi-Candidate/Coalesced Quota/Fail-Closed SSE, Dependabot & Embeddings Armor)', () => {

@@ -76,6 +76,9 @@ features:
     dedicated_sse_targets: false         # Opt-in (Apigee Known Issue #449012244): split TargetEndpoints into non-SSE + *-sse targets
   security:
     sanitize_upstream_errors: false      # Opt-in: set true to scrub GCP project IDs/SA emails/URLs from unrecovered upstream 4xx/5xx errors and normalize non-JSON/cross-protocol errors
+  responses:
+    allow_hosted_tools: false            # Fail-closed: blocks hosted tools (web_search_preview, code_interpreter, file_search, image_generation, mcp, computer_use_preview)
+    allow_upstream_store: false          # Fail-closed: rejects explicit store: true (400) and injects store: false when omitted
   quotas:
     enabled: true
     synchronous: true                      # Default true for immediate cross-pod accuracy; set false on individual quotas to use async L1 batching (QuotaAsyncBatchUpdater)
@@ -234,6 +237,10 @@ endpoints:
     enabled: true
     name: "openai-compat"
     base_path: "/v1/chat/completions"
+  openai_responses:
+    enabled: false                         # Opt-in in Phase 1: enable for Codex CLI / OpenAI Responses native pass-through backends
+    name: "openai-responses"
+    base_path: "/v1/responses"
   openai_embeddings:
     enabled: true
     name: "openai-embeddings"
@@ -501,9 +508,59 @@ models:
   #   format: "openai"
   #   custom_url: "https://vllm.internal.corp/v1/chat/completions"
   #   upstream_model: "meta-llama/Llama-4-Maverick-17B-128E-Instruct"
+  #   supports_responses: true             # Opt-in for BYO vLLM/Ollama servers implementing /v1/responses
   #   auth:
   #     type: "bearer"
   #     token_ref: "propertyset.provider_keys.vllm_api_key"
   #   pricing:
   #     input_rate: 0.050
   #     output_rate: 0.150
+  #
+  # --- Recipe 5: Native OpenAI Responses Backends (Codex CLI / POST /v1/responses) ---
+  # Enable endpoints.openai_responses.enabled: true above when using these recipes.
+  #
+  # 5a. Direct OpenAI (GPT-5.3 Codex / codex-mini-latest):
+  # - name: "gpt-5.3-codex"
+  #   displayName: "OpenAI GPT-5.3 Codex"
+  #   publisher: "openai"
+  #   target: "openai-custom"
+  #   format: "openai"
+  #   custom_url: "https://api.openai.com/v1/chat/completions"
+  #   responses_url: "https://api.openai.com/v1/responses"
+  #   supports_responses: true
+  #   auth:
+  #     type: "bearer"
+  #     token_ref: "propertyset.provider_keys.openai_api_key"
+  #   pricing:
+  #     input_rate: 1.750
+  #     output_rate: 14.000
+  #     cache_read_rate: 0.175
+  #
+  # 5b. Microsoft Foundry (/openai/v1/responses):
+  # - name: "foundry-gpt-5-codex"
+  #   displayName: "Microsoft Foundry GPT-5 Codex"
+  #   publisher: "openai"
+  #   target: "openai-custom"
+  #   format: "openai"
+  #   responses_url: "https://my-resource.services.ai.azure.com/openai/v1/responses"
+  #   supports_responses: true
+  #   auth:
+  #     type: "header"
+  #     header_name: "api-key"
+  #     token_ref: "propertyset.provider_keys.foundry_api_key"
+  #   pricing:
+  #     input_rate: 1.750
+  #     output_rate: 14.000
+  #     cache_read_rate: 0.175
+  #
+  # 5c. Vertex AI OpenMaaS (/endpoints/openapi/responses, GCP IAM Auth):
+  # - name: "gpt-oss-120b-maas"
+  #   displayName: "GPT-OSS 120B (Vertex AI OpenMaaS)"
+  #   publisher: "openai"
+  #   target: "gemini-openai-compat"
+  #   format: "openai"
+  #   region: "us-central1"
+  #   supports_responses: true
+  #   pricing:
+  #     input_rate: 0.150
+  #     output_rate: 0.600

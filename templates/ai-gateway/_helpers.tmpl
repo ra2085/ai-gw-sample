@@ -224,8 +224,8 @@ alias.{{ (printf "%v" $alias) | replace ":" "\\:" }}={{ $targetStr }}
 {{- range $.Values.models }}
 {{- $mKey := (printf "%v" .name) | replace ":" "\\:" }}
 # --- {{ .displayName | default .name }} ---
-{{ $mKey }}.publisher={{ if .publisher }}{{ .publisher }}{{ else if eq .format "anthropic" }}anthropic{{ else if and (eq .format "openai") (or (not .custom_url) (contains "api.openai.com" .custom_url) (contains ".openai.com/" .custom_url)) }}openai{{ else if .custom_url }}custom{{ else }}google{{ end }}
-{{ $mKey }}.target={{ if .target }}{{ .target }}{{ else if eq .format "anthropic" }}claude{{ else if or (eq .publisher "openai") (and .custom_url (not (contains "googleapis.com" .custom_url))) }}openai-custom{{ else if eq .format "openai" }}gemini-openai-compat{{ else }}gemini{{ end }}
+{{ $mKey }}.publisher={{ if .publisher }}{{ .publisher }}{{ else if eq .format "anthropic" }}anthropic{{ else if and (eq .format "openai") (or (and (not .custom_url) (not .responses_url)) (and .custom_url (or (contains "api.openai.com" .custom_url) (contains ".openai.com/" .custom_url))) (and .responses_url (or (contains "api.openai.com" .responses_url) (contains ".openai.com/" .responses_url)))) }}openai{{ else if or .custom_url .responses_url }}custom{{ else }}google{{ end }}
+{{ $mKey }}.target={{ if .target }}{{ .target }}{{ else if eq .format "anthropic" }}claude{{ else if or (eq .publisher "openai") (and .custom_url (not (contains "googleapis.com" .custom_url))) (and .responses_url (not (contains "googleapis.com" .responses_url))) }}openai-custom{{ else if eq .format "openai" }}gemini-openai-compat{{ else }}gemini{{ end }}
 {{ $mKey }}.endpoint={{ .endpoint | default .region | default "global" }}
 {{ $mKey }}.model={{ .region | default "global" }}
 {{ $mKey }}.format={{ .format | default "gemini" }}
@@ -236,6 +236,12 @@ alias.{{ (printf "%v" $alias) | replace ":" "\\:" }}={{ $targetStr }}
 {{- end }}
 {{- if .custom_url }}
 {{ $mKey }}.url={{ .custom_url }}
+{{- end }}
+{{- if .responses_url }}
+{{ $mKey }}.responses_url={{ .responses_url }}
+{{- end }}
+{{- if and (hasKey . "supports_responses") (ne .supports_responses nil) }}
+{{ $mKey }}.supports_responses={{ .supports_responses }}
 {{- end }}
 {{- if .upstream_model }}
 {{ $mKey }}.upstream_model={{ .upstream_model }}
@@ -435,6 +441,9 @@ allowed_media_hosts={{ $allowedMediaHosts }}
 {{- if ne $allowedUpstreamHosts "" }}
 allowed_upstream_hosts={{ $allowedUpstreamHosts }}
 {{- end }}
+responses_allow_hosted_tools={{ if and $.Values.features $.Values.features.responses (hasKey $.Values.features.responses "allow_hosted_tools") }}{{ $.Values.features.responses.allow_hosted_tools }}{{ else }}false{{ end }}
+responses_allow_upstream_store={{ if and $.Values.features $.Values.features.responses (hasKey $.Values.features.responses "allow_upstream_store") }}{{ $.Values.features.responses.allow_upstream_store }}{{ else }}false{{ end }}
+responses_base_path={{ if and $.Values.endpoints $.Values.endpoints.openai_responses $.Values.endpoints.openai_responses.base_path }}{{ $.Values.endpoints.openai_responses.base_path }}{{ else }}/v1/responses{{ end }}
 {{- if and $.Values.gateway $.Values.gateway.openai_base_url }}
 openai_base_url={{ $.Values.gateway.openai_base_url }}
 {{- end }}

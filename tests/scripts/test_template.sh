@@ -173,12 +173,125 @@ else
     exit 1
 fi
 
-if grep -q "^stream_prompt_checkpoint=false$" "$MVP_OUT/apiproxy/resources/properties/config.properties"; then
-    echo -e "${GREEN}✓ config.properties: stream_prompt_checkpoint defaults safely to false.${NC}"
+if grep -q "^stream_prompt_checkpoint=false$" "$MVP_OUT/apiproxy/resources/properties/config.properties" && \
+   grep -q "^responses_allow_hosted_tools=false$" "$MVP_OUT/apiproxy/resources/properties/config.properties" && \
+   grep -q "^responses_allow_upstream_store=false$" "$MVP_OUT/apiproxy/resources/properties/config.properties" && \
+   grep -q "^responses_base_path=/v1/responses$" "$MVP_OUT/apiproxy/resources/properties/config.properties" && \
+   [ ! -f "$MVP_OUT/apiproxy/proxies/openai-responses.xml" ]; then
+    echo -e "${GREEN}✓ config.properties: stream_prompt_checkpoint and Phase 1 responses_* defaults verified (openai-responses absent by default).${NC}"
 else
-    echo -e "${RED}✗ config.properties missing stream_prompt_checkpoint=false default!${NC}"
+    echo -e "${RED}✗ config.properties missing Phase 1 responses_* defaults or openai-responses rendered unexpectedly!${NC}"
     exit 1
 fi
+
+# 4b. Opt-in OpenAI Responses Render Profiles (Temp-Staged to Preserve Tracked PropertySets)
+echo -e "\n${YELLOW}Step 4b: Validating Opt-In OpenAI Responses Render Profiles (3 Temp-Staged Variants)...${NC}"
+RSP_STAGE_1="$TMP_DIR/stage_rsp_baseline"
+cp -R "$REPO_ROOT/templates/ai-gateway" "$RSP_STAGE_1"
+python3 - "$RSP_STAGE_1/values.yaml" << 'PYEOF'
+import sys
+p = sys.argv[1]
+txt = open(p).read()
+txt = txt.replace('  openai_responses:\n    enabled: false', '  openai_responses:\n    enabled: true', 1)
+txt += """
+  - name: "gpt-5.3-codex"
+    displayName: "GPT-5.3 Codex"
+    publisher: "openai"
+    target: "openai-custom"
+    format: "openai"
+    responses_url: "https://api.openai.com/v1/responses"
+    supports_responses: true
+    pricing:
+      input_rate: 1.750
+      output_rate: 14.000
+  - name: "legacy-chat-only"
+    displayName: "Legacy Chat Only"
+    publisher: "openai"
+    target: "openai-custom"
+    format: "openai"
+    custom_url: "https://api.openai.com/v1/chat/completions"
+    supports_responses: false
+    pricing:
+      input_rate: 1.000
+      output_rate: 2.000
+"""
+open(p, 'w').write(txt)
+PYEOF
+RSP_OUT_1="$TMP_DIR/rsp_baseline_bundle"
+$APIGEE_GEN render apiproxy --template "$RSP_STAGE_1/apiproxy.yaml" --values "$RSP_STAGE_1/values.yaml" --output "$RSP_OUT_1" --validate=true
+RSP1_PROXIES=$(find "$RSP_OUT_1/apiproxy/proxies" -name "*.xml" | wc -l | tr -d ' ')
+RSP1_TARGETS=$(find "$RSP_OUT_1/apiproxy/targets" -name "*.xml" | wc -l | tr -d ' ')
+RSP1_POLICIES=$(find "$RSP_OUT_1/apiproxy/policies" -name "*.xml" | wc -l | tr -d ' ')
+RSP1_DFR=$(grep -l "<DefaultFaultRule" "$RSP_OUT_1/apiproxy/proxies/"*.xml "$RSP_OUT_1/apiproxy/targets/"*.xml | wc -l | tr -d ' ')
+RSP1_LOC="$RSP_OUT_1/apiproxy/resources/properties/model_locations.properties"
+if [ "$RSP1_PROXIES" -eq 6 ] && [ "$RSP1_TARGETS" -eq 5 ] && [ "$RSP1_POLICIES" -eq 62 ] && [ "$RSP1_DFR" -eq 11 ] && \
+   grep -q "^gpt-5.3-codex.responses_url=https://api.openai.com/v1/responses$" "$RSP1_LOC" && \
+   grep -q "^gpt-5.3-codex.supports_responses=true$" "$RSP1_LOC" && \
+   grep -q "^legacy-chat-only.supports_responses=false$" "$RSP1_LOC" && \
+   ! grep -q "EV-ExtractMetadataNonStreamingOpenAI" "$RSP_OUT_1/apiproxy/proxies/openai-responses.xml"; then
+    echo -e "${GREEN}✓ Opt-in Responses baseline verified (6 Proxies, 5 Targets, 62 Policies, 11 DefaultFaultRules, supports_responses true/false emitted).${NC}"
+else
+    echo -e "${RED}✗ Opt-in Responses baseline check failed (P=$RSP1_PROXIES T=$RSP1_TARGETS Pol=$RSP1_POLICIES DFR=$RSP1_DFR)!${NC}"
+    exit 1
+fi
+
+RSP_STAGE_2="$TMP_DIR/stage_rsp_sse"
+cp -R "$RSP_STAGE_1" "$RSP_STAGE_2"
+python3 - "$RSP_STAGE_2/values.yaml" << 'PYEOF'
+import sys
+p = sys.argv[1]
+txt = open(p).read().replace('dedicated_sse_targets: false', 'dedicated_sse_targets: true', 1)
+open(p, 'w').write(txt)
+PYEOF
+RSP_OUT_2="$TMP_DIR/rsp_sse_bundle"
+$APIGEE_GEN render apiproxy --template "$RSP_STAGE_2/apiproxy.yaml" --values "$RSP_STAGE_2/values.yaml" --output "$RSP_OUT_2" --validate=true
+RSP2_TARGETS=$(find "$RSP_OUT_2/apiproxy/targets" -name "*.xml" | wc -l | tr -d ' ')
+RSP2_DFR=$(grep -l "<DefaultFaultRule" "$RSP_OUT_2/apiproxy/proxies/"*.xml "$RSP_OUT_2/apiproxy/targets/"*.xml | wc -l | tr -d ' ')
+python3 - "$RSP_OUT_2/apiproxy" << 'PYEOF'
+import glob, os, re, sys
+root = sys.argv[1]
+resp_xml = open(os.path.join(root, 'proxies/openai-responses.xml')).read()
+routes = re.findall(r'<RouteRule\s+name="([^"]+)"', resp_xml)
+assert routes == ['openai-custom-sse', 'gemini-openai-compat-sse', 'openai-custom', 'gemini-openai-compat'], f"Bad openai-responses RouteRule order: {routes}"
+for sse_target in glob.glob(os.path.join(root, 'targets/*-sse.xml')):
+    txml = open(sse_target).read()
+    pf = re.search(r'<PostFlow[^>]*>.*?</PostFlow>', txml, re.S)
+    assert pf is not None, f"Missing PostFlow in {sse_target}"
+    pf_resp = re.search(r'<Response>(.*?)</Response>', pf.group(0), re.S)
+    if pf_resp is not None:
+        assert '<Step>' not in pf_resp.group(1), f"SSE target {sse_target} must have zero PostFlow Response steps"
+PYEOF
+if [ "$RSP2_TARGETS" -eq 10 ] && [ "$RSP2_DFR" -eq 16 ]; then
+    echo -e "${GREEN}✓ Opt-in Responses + dedicated_sse_targets verified (10 Targets, 16 DefaultFaultRules, *-sse RouteRule order & empty *-sse PostFlow).${NC}"
+else
+    echo -e "${RED}✗ Opt-in Responses + dedicated_sse_targets check failed (T=$RSP2_TARGETS DFR=$RSP2_DFR)!${NC}"
+    exit 1
+fi
+
+RSP_STAGE_3="$TMP_DIR/stage_rsp_all_streaming"
+cp -R "$RSP_STAGE_1" "$RSP_STAGE_3"
+python3 - "$RSP_STAGE_3/values.yaml" << 'PYEOF'
+import sys
+p = sys.argv[1]
+txt = open(p).read()
+txt = txt.replace('  model_armor:\n    enabled: false', '  model_armor:\n    enabled: true', 1)
+txt = txt.replace('    secondary_window:\n      enabled: false', '    secondary_window:\n      enabled: true', 1)
+txt = txt.replace('    concurrency:\n      enabled: false', '    concurrency:\n      enabled: true', 1)
+open(p, 'w').write(txt)
+PYEOF
+RSP_OUT_3="$TMP_DIR/rsp_all_streaming_bundle"
+$APIGEE_GEN render apiproxy --template "$RSP_STAGE_3/apiproxy.yaml" --values "$RSP_STAGE_3/values.yaml" --output "$RSP_OUT_3" --validate=true
+python3 - "$RSP_OUT_3/apiproxy" << 'PYEOF'
+import glob, os, re, sys
+root = sys.argv[1]
+for target in glob.glob(os.path.join(root, 'targets/*.xml')):
+    txml = open(target).read()
+    ef = re.search(r'<EventFlow[^>]*>.*?</EventFlow>', txml, re.S)
+    if ef:
+        steps = re.findall(r'<Step>', ef.group(0))
+        assert len(steps) <= 5, f"{target} EventFlow has {len(steps)} steps (> 5)"
+PYEOF
+echo -e "${GREEN}✓ Opt-in Responses + all optional streaming features verified (<= 5 EventFlow steps on all targets).${NC}"
 
 # 5. Test Minimal Quickstart Template Rendering
 echo -e "\n${YELLOW}Step 5: Testing Minimal Quickstart Template (20 lines)...${NC}"

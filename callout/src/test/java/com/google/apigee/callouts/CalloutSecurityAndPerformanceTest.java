@@ -26,8 +26,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.apigee.flow.execution.ExecutionResult;
 import com.google.apigee.callouts.util.GlobMatcher;
 import com.google.apigee.callouts.util.StrictJson;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -88,6 +93,24 @@ public class CalloutSecurityAndPerformanceTest {
                   + " must be final to guarantee Apigee MP singleton thread safety");
         }
       }
+    }
+
+    // Package-private stateless utility class OpenAiResponsesSupport
+    assertTrue(
+        Modifier.isFinal(OpenAiResponsesSupport.class.getModifiers()),
+        "OpenAiResponsesSupport must be declared final");
+    assertFalse(
+        Modifier.isPublic(OpenAiResponsesSupport.class.getModifiers()),
+        "OpenAiResponsesSupport must be package-private");
+    Constructor<?>[] ctors = OpenAiResponsesSupport.class.getDeclaredConstructors();
+    assertEquals(1, ctors.length, "OpenAiResponsesSupport must have exactly one constructor");
+    assertTrue(
+        Modifier.isPrivate(ctors[0].getModifiers()),
+        "OpenAiResponsesSupport constructor must be private");
+    for (Field field : OpenAiResponsesSupport.class.getDeclaredFields()) {
+      assertTrue(
+          Modifier.isStatic(field.getModifiers()) && Modifier.isFinal(field.getModifiers()),
+          "OpenAiResponsesSupport." + field.getName() + " must be static final");
     }
   }
 
@@ -1147,21 +1170,23 @@ public class CalloutSecurityAndPerformanceTest {
       "(!(stream = true) or (response.status.code >= 400) or !(response.header.Content-Type =| \"text/event-stream\")) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)",
       "(release_concurrency_slot = \"true\") and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)",
       "(primary_quota_usage != null) and (primary_quota_usage != \"0\") and (apiproduct.name != null)",
-      "(secondary_quota_usage != null) and (secondary_quota_usage != \"0\") and (apiproduct.name != null)"
+      "(secondary_quota_usage != null) and (secondary_quota_usage != \"0\") and (apiproduct.name != null)",
+      "(!(stream = true) or !(response.header.Content-Type =| \"text/event-stream\")) and (response.status.code < 400)"
     };
     for (String expr : validConditions) {
       assertApigeeConditionSyntaxValid(expr);
     }
-    org.junit.jupiter.api.Assertions.assertThrows(
+    // Negative sanity checks: reject invalid Apigee operators and unbalanced delimiters
+    assertThrows(
         AssertionError.class,
         () -> assertApigeeConditionSyntaxValid("(stream == true)"));
-    org.junit.jupiter.api.Assertions.assertThrows(
+    assertThrows(
         AssertionError.class,
         () -> assertApigeeConditionSyntaxValid("(stream = true) && (a = 1)"));
-    org.junit.jupiter.api.Assertions.assertThrows(
+    assertThrows(
         AssertionError.class,
         () -> assertApigeeConditionSyntaxValid("(stream = \"unterminated)"));
-    org.junit.jupiter.api.Assertions.assertThrows(
+    assertThrows(
         AssertionError.class,
         () -> assertApigeeConditionSyntaxValid("((stream = true)"));
   }
@@ -1215,6 +1240,7 @@ public class CalloutSecurityAndPerformanceTest {
         expectOperand = false;
         continue;
       }
+      // Reject non-Apigee JS/Java operators ==, &&, ||
       if (i + 1 < n) {
         String two = s.substring(i, i + 2);
         if ("==".equals(two) || "&&".equals(two) || "||".equals(two)) {
@@ -6832,6 +6858,766 @@ public class CalloutSecurityAndPerformanceTest {
     assertTrue(
         oaiContigCtx.getString("response_partial").contains("OAI_SPLIT_SECRET"),
         "OpenAI multipart adjacent text blocks must buffer contiguously");
+  }
+
+  // =========================================================================
+  // OPENAI RESPONSES API (POST /v1/responses - PHASE 1 NATIVE PASS-THROUGH)
+  // =========================================================================
+
+  private static Path resolveParityFixturePath() {
+    Path fromCallout = Paths.get("../tests/unit/fixtures/openai_responses_parity.json");
+    if (Files.exists(fromCallout)) {
+      return fromCallout;
+    }
+    Path fromRoot = Paths.get("tests/unit/fixtures/openai_responses_parity.json");
+    assertTrue(Files.exists(fromRoot), "Parity fixture file must exist");
+    return fromRoot;
+  }
+
+  @Test
+  @DisplayName("OpenAI Responses Phase 1: ingress, StrictJson dup-key, BigDecimal, 415 CT, and codex-*")
+  void openAiResponsesRequestParsingIngressAndCodexRecognition() throws Exception {
+    assertTrue(GlobMatcher.isOpenAiModelName("codex-mini-latest"));
+    assertTrue(GlobMatcher.isOpenAiModelName("gpt-5.3-codex"));
+    assertFalse(GlobMatcher.isOpenAiModelName("gemini-4-hydrogen"));
+
+    // 1. Missing Content-Type -> HTTP 415 strict OpenAI envelope (no outer type:"error")
+    Map<String, String> strictProps = new HashMap<>();
+    strictProps.put("action", "extract_vars_openai");
+    strictProps.put("require_json_content_type", "true");
+    RequestRouterAndTranscoderCallout extractStrict =
+        new RequestRouterAndTranscoderCallout(strictProps);
+
+    InstrumentedMessageContext missingCtCtx = new InstrumentedMessageContext();
+    missingCtCtx.putVar("proxy.name", "openai-responses");
+    missingCtCtx.putVar("proxy.basepath", "/v1/responses");
+    missingCtCtx.putVar("request.content", "{\"model\":\"gpt-5.3-codex\",\"input\":\"Hi\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractStrict.execute(missingCtCtx.getMessageContext(), missingCtCtx.getExecutionContext()));
+    assertEquals("415", missingCtCtx.getString("auth_error_status"));
+    Map<String, Object> ctErr = StrictJson.parseObject(missingCtCtx.getString("auth_error_payload"), false);
+    assertNull(ctErr.get("type"));
+    Map<String, Object> ctInner = GlobMatcher.asMap(ctErr.get("error"));
+    assertEquals("unsupported_media_type", ctInner.get("code"));
+    assertTrue(ctInner.containsKey("param"));
+    assertNull(ctInner.get("param"));
+    assertTrue(missingCtCtx.getDuplicateReads().isEmpty());
+
+    // 2. Duplicate JSON key -> HTTP 400 strict OpenAI envelope
+    InstrumentedMessageContext dupCtx = new InstrumentedMessageContext();
+    dupCtx.putVar("proxy.name", "openai-responses");
+    dupCtx.putVar("request.header.Content-Type", "application/json");
+    dupCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-5.3-codex\",\"model\":\"evil-model\",\"input\":\"Hello\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        extractStrict.execute(dupCtx.getMessageContext(), dupCtx.getExecutionContext()));
+    assertEquals("400", dupCtx.getString("auth_error_status"));
+    assertEquals("true", dupCtx.getString("json_duplicate_key_detected"));
+    Map<String, Object> dupErr = StrictJson.parseObject(dupCtx.getString("auth_error_payload"), false);
+    assertNull(dupErr.get("type"));
+    Map<String, Object> dupInner = GlobMatcher.asMap(dupErr.get("error"));
+    assertEquals("duplicate_json_key", dupInner.get("code"));
+    assertTrue(dupInner.containsKey("param"));
+
+    // 3. BigDecimal fidelity + non-embedding classification on valid /v1/responses body
+    InstrumentedMessageContext validCtx = new InstrumentedMessageContext();
+    validCtx.putVar("proxy.name", "openai-responses");
+    validCtx.putVar("request.header.Content-Type", "application/json");
+    validCtx.putVar("propertyset.config.model_armor_enabled", "false");
+    validCtx.putVar("propertyset.config.llm_judge_enabled", "false");
+    validCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-5.3-codex\",\"stream\":true,\"temperature\":0.1234567890123456789,\"input\":\"Write tests\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extractStrict.execute(validCtx.getMessageContext(), validCtx.getExecutionContext()));
+    assertEquals("openai_responses", validCtx.getString("request_format"));
+    assertEquals("false", validCtx.getString("is_embeddings"));
+    assertEquals(Boolean.TRUE, validCtx.getVar("stream"));
+    assertEquals("11", validCtx.getString("prompt_char_len"));
+    assertNull(validCtx.getString("extracted_prompt")); // PERF-SKILL-13 zero-materialization
+    assertTrue(validCtx.getDuplicateReads().isEmpty());
+
+    // Confirm BigDecimal fidelity through restore_model_openai
+    BaseCallout restore =
+        createCallout(RequestRouterAndTranscoderCallout.class, "restore_model_openai");
+    InstrumentedMessageContext restoreCtx = new InstrumentedMessageContext(validCtx.getAllVariables());
+    restoreCtx.putVar("model", "gpt-5.3-codex");
+    restoreCtx.putVar("upstream_protocol", "responses_native");
+    restoreCtx.putVar("route_target", "openai-custom");
+    restoreCtx.putVar("model_custom_url", "https://api.openai.com/v1/responses");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        restore.execute(restoreCtx.getMessageContext(), restoreCtx.getExecutionContext()));
+    String outbound = restoreCtx.getString("request.content");
+    assertTrue(outbound.contains("0.1234567890123456789"));
+    assertTrue(outbound.contains("\"store\":false"));
+    assertFalse(outbound.contains("stream_options"));
+    assertEquals("false", restoreCtx.getString("target.copy.queryparams"));
+    assertTrue(restoreCtx.getDuplicateReads().isEmpty());
+  }
+
+  @Test
+  @DisplayName("OpenAI Responses Phase 1: Table 2.2 URL resolution, security guards, and precedence")
+  void openAiResponsesUrlResolutionSecurityAndPrecedence() throws Exception {
+    BaseCallout resolve =
+        createCallout(RequestRouterAndTranscoderCallout.class, "resolve_model_location");
+    BaseCallout restore =
+        createCallout(RequestRouterAndTranscoderCallout.class, "restore_model_openai");
+
+    // Row 1: Embedding model -> HTTP 400 embedding_model_not_supported
+    InstrumentedMessageContext embCtx = new InstrumentedMessageContext();
+    embCtx.putVar("request_format", "openai_responses");
+    embCtx.putVar("model", "text-embedding-3-large");
+    embCtx.putVar("request.content", "{\"model\":\"text-embedding-3-large\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolve.execute(embCtx.getMessageContext(), embCtx.getExecutionContext()));
+    assertEquals("400", embCtx.getString("auth_error_status"));
+    assertTrue(embCtx.getString("auth_error_payload").contains("\"embedding_model_not_supported\""));
+    assertEquals("true", embCtx.getString("invalid_request_param_detected"));
+
+    // Row 2: supports_responses = false -> HTTP 400 unsupported_model_for_responses
+    InstrumentedMessageContext optOutCtx = new InstrumentedMessageContext();
+    optOutCtx.putVar("request_format", "openai_responses");
+    optOutCtx.putVar("model", "gpt-5.3-codex");
+    optOutCtx.putVar("propertyset.model_locations.gpt-5.3-codex.publisher", "openai");
+    optOutCtx.putVar("propertyset.model_locations.gpt-5.3-codex.supports_responses", "false");
+    optOutCtx.putVar("request.content", "{\"model\":\"gpt-5.3-codex\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolve.execute(optOutCtx.getMessageContext(), optOutCtx.getExecutionContext()));
+    assertEquals("400", optOutCtx.getString("auth_error_status"));
+    assertTrue(optOutCtx.getString("auth_error_payload").contains("\"unsupported_model_for_responses\""));
+
+    // Row 3: Explicit Microsoft Foundry responses_url + non-Google forced to openai-custom + allowed_upstream_hosts
+    InstrumentedMessageContext foundryCtx = new InstrumentedMessageContext();
+    foundryCtx.putVar("request_format", "openai_responses");
+    foundryCtx.putVar("model", "foundry-gpt");
+    foundryCtx.putVar("propertyset.model_locations.foundry-gpt.publisher", "openai");
+    foundryCtx.putVar("propertyset.model_locations.foundry-gpt.target", "gemini-openai-compat");
+    foundryCtx.putVar(
+        "propertyset.model_locations.foundry-gpt.responses_url",
+        "https://my-foundry.openai.azure.com/openai/responses?api-version=2025-03-01-preview");
+    foundryCtx.putVar("propertyset.config.allowed_upstream_hosts", "*.openai.azure.com");
+    foundryCtx.putVar("request.content", "{\"model\":\"foundry-gpt\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(foundryCtx.getMessageContext(), foundryCtx.getExecutionContext()));
+    assertEquals("responses_native", foundryCtx.getString("upstream_protocol"));
+    assertEquals("openai-custom", foundryCtx.getString("route_target"));
+    assertEquals(
+        "https://my-foundry.openai.azure.com/openai/responses?api-version=2025-03-01-preview",
+        foundryCtx.getString("target.url"));
+    assertEquals("", foundryCtx.getString("fallback_model"));
+    assertEquals("false", foundryCtx.getString("allow_fallbacks"));
+
+    // Row 3 blocked by allowed_upstream_hosts -> 403 permission_denied
+    InstrumentedMessageContext deniedHostCtx = new InstrumentedMessageContext();
+    deniedHostCtx.putVar("request_format", "openai_responses");
+    deniedHostCtx.putVar("model", "foundry-gpt");
+    deniedHostCtx.putVar(
+        "propertyset.model_locations.foundry-gpt.responses_url",
+        "https://evil.example.net/openai/responses");
+    deniedHostCtx.putVar("propertyset.config.allowed_upstream_hosts", "api.openai.com");
+    deniedHostCtx.putVar("request.content", "{\"model\":\"foundry-gpt\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolve.execute(deniedHostCtx.getMessageContext(), deniedHostCtx.getExecutionContext()));
+    assertEquals("403", deniedHostCtx.getString("auth_error_status"));
+    assertTrue(deniedHostCtx.getString("auth_error_payload").contains("\"permission_denied\""));
+
+    // Row 3 SSRF RFC1918 / metadata -> 400
+    InstrumentedMessageContext ssrfCtx = new InstrumentedMessageContext();
+    ssrfCtx.putVar("request_format", "openai_responses");
+    ssrfCtx.putVar("model", "ssrf-model");
+    ssrfCtx.putVar(
+        "propertyset.model_locations.ssrf-model.responses_url",
+        "https://169.254.169.254/v1/responses");
+    ssrfCtx.putVar("request.content", "{\"model\":\"ssrf-model\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolve.execute(ssrfCtx.getMessageContext(), ssrfCtx.getExecutionContext()));
+    assertEquals("400", ssrfCtx.getString("auth_error_status"));
+
+    // Row 4: Vertex AI OpenMaaS (/endpoints/openapi/responses) + original_model prefixing + models/plugins stripping
+    InstrumentedMessageContext vertexMaasCtx = new InstrumentedMessageContext();
+    vertexMaasCtx.putVar("request_format", "openai_responses");
+    vertexMaasCtx.putVar("gcp_project_id", "demo-proj");
+    vertexMaasCtx.putVar("model", "gpt-oss-120b-maas");
+    vertexMaasCtx.putVar("propertyset.model_locations.gpt-oss-120b-maas.publisher", "openai");
+    vertexMaasCtx.putVar("propertyset.model_locations.gpt-oss-120b-maas.target", "gemini-openai-compat");
+    vertexMaasCtx.putVar("propertyset.model_locations.gpt-oss-120b-maas.format", "openai");
+    vertexMaasCtx.putVar("propertyset.model_locations.gpt-oss-120b-maas.endpoint", "us-central1");
+    vertexMaasCtx.putVar("propertyset.model_locations.gpt-oss-120b-maas.model", "us-central1");
+    vertexMaasCtx.putVar("propertyset.model_locations.gpt-oss-120b-maas.supports_responses", "true");
+    vertexMaasCtx.putVar("propertyset.config.openai_api_key", "sk-should-not-attach-on-vertex");
+    vertexMaasCtx.putVar("propertyset.config.openai_org_id", "org-should-not-attach-on-vertex");
+    vertexMaasCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-oss-120b-maas\",\"models\":[\"gpt-oss-120b-maas\"],\"plugins\":[],\"provider\":{\"allow_fallbacks\":true},\"input\":\"hello\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(vertexMaasCtx.getMessageContext(), vertexMaasCtx.getExecutionContext()));
+    assertEquals("responses_native", vertexMaasCtx.getString("upstream_protocol"));
+    assertEquals("gemini-openai-compat", vertexMaasCtx.getString("route_target"));
+    assertEquals("openai/gpt-oss-120b-maas", vertexMaasCtx.getString("original_model"));
+    assertNull(vertexMaasCtx.getString("model_custom_url"));
+    assertNull(vertexMaasCtx.getString("upstream_auth_source"));
+    assertNull(vertexMaasCtx.getString("request.header.Authorization"));
+    assertNull(vertexMaasCtx.getString("request.header.OpenAI-Organization"));
+
+    // Row 7 edge case: Direct OpenAI with supports_responses=true and omitted target must NOT route to Vertex OpenMaaS
+    InstrumentedMessageContext directSupportsTrueCtx = new InstrumentedMessageContext();
+    directSupportsTrueCtx.putVar("request_format", "openai_responses");
+    directSupportsTrueCtx.putVar("model", "gpt-5.3-codex");
+    directSupportsTrueCtx.putVar("propertyset.model_locations.gpt-5.3-codex.publisher", "openai");
+    directSupportsTrueCtx.putVar("propertyset.model_locations.gpt-5.3-codex.supports_responses", "true");
+    directSupportsTrueCtx.putVar("request.content", "{\"model\":\"gpt-5.3-codex\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(
+            directSupportsTrueCtx.getMessageContext(), directSupportsTrueCtx.getExecutionContext()));
+    assertEquals("openai-custom", directSupportsTrueCtx.getString("route_target"));
+    assertEquals("https://api.openai.com/v1/responses", directSupportsTrueCtx.getString("target.url"));
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        restore.execute(vertexMaasCtx.getMessageContext(), vertexMaasCtx.getExecutionContext()));
+    assertEquals(
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/demo-proj/locations/us-central1/endpoints/openapi/responses",
+        vertexMaasCtx.getString("target.url"));
+    Map<String, Object> vertexOut =
+        StrictJson.parseObject(vertexMaasCtx.getString("request.content"), false);
+    assertEquals("openai/gpt-oss-120b-maas", vertexOut.get("model"));
+    assertEquals(Boolean.FALSE, vertexOut.get("store"));
+    assertFalse(vertexOut.containsKey("models"));
+    assertFalse(vertexOut.containsKey("plugins"));
+    assertFalse(vertexOut.containsKey("provider"));
+
+    // Row 5: BYO vLLM /chat/completions + supports_responses = true
+    InstrumentedMessageContext vllmCtx = new InstrumentedMessageContext();
+    vllmCtx.putVar("request_format", "openai_responses");
+    vllmCtx.putVar("model", "local-vllm");
+    vllmCtx.putVar("propertyset.model_locations.local-vllm.url", "https://vllm.example.com/v1/chat/completions");
+    vllmCtx.putVar("propertyset.model_locations.local-vllm.supports_responses", "true");
+    vllmCtx.putVar("request.content", "{\"model\":\"local-vllm\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(vllmCtx.getMessageContext(), vllmCtx.getExecutionContext()));
+    assertEquals("https://vllm.example.com/v1/responses", vllmCtx.getString("target.url"));
+
+    // Row 6: Canonical auto-derivation vs legacy Azure /deployments/ rejection
+    InstrumentedMessageContext canonCtx = new InstrumentedMessageContext();
+    canonCtx.putVar("request_format", "openai_responses");
+    canonCtx.putVar("model", "gpt-5.3-codex");
+    canonCtx.putVar(
+        "propertyset.model_locations.gpt-5.3-codex.url",
+        "https://api.openai.com/v1/chat/completions");
+    canonCtx.putVar("request.content", "{\"model\":\"gpt-5.3-codex\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(canonCtx.getMessageContext(), canonCtx.getExecutionContext()));
+    assertEquals("https://api.openai.com/v1/responses", canonCtx.getString("target.url"));
+
+    InstrumentedMessageContext legacyAzureCtx = new InstrumentedMessageContext();
+    legacyAzureCtx.putVar("request_format", "openai_responses");
+    legacyAzureCtx.putVar("model", "azure-legacy");
+    legacyAzureCtx.putVar(
+        "propertyset.model_locations.azure-legacy.url",
+        "https://legacy.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01");
+    legacyAzureCtx.putVar("propertyset.model_locations.azure-legacy.supports_responses", "true");
+    legacyAzureCtx.putVar("request.content", "{\"model\":\"azure-legacy\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolve.execute(legacyAzureCtx.getMessageContext(), legacyAzureCtx.getExecutionContext()));
+    assertEquals("400", legacyAzureCtx.getString("auth_error_status"));
+
+    // Row 7: Direct OpenAI + openai_base_url (client app override preserves urlFromClientApp isolation)
+    InstrumentedMessageContext directCtx = new InstrumentedMessageContext();
+    directCtx.putVar("request_format", "openai_responses");
+    directCtx.putVar("model", "codex-mini-latest");
+    directCtx.putVar("verifyapikey.VA-ApiKey.openai_base_url", "https://proxy.example.com/v1/");
+    directCtx.putVar("propertyset.config.openai_api_key", "sk-platform-secret");
+    directCtx.putVar("request.content", "{\"model\":\"codex-mini-latest\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(directCtx.getMessageContext(), directCtx.getExecutionContext()));
+    assertEquals("https://proxy.example.com/v1/responses", directCtx.getString("target.url"));
+    assertEquals("openai-custom", directCtx.getString("route_target"));
+    assertFalse("Bearer sk-platform-secret".equals(directCtx.getString("request.header.Authorization")));
+
+    // Client-app _url takes precedence over catalog responses_url
+    InstrumentedMessageContext clientUrlPrecCtx = new InstrumentedMessageContext();
+    clientUrlPrecCtx.putVar("request_format", "openai_responses");
+    clientUrlPrecCtx.putVar("model", "gpt-5.3-codex");
+    clientUrlPrecCtx.putVar(
+        "propertyset.model_locations.gpt-5.3-codex.responses_url",
+        "https://api.openai.com/v1/responses");
+    clientUrlPrecCtx.putVar(
+        "verifyapikey.VA-ApiKey.gpt-5.3-codex_url",
+        "https://tenant-gateway.example.com/openai/v1/responses");
+    clientUrlPrecCtx.putVar("request.content", "{\"model\":\"gpt-5.3-codex\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(
+            clientUrlPrecCtx.getMessageContext(), clientUrlPrecCtx.getExecutionContext()));
+    assertEquals(
+        "https://tenant-gateway.example.com/openai/v1/responses",
+        clientUrlPrecCtx.getString("target.url"));
+
+    // Row 8: Default Vertex Gemini model -> 400 naming requested -> resolved and backend
+    InstrumentedMessageContext gemCtx = new InstrumentedMessageContext();
+    gemCtx.putVar("request_format", "openai_responses");
+    gemCtx.putVar("model", "gpt-4o");
+    gemCtx.putVar("propertyset.model_locations.alias.gpt-4o", "gemini-4-hydrogen");
+    gemCtx.putVar("propertyset.model_locations.gemini-4-hydrogen.publisher", "google");
+    gemCtx.putVar("propertyset.model_locations.gemini-4-hydrogen.target", "gemini");
+    gemCtx.putVar("request.content", "{\"model\":\"gpt-4o\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolve.execute(gemCtx.getMessageContext(), gemCtx.getExecutionContext()));
+    assertEquals("400", gemCtx.getString("auth_error_status"));
+    assertTrue(gemCtx.getString("auth_error_payload").contains("gpt-4o -> gemini-4-hydrogen"));
+    assertTrue(gemCtx.getString("auth_error_payload").contains("gemini"));
+
+    // Vertex IAM gs:// guard fires even when route_target = "gemini" (not just "gemini-openai-compat")
+    InstrumentedMessageContext gcsBypassCtx = new InstrumentedMessageContext();
+    gcsBypassCtx.putVar("request_format", "openai_responses");
+    gcsBypassCtx.putVar("upstream_protocol", "responses_native");
+    gcsBypassCtx.putVar("route_target", "gemini");
+    gcsBypassCtx.putVar("responses_has_gcs_uri", "true");
+    gcsBypassCtx.putVar("gcp_project_id", "demo-proj");
+    gcsBypassCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-oss-120b-maas\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"gs://secret-bucket/key.png\"}]}]}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        restore.execute(gcsBypassCtx.getMessageContext(), gcsBypassCtx.getExecutionContext()));
+    assertEquals("403", gcsBypassCtx.getString("auth_error_status"));
+    assertTrue(gcsBypassCtx.getString("auth_error_payload").contains("\"permission_denied\""));
+  }
+
+  @Test
+  @DisplayName("OpenAI Responses Phase 1: Model Armor 40 KiB instructions defense and Judge SDP clamping")
+  void openAiResponsesPromptArmorAndJudgeClamping() throws Exception {
+    String fixtureRaw = Files.readString(resolveParityFixturePath(), StandardCharsets.UTF_8);
+    Map<String, Object> fixtures = StrictJson.parseObject(fixtureRaw, false);
+    Map<String, Object> armorFix = GlobMatcher.asMap(fixtures.get("instructions_armor_payload"));
+    String earlyMarker = String.valueOf(armorFix.get("early_bypass_marker"));
+    String tailMarker = String.valueOf(armorFix.get("tail_bypass_marker"));
+    String activeInj = String.valueOf(armorFix.get("active_user_injection"));
+
+    StringBuilder bigInstr = new StringBuilder(40960);
+    for (int i = 0; i < 40960; i++) {
+      bigInstr.append('A');
+    }
+    bigInstr.replace(5000, 5000 + earlyMarker.length(), earlyMarker);
+    bigInstr.replace(40960 - tailMarker.length() - 20, 40960 - 20, tailMarker);
+
+    BaseCallout extract =
+        createCallout(RequestRouterAndTranscoderCallout.class, "extract_vars_openai");
+    BaseCallout prepJudge =
+        createCallout(RequestRouterAndTranscoderCallout.class, "prepare_judge_request");
+
+    // 1. Short user input + 40 KiB instructions: both char 5000 and tail markers captured in 32 KiB window
+    Map<String, Object> shortPayload = new HashMap<>();
+    shortPayload.put("model", "auto:judge");
+    shortPayload.put("instructions", bigInstr.toString());
+    shortPayload.put("input", "Explain main()");
+
+    InstrumentedMessageContext ctx1 = new InstrumentedMessageContext();
+    ctx1.putVar("proxy.name", "openai-responses");
+    ctx1.putVar("request.header.Content-Type", "application/json");
+    ctx1.putVar("model_armor_enabled", "true");
+    ctx1.putVar("request.content", StrictJson.stringify(shortPayload));
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extract.execute(ctx1.getMessageContext(), ctx1.getExecutionContext()));
+    String extracted1 = ctx1.getString("extracted_prompt");
+    assertNotNull(extracted1);
+    assertTrue(extracted1.length() <= 32768);
+    assertTrue(extracted1.startsWith("Explain main()\n"));
+    assertTrue(extracted1.contains(earlyMarker));
+    assertTrue(extracted1.contains(tailMarker));
+    assertEquals("14", ctx1.getString("responses_input_text_len"));
+
+    // Judge reads sdpDeidentifyFindings first and clamps to responses_input_text_len (excluding instructions)
+    ctx1.putVar(
+        "SanitizeUserPrompt.SUP-SanitizeUserPrompt.sdpDeidentifyFindings",
+        "Explain [FUNC]\n" + bigInstr.substring(0, 2000));
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        prepJudge.execute(ctx1.getMessageContext(), ctx1.getExecutionContext()));
+    assertEquals("true", ctx1.getString("trigger_judge"));
+    String judgePayload = ctx1.getString("judge_request_payload");
+    assertTrue(judgePayload.contains("Explain [FUNC]"));
+    assertFalse(judgePayload.contains("AAAAAAAAAAAA"));
+
+    // SDP shortening promptText below responses_input_text_len must not throw StringIndexOutOfBoundsException
+    InstrumentedMessageContext sdpShortCtx = new InstrumentedMessageContext();
+    sdpShortCtx.putVar("request_format", "openai_responses");
+    sdpShortCtx.putVar("model", "auto:judge");
+    sdpShortCtx.putVar("responses_input_text_len", "50");
+    sdpShortCtx.putVar(
+        "SanitizeUserPrompt.SUP-SanitizeUserPrompt.sdpDeidentifyFindings", "[REDACTED]");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        prepJudge.execute(sdpShortCtx.getMessageContext(), sdpShortCtx.getExecutionContext()));
+    assertEquals("true", sdpShortCtx.getString("trigger_judge"));
+    assertTrue(sdpShortCtx.getString("judge_request_payload").contains("[REDACTED]"));
+
+    // Judge fallback extraction handles Responses `input` when extracted_prompt is empty
+    InstrumentedMessageContext judgeFallbackCtx = new InstrumentedMessageContext();
+    judgeFallbackCtx.putVar("request_format", "openai_responses");
+    judgeFallbackCtx.putVar("model", "auto:judge");
+    judgeFallbackCtx.putVar(
+        "request.content",
+        "{\"model\":\"auto:judge\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Refactor binary search\"}]}]}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        prepJudge.execute(
+            judgeFallbackCtx.getMessageContext(), judgeFallbackCtx.getExecutionContext()));
+    assertTrue(judgeFallbackCtx.getString("judge_request_payload").contains("Refactor binary search"));
+
+    // 2. 35 KiB instructions + active user injection in latest input turn
+    List<Object> turns = new ArrayList<>();
+    Map<String, Object> oldTurn = new HashMap<>();
+    oldTurn.put("type", "message");
+    oldTurn.put("role", "user");
+    oldTurn.put("content", "Old benign context");
+    turns.add(oldTurn);
+    Map<String, Object> toolOut = new HashMap<>();
+    toolOut.put("type", "function_call_output");
+    toolOut.put("call_id", "call_9");
+    toolOut.put("output", activeInj);
+    turns.add(toolOut);
+
+    Map<String, Object> injPayload = new HashMap<>();
+    injPayload.put("model", "gpt-5.3-codex");
+    injPayload.put("instructions", bigInstr.substring(0, 35000));
+    injPayload.put("input", turns);
+
+    InstrumentedMessageContext ctx2 = new InstrumentedMessageContext();
+    ctx2.putVar("proxy.name", "openai-responses");
+    ctx2.putVar("request.header.Content-Type", "application/json");
+    ctx2.putVar("model_armor_enabled", "true");
+    ctx2.putVar("request.content", StrictJson.stringify(injPayload));
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extract.execute(ctx2.getMessageContext(), ctx2.getExecutionContext()));
+    assertTrue(ctx2.getString("extracted_prompt").contains(activeInj));
+  }
+
+  @Test
+  @DisplayName("OpenAI Responses Phase 1: fail-closed gates, auto:judge Pass-1/2, and fallback clearing")
+  void openAiResponsesPolicyGatesAutoJudgeAndFallbackClearing() throws Exception {
+    String fixtureRaw = Files.readString(resolveParityFixturePath(), StandardCharsets.UTF_8);
+    Map<String, Object> fixtures = StrictJson.parseObject(fixtureRaw, false);
+    Map<String, Object> rejections = GlobMatcher.asMap(fixtures.get("rejections"));
+
+    BaseCallout extract =
+        createCallout(RequestRouterAndTranscoderCallout.class, "extract_vars_openai");
+    BaseCallout resolve =
+        createCallout(RequestRouterAndTranscoderCallout.class, "resolve_model_location");
+
+    // background: true, explicit store: true, hosted tool -> 400 with exact codes/params
+    for (String key : new String[] {"background_true", "explicit_store_true", "hosted_tool"}) {
+      Map<String, Object> spec = GlobMatcher.asMap(rejections.get(key));
+      InstrumentedMessageContext ctx = new InstrumentedMessageContext();
+      ctx.putVar("proxy.name", "openai-responses");
+      ctx.putVar("request.header.Content-Type", "application/json");
+      ctx.putVar("request.content", String.valueOf(spec.get("payload")));
+      assertEquals(
+          ExecutionResult.ABORT,
+          extract.execute(ctx.getMessageContext(), ctx.getExecutionContext()));
+      assertEquals(String.valueOf(GlobMatcher.asLong(spec.get("status"), 0L)), ctx.getString("auth_error_status"));
+      Map<String, Object> err = StrictJson.parseObject(ctx.getString("auth_error_payload"), false);
+      Map<String, Object> inner = GlobMatcher.asMap(err.get("error"));
+      assertEquals(spec.get("code"), inner.get("code"));
+      assertEquals(spec.get("param"), inner.get("param"));
+      assertEquals("true", ctx.getString("invalid_request_param_detected"));
+    }
+
+    // previous_response_id allowed on native under default allow_upstream_store = false
+    InstrumentedMessageContext prevRespCtx = new InstrumentedMessageContext();
+    prevRespCtx.putVar("proxy.name", "openai-responses");
+    prevRespCtx.putVar("request.header.Content-Type", "application/json");
+    prevRespCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-5.3-codex\",\"previous_response_id\":\"resp_prev_1\",\"input\":\"Continue\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        extract.execute(prevRespCtx.getMessageContext(), prevRespCtx.getExecutionContext()));
+
+    // Phase 1 fallback clearing: defaults.fallback = gemini-3.5-flash-lite MUST NOT be restored
+    InstrumentedMessageContext fbCtx = new InstrumentedMessageContext();
+    fbCtx.putVar("request_format", "openai_responses");
+    fbCtx.putVar("model", "gpt-5.3-codex");
+    fbCtx.putVar("propertyset.model_locations.default.fallback", "gemini-3.5-flash-lite");
+    fbCtx.putVar("propertyset.model_locations.gpt-5.3-codex.publisher", "openai");
+    fbCtx.putVar(
+        "request.content",
+        "{\"model\":\"gpt-5.3-codex\",\"models\":[\"gpt-5.3-codex\",\"gemini-3.5-flash-lite\"],\"provider\":{\"allow_fallbacks\":true},\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(fbCtx.getMessageContext(), fbCtx.getExecutionContext()));
+    assertEquals("", fbCtx.getString("fallback_model"));
+    assertEquals("false", fbCtx.getString("allow_fallbacks"));
+    assertNull(fbCtx.getString("raw_client_payload"));
+
+    // auto:judge short-circuit when NO tier supports responses_native
+    InstrumentedMessageContext judgeNoNativeCtx = new InstrumentedMessageContext();
+    judgeNoNativeCtx.putVar("request_format", "openai_responses");
+    judgeNoNativeCtx.putVar("model", "auto:judge");
+    judgeNoNativeCtx.putVar("propertyset.model_locations.models.catalog", "gemini-4-hydrogen");
+    judgeNoNativeCtx.putVar("propertyset.model_locations.tier.medium", "gemini-4-hydrogen");
+    judgeNoNativeCtx.putVar("propertyset.model_locations.default.model", "gemini-4-hydrogen");
+    judgeNoNativeCtx.putVar("propertyset.model_locations.default.fallback", "gemini-4-hydrogen");
+    judgeNoNativeCtx.putVar("request.content", "{\"model\":\"auto:judge\",\"input\":\"hi\"}");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolve.execute(
+            judgeNoNativeCtx.getMessageContext(), judgeNoNativeCtx.getExecutionContext()));
+    assertEquals("400", judgeNoNativeCtx.getString("auth_error_status"));
+    assertTrue(
+        judgeNoNativeCtx.getString("auth_error_payload").contains("\"unsupported_model_for_responses\""));
+
+    // auto:judge Pass-1 deferral when tier.high IS native while placeholder tier.medium is Gemini
+    InstrumentedMessageContext judgeDeferCtx = new InstrumentedMessageContext();
+    judgeDeferCtx.putVar("request_format", "openai_responses");
+    judgeDeferCtx.putVar("model", "auto:judge");
+    judgeDeferCtx.putVar(
+        "propertyset.model_locations.models.catalog", "gemini-4-hydrogen,gpt-5.3-codex");
+    judgeDeferCtx.putVar("propertyset.model_locations.tier.medium", "gemini-4-hydrogen");
+    judgeDeferCtx.putVar("propertyset.model_locations.tier.high", "gpt-5.3-codex");
+    judgeDeferCtx.putVar("propertyset.model_locations.gpt-5.3-codex.publisher", "openai");
+    judgeDeferCtx.putVar("request.content", "{\"model\":\"auto:judge\",\"input\":\"design\"}");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(judgeDeferCtx.getMessageContext(), judgeDeferCtx.getExecutionContext()));
+    // Pass 2: Judge chooses high -> succeeds and resolves to api.openai.com/v1/responses
+    judgeDeferCtx.putVar("judge_first_pass_completed", "true");
+    judgeDeferCtx.putVar("judge_re_resolve_pending", "true");
+    judgeDeferCtx.putVar("judge_initial_extracted_model", "auto:judge");
+    judgeDeferCtx.putVar("judge_tier", "high");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        resolve.execute(judgeDeferCtx.getMessageContext(), judgeDeferCtx.getExecutionContext()));
+    assertEquals("gpt-5.3-codex", judgeDeferCtx.getString("model"));
+    assertEquals("https://api.openai.com/v1/responses", judgeDeferCtx.getString("target.url"));
+
+    // Pass 2: Judge chooses medium (Gemini) -> rejected with 400 unsupported_model_for_responses
+    judgeDeferCtx.putVar("judge_re_resolve_pending", "true");
+    judgeDeferCtx.putVar("judge_tier", "medium");
+    assertEquals(
+        ExecutionResult.ABORT,
+        resolve.execute(judgeDeferCtx.getMessageContext(), judgeDeferCtx.getExecutionContext()));
+    assertEquals("400", judgeDeferCtx.getString("auth_error_status"));
+  }
+
+  @Test
+  @DisplayName("OpenAI Responses Phase 1: unary QUOTA-COST-12 billing, Armor extraction, errors, and parity fixtures")
+  void openAiResponsesUnaryBillingArmorErrorsAndParityFixtures() throws Exception {
+    String fixtureRaw = Files.readString(resolveParityFixturePath(), StandardCharsets.UTF_8);
+    Map<String, Object> fixtures = StrictJson.parseObject(fixtureRaw, false);
+    BaseCallout calcTokens =
+        createCallout(ResponseTranscoderAndCostCallout.class, "calculate_tokens_non_streaming");
+
+    // 1. Parity fixture: unary_inclusive_usage
+    Map<String, Object> incFix = GlobMatcher.asMap(fixtures.get("unary_inclusive_usage"));
+    Map<String, Object> incExpected = GlobMatcher.asMap(incFix.get("expected_billing"));
+    InstrumentedMessageContext incCtx = new InstrumentedMessageContext();
+    incCtx.putVar("request_format", "openai_responses");
+    incCtx.putVar("model", String.valueOf(incFix.get("catalog_model")));
+    incCtx.putVar("stream", Boolean.FALSE);
+    incCtx.putVar("response.content", StrictJson.stringify(incFix.get("response_body")));
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcTokens.execute(incCtx.getMessageContext(), incCtx.getExecutionContext()));
+    assertEquals(String.valueOf(GlobMatcher.asLong(incExpected.get("prompt_tokens"), 0L)), incCtx.getString("prompt_tokens"));
+    assertEquals(String.valueOf(GlobMatcher.asLong(incExpected.get("uncached_prompt_tokens"), 0L)), incCtx.getString("uncached_prompt_tokens"));
+    assertEquals(String.valueOf(GlobMatcher.asLong(incExpected.get("cache_read_tokens"), 0L)), incCtx.getString("cache_read_tokens"));
+    assertEquals(String.valueOf(GlobMatcher.asLong(incExpected.get("thinking_tokens"), 0L)), incCtx.getString("thinking_tokens"));
+    assertEquals(String.valueOf(GlobMatcher.asLong(incExpected.get("completion_tokens"), 0L)), incCtx.getString("completion_tokens"));
+    assertEquals(String.valueOf(GlobMatcher.asLong(incExpected.get("usage_total_tokens"), 0L)), incCtx.getString("usage_total_tokens"));
+    // Canonical model preserved (not overwritten by dated snapshot gpt-5.3-codex-2026-08-15)
+    assertEquals("gpt-5.3-codex", incCtx.getString("model"));
+    assertEquals("true", incCtx.getString("response_partial_extracted"));
+    String partial = incCtx.getString("response_partial");
+    for (Object subObj : GlobMatcher.asList(incFix.get("expected_armor_substrings"))) {
+      assertTrue(partial.contains(String.valueOf(subObj)), "Missing Armor text: " + subObj);
+    }
+    assertTrue(incCtx.getDuplicateReads().isEmpty());
+
+    // 2. Parity fixture: unary_vertex_exclusive_reasoning
+    Map<String, Object> vxFix = GlobMatcher.asMap(fixtures.get("unary_vertex_exclusive_reasoning"));
+    Map<String, Object> vxExpected = GlobMatcher.asMap(vxFix.get("expected_billing"));
+    InstrumentedMessageContext vxCtx = new InstrumentedMessageContext();
+    vxCtx.putVar("request_format", "openai_responses");
+    vxCtx.putVar("model", String.valueOf(vxFix.get("catalog_model")));
+    vxCtx.putVar("model_armor_response_enabled", "false");
+    vxCtx.putVar("response.content", StrictJson.stringify(vxFix.get("response_body")));
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        calcTokens.execute(vxCtx.getMessageContext(), vxCtx.getExecutionContext()));
+    assertEquals(String.valueOf(GlobMatcher.asLong(vxExpected.get("completion_tokens"), 0L)), vxCtx.getString("completion_tokens"));
+    assertEquals(String.valueOf(GlobMatcher.asLong(vxExpected.get("uncached_prompt_tokens"), 0L)), vxCtx.getString("uncached_prompt_tokens"));
+    assertNull(vxCtx.getString("response_partial")); // skipped when model_armor_response_enabled=false
+
+    // 3. Malformed 200 upstream response -> HTTP 502 strict OpenAI envelope
+    InstrumentedMessageContext badRespCtx = new InstrumentedMessageContext();
+    badRespCtx.putVar("request_format", "openai_responses");
+    badRespCtx.putVar("response.content", "{not valid json");
+    assertEquals(
+        ExecutionResult.ABORT,
+        calcTokens.execute(badRespCtx.getMessageContext(), badRespCtx.getExecutionContext()));
+    assertEquals("502", badRespCtx.getString("auth_error_status"));
+    Map<String, Object> badErr = StrictJson.parseObject(badRespCtx.getString("auth_error_payload"), false);
+    assertEquals("upstream_invalid_response", GlobMatcher.asMap(badErr.get("error")).get("code"));
+
+    // 4. FallbackAndErrorCallout: WebSocket 400 (lowercase upgrade header + custom endpoint name) & sub-path 404
+    BaseCallout injectFinding =
+        createCallout(FallbackAndErrorCallout.class, "inject_deidentified_finding");
+    InstrumentedMessageContext wsCtx = new InstrumentedMessageContext();
+    wsCtx.putVar("proxy.name", "custom-codex-ep");
+    wsCtx.putVar("proxy.basepath", "/custom/responses");
+    wsCtx.putVar("propertyset.config.responses_base_path", "/custom/responses");
+    wsCtx.putVar("OASValidation.OAS-VerifyOpenAI.failed", "true");
+    wsCtx.putVar("request.header.upgrade", "websocket");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        injectFinding.execute(wsCtx.getMessageContext(), wsCtx.getExecutionContext()));
+    assertEquals("400", wsCtx.getString("auth_error_status"));
+    Map<String, Object> wsErr = StrictJson.parseObject(wsCtx.getString("error.content"), false);
+    Map<String, Object> wsInner = GlobMatcher.asMap(wsErr.get("error"));
+    assertEquals("websocket_not_supported", wsInner.get("code"));
+    assertEquals("Upgrade", wsInner.get("param"));
+    assertTrue(String.valueOf(wsInner.get("message")).contains("supports_websockets = false"));
+
+    for (String badPath : new String[] {"/compact", "/input_tokens", "/resp_123/cancel", "/resp_123/input_items"}) {
+      InstrumentedMessageContext spCtx = new InstrumentedMessageContext();
+      spCtx.putVar("proxy.name", "openai-responses");
+      spCtx.putVar("proxy.pathsuffix", badPath);
+      spCtx.putVar("OASValidation.OAS-VerifyOpenAI.failed", "true");
+      assertEquals(
+          ExecutionResult.SUCCESS,
+          injectFinding.execute(spCtx.getMessageContext(), spCtx.getExecutionContext()));
+      assertEquals("404", spCtx.getString("auth_error_status"));
+      Map<String, Object> spInner =
+          GlobMatcher.asMap(StrictJson.parseObject(spCtx.getString("error.content"), false).get("error"));
+      assertEquals("unsupported_responses_subpath", spInner.get("code"));
+      assertEquals("path", spInner.get("param"));
+    }
+
+    // 5. Model Armor 403 strict OpenAI JSON on openai_responses (preserving X-Gateway-Model-Armor-* headers)
+    InstrumentedMessageContext armorRespCtx = new InstrumentedMessageContext();
+    armorRespCtx.putVar("request_format", "openai_responses");
+    armorRespCtx.putVar("SanitizeUserPrompt.SUP-SanitizeUserPrompt.filterMatchState", "MATCH_FOUND");
+    armorRespCtx.putVar("model_armor_request_template", "strict-tpl");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        injectFinding.execute(armorRespCtx.getMessageContext(), armorRespCtx.getExecutionContext()));
+    assertEquals("403", armorRespCtx.getString("auth_error_status"));
+    Map<String, Object> armorErr =
+        StrictJson.parseObject(armorRespCtx.getString("error.content"), false);
+    assertFalse(armorErr.containsKey("modelArmorPhase"));
+    assertEquals("content_policy_violation", GlobMatcher.asMap(armorErr.get("error")).get("code"));
+    assertEquals("request", armorRespCtx.getString("error.header.X-Gateway-Model-Armor-Phase"));
+    assertEquals("strict-tpl", armorRespCtx.getString("error.header.X-Gateway-Model-Armor-Template"));
+
+    // 6. Rate-limit 429 on openai_responses shares OpenAI envelope including retry_after_seconds
+    BaseCallout fmtRl = createCallout(FallbackAndErrorCallout.class, "format_rate_limit_error");
+    InstrumentedMessageContext rlCtx = new InstrumentedMessageContext();
+    rlCtx.putVar("proxy.name", "custom-codex-ep");
+    rlCtx.putVar("proxy.basepath", "/v1/responses");
+    rlCtx.putVar("fault.name", "SpikeArrestViolation");
+    rlCtx.putVar("ratelimit.SA-BurstRateLimit.failed", "true");
+    assertEquals(
+        ExecutionResult.SUCCESS,
+        fmtRl.execute(rlCtx.getMessageContext(), rlCtx.getExecutionContext()));
+    Map<String, Object> rlInner =
+        GlobMatcher.asMap(StrictJson.parseObject(rlCtx.getString("ratelimit_error_payload"), false).get("error"));
+    assertEquals("rate_limit_exceeded", rlInner.get("code"));
+    assertNotNull(rlInner.get("retry_after_seconds"));
+  }
+
+  @Test
+  @DisplayName("OpenAI Responses Phase 1: 64-thread CyclicBarrier concurrency & zero duplicate VarCache reads")
+  void openAiResponses64ThreadConcurrencyTortureTest() throws Exception {
+    final BaseCallout extract =
+        createCallout(RequestRouterAndTranscoderCallout.class, "extract_vars_openai");
+    final BaseCallout resolve =
+        createCallout(RequestRouterAndTranscoderCallout.class, "resolve_model_location");
+    final BaseCallout restore =
+        createCallout(RequestRouterAndTranscoderCallout.class, "restore_model_openai");
+    final BaseCallout calcTokens =
+        createCallout(ResponseTranscoderAndCostCallout.class, "calculate_tokens_non_streaming");
+
+    int threads = 64;
+    CyclicBarrier barrier = new CyclicBarrier(threads);
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    List<Future<String>> futures = new ArrayList<>(threads);
+    for (int i = 0; i < threads; i++) {
+      final int idx = i;
+      futures.add(
+          pool.submit(
+              new Callable<String>() {
+                @Override
+                public String call() throws Exception {
+                  barrier.await();
+                  InstrumentedMessageContext ctx = new InstrumentedMessageContext();
+                  ctx.putVar("proxy.name", "openai-responses");
+                  ctx.putVar("request.header.Content-Type", "application/json");
+                  ctx.putVar("model_armor_enabled", "true");
+                  ctx.putVar("propertyset.model_locations.gpt-5.3-codex.publisher", "openai");
+                  ctx.putVar(
+                      "request.content",
+                      "{\"model\":\"gpt-5.3-codex\",\"instructions\":\"sys-"
+                          + idx
+                          + "\",\"input\":\"user-msg-"
+                          + idx
+                          + "\"}");
+                  assertEquals(
+                      ExecutionResult.SUCCESS,
+                      extract.execute(ctx.getMessageContext(), ctx.getExecutionContext()));
+                  assertEquals(
+                      ExecutionResult.SUCCESS,
+                      resolve.execute(ctx.getMessageContext(), ctx.getExecutionContext()));
+                  assertEquals(
+                      ExecutionResult.SUCCESS,
+                      restore.execute(ctx.getMessageContext(), ctx.getExecutionContext()));
+                  ctx.putVar(
+                      "response.content",
+                      "{\"id\":\"resp_"
+                          + idx
+                          + "\",\"object\":\"response\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"out-"
+                          + idx
+                          + "\"}]}],\"usage\":{\"input_tokens\":"
+                          + (100 + idx)
+                          + ",\"input_tokens_details\":{\"cached_tokens\":20},\"output_tokens\":50,\"output_tokens_details\":{\"reasoning_tokens\":30},\"total_tokens\":"
+                          + (150 + idx)
+                          + "}}");
+                  assertEquals(
+                      ExecutionResult.SUCCESS,
+                      calcTokens.execute(ctx.getMessageContext(), ctx.getExecutionContext()));
+                  assertEquals(String.valueOf(100 + idx), ctx.getString("prompt_tokens"));
+                  assertEquals(String.valueOf(80 + idx), ctx.getString("uncached_prompt_tokens"));
+                  assertEquals("50", ctx.getString("completion_tokens"));
+                  assertEquals("out-" + idx, ctx.getString("response_partial"));
+                  return "ok-" + idx;
+                }
+              }));
+    }
+    try {
+      for (int i = 0; i < threads; i++) {
+        assertEquals("ok-" + i, futures.get(i).get());
+      }
+    } finally {
+      pool.shutdownNow();
+    }
   }
 }
 

@@ -135,7 +135,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       return ExecutionResult.ABORT;
     } catch (InvalidRequestViolationException irve) {
       setExceptionVariables(irve, msgCtxt);
-      flagInvalidRequestViolation(vars, irve.getMessage());
+      flagInvalidRequestViolation(vars, irve.getMessage(), irve.code, irve.param);
       return ExecutionResult.ABORT;
     } catch (StrictJson.DuplicateKeyException dke) {
       setExceptionVariables(dke, msgCtxt);
@@ -205,9 +205,17 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
 
   static final class InvalidRequestViolationException extends RuntimeException {
     private static final long serialVersionUID = 1L;
+    final String code;
+    final String param;
 
     InvalidRequestViolationException(String message) {
+      this(message, null, null);
+    }
+
+    InvalidRequestViolationException(String message, String code, String param) {
       super(message);
+      this.code = code;
+      this.param = param;
     }
   }
 
@@ -257,7 +265,11 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     }
   }
 
-  private static void validateMediaUriForGemini(
+  static void validateMediaUriForGemini(String rawUri, String allowedGcsBuckets) {
+    validateMediaUriForGemini(rawUri, allowedGcsBuckets, null);
+  }
+
+  static void validateMediaUriForGemini(
       String rawUri, String allowedGcsBuckets, String allowedMediaHosts) {
     if (rawUri == null || rawUri.isEmpty()) {
       return;
@@ -504,7 +516,12 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     Map<String, Object> errInner = new LinkedHashMap<>();
     errInner.put("type", "permission_error");
     errInner.put("message", msg != null ? msg : "Access to requested upstream resource is forbidden.");
-    errInner.put("code", 403L);
+    if (OpenAiResponsesSupport.isResponsesFormat(vars)) {
+      errInner.put("param", null);
+      errInner.put("code", "permission_denied");
+    } else {
+      errInner.put("code", 403L);
+    }
     errOuter.put("error", errInner);
     vars.set("auth_error_payload", StrictJson.stringify(errOuter));
   }
@@ -518,8 +535,13 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     Map<String, Object> errInner = new LinkedHashMap<>();
     errInner.put("type", "invalid_request_error");
     errInner.put("message", msg != null ? msg : "HTTP method is not allowed for this endpoint.");
-    errInner.put("code", 405L);
-    errOuter.put("type", "error");
+    if (OpenAiResponsesSupport.isResponsesFormat(vars)) {
+      errInner.put("param", null);
+      errInner.put("code", "method_not_allowed");
+    } else {
+      errInner.put("code", 405L);
+      errOuter.put("type", "error");
+    }
     errOuter.put("error", errInner);
     vars.set("auth_error_payload", StrictJson.stringify(errOuter));
   }
@@ -533,13 +555,22 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     Map<String, Object> errInner = new LinkedHashMap<>();
     errInner.put("type", "invalid_request_error");
     errInner.put("message", msg != null ? msg : "Unsupported Content-Type. Expected 'application/json'.");
-    errInner.put("code", 415L);
-    errOuter.put("type", "error");
+    if (OpenAiResponsesSupport.isResponsesFormat(vars)) {
+      errInner.put("param", null);
+      errInner.put("code", "unsupported_media_type");
+    } else {
+      errInner.put("code", 415L);
+      errOuter.put("type", "error");
+    }
     errOuter.put("error", errInner);
     vars.set("auth_error_payload", StrictJson.stringify(errOuter));
   }
 
   private void flagInvalidRequestViolation(VarCache vars, String msg) {
+    flagInvalidRequestViolation(vars, msg, null, null);
+  }
+
+  private void flagInvalidRequestViolation(VarCache vars, String msg, String code, String param) {
     vars.set("invalid_request_param_detected", "true");
     vars.set("model_access_denied", "true");
     vars.set("callout_aborted", "true");
@@ -548,7 +579,12 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     Map<String, Object> errInner = new LinkedHashMap<>();
     errInner.put("type", "invalid_request_error");
     errInner.put("message", msg != null ? msg : "Invalid request parameters.");
-    errInner.put("code", 400L);
+    if (OpenAiResponsesSupport.isResponsesFormat(vars) || code != null) {
+      errInner.put("param", param);
+      errInner.put("code", code != null ? code : "invalid_request");
+    } else {
+      errInner.put("code", 400L);
+    }
     errOuter.put("error", errInner);
     vars.set("auth_error_payload", StrictJson.stringify(errOuter));
   }
@@ -562,7 +598,12 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     Map<String, Object> errInner = new LinkedHashMap<>();
     errInner.put("type", "invalid_request_error");
     errInner.put("message", "Duplicate JSON object key '" + dupKey + "' is not permitted.");
-    errInner.put("code", 400L);
+    if (OpenAiResponsesSupport.isResponsesFormat(vars)) {
+      errInner.put("param", null);
+      errInner.put("code", "duplicate_json_key");
+    } else {
+      errInner.put("code", 400L);
+    }
     errOuter.put("error", errInner);
     vars.set("auth_error_payload", StrictJson.stringify(errOuter));
   }
@@ -576,7 +617,12 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     Map<String, Object> errInner = new LinkedHashMap<>();
     errInner.put("type", "invalid_request_error");
     errInner.put("message", "Malformed or invalid JSON request payload.");
-    errInner.put("code", 400L);
+    if (OpenAiResponsesSupport.isResponsesFormat(vars)) {
+      errInner.put("param", null);
+      errInner.put("code", "malformed_json");
+    } else {
+      errInner.put("code", 400L);
+    }
     errOuter.put("error", errInner);
     vars.set("auth_error_payload", StrictJson.stringify(errOuter));
   }
@@ -589,7 +635,12 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     Map<String, Object> errInner = new LinkedHashMap<>();
     errInner.put("type", "api_error");
     errInner.put("message", "Internal gateway request processing error.");
-    errInner.put("code", 500L);
+    if (OpenAiResponsesSupport.isResponsesFormat(vars)) {
+      errInner.put("param", null);
+      errInner.put("code", "internal_error");
+    } else {
+      errInner.put("code", 500L);
+    }
     errOuter.put("error", errInner);
     vars.set("auth_error_payload", StrictJson.stringify(errOuter));
   }
@@ -1325,11 +1376,13 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     if (reqContent == null && this.requireJsonContentType) {
       throw new InvalidRequestViolationException("Missing or empty JSON request body.");
     }
+    boolean isResponses = OpenAiResponsesSupport.isResponsesEndpoint(vars);
     String pathSuffix = vars.getOrDefault("proxy.pathsuffix", "");
     String proxyBasePath = vars.getOrDefault("proxy.basepath", "");
     String model = "unknown";
     boolean isStream = false;
-    boolean isEmbeddings = pathSuffix.contains("/embeddings") || proxyBasePath.contains("/embeddings");
+    boolean isEmbeddings =
+        !isResponses && (pathSuffix.contains("/embeddings") || proxyBasePath.contains("/embeddings"));
     String promptText = "";
 
     if (reqContent != null) {
@@ -1411,101 +1464,107 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       }
 
       boolean materializePrompt = shouldMaterializePromptText(vars, model);
-      StringBuilder sb = materializePrompt ? new StringBuilder() : null;
-      long[] totalPromptLen = new long[] { -1L };
-      Object topSysObj = body.get("system");
-      if (topSysObj instanceof String) {
-        appendBoundedPromptLine(sb, totalPromptLen, (String) topSysObj);
-      } else if (topSysObj instanceof List) {
-        for (Object sItem : (List<?>) topSysObj) {
-          if (sItem instanceof String) {
-            appendBoundedPromptLine(sb, totalPromptLen, (String) sItem);
-          } else if (sItem instanceof Map && ((Map<?, ?>) sItem).get("text") != null) {
-            appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(((Map<?, ?>) sItem).get("text")));
-          } else if (sItem != null) {
-            appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(sItem));
+      if (isResponses) {
+        promptText =
+            OpenAiResponsesSupport.extractResponsesRequestVars(
+                body, vars, model, materializePrompt);
+      } else {
+        StringBuilder sb = materializePrompt ? new StringBuilder() : null;
+        long[] totalPromptLen = new long[] { -1L };
+        Object topSysObj = body.get("system");
+        if (topSysObj instanceof String) {
+          appendBoundedPromptLine(sb, totalPromptLen, (String) topSysObj);
+        } else if (topSysObj instanceof List) {
+          for (Object sItem : (List<?>) topSysObj) {
+            if (sItem instanceof String) {
+              appendBoundedPromptLine(sb, totalPromptLen, (String) sItem);
+            } else if (sItem instanceof Map && ((Map<?, ?>) sItem).get("text") != null) {
+              appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(((Map<?, ?>) sItem).get("text")));
+            } else if (sItem != null) {
+              appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(sItem));
+            }
           }
+        } else if (topSysObj != null) {
+          appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(topSysObj));
         }
-      } else if (topSysObj != null) {
-        appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(topSysObj));
-      }
-      List<Object> messages = GlobMatcher.asList(body.get("messages"));
-      if (messages != null) {
-        validateMessageMediaBlocks(messages, vars);
-        for (Object mObj : messages) {
-          Map<String, Object> m = GlobMatcher.asMap(mObj);
-          if (m == null) {
-            continue;
+        List<Object> messages = GlobMatcher.asList(body.get("messages"));
+        if (messages != null) {
+          validateMessageMediaBlocks(messages, vars);
+          for (Object mObj : messages) {
+            Map<String, Object> m = GlobMatcher.asMap(mObj);
+            if (m == null) {
+              continue;
+            }
+            Object content = m.get("content");
+            if (content instanceof String) {
+              appendBoundedPromptLine(sb, totalPromptLen, (String) content);
+            } else if (content instanceof List) {
+              extractPromptFromContentBlocks((List<?>) content, sb, totalPromptLen, 0);
+            } else if (content != null) {
+              appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(content));
+            }
+            if (m.get("refusal") != null) {
+              Object refObj = m.get("refusal");
+              appendBoundedPromptLine(
+                  sb,
+                  totalPromptLen,
+                  refObj instanceof String ? (String) refObj : StrictJson.stringify(refObj));
+            }
+            Map<String, Object> legacyFn = GlobMatcher.asMap(m.get("function_call"));
+            if (legacyFn != null) {
+              String lfName = legacyFn.get("name") != null ? String.valueOf(legacyFn.get("name")) : "function";
+              Object lfArgsObj = legacyFn.get("arguments");
+              String lfArgs =
+                  lfArgsObj == null
+                      ? ""
+                      : (lfArgsObj instanceof String ? (String) lfArgsObj : StrictJson.stringify(lfArgsObj));
+              appendBoundedPromptLine(sb, totalPromptLen, lfName + ": " + lfArgs);
+            }
+            List<Object> toolCalls = GlobMatcher.asList(m.get("tool_calls"));
+            if (toolCalls != null) {
+              for (Object tcObj : toolCalls) {
+                Map<String, Object> tc = GlobMatcher.asMap(tcObj);
+                Map<String, Object> fn = tc != null ? GlobMatcher.asMap(tc.get("function")) : null;
+                if (fn != null && fn.get("arguments") != null) {
+                  String argStr = String.valueOf(fn.get("arguments"));
+                  if (sb != null && sb.length() < MAX_ARMOR_SCAN_CHARS) {
+                    appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(fn.get("name")) + ": " + argStr);
+                  } else {
+                    long added = argStr.length() + 4L;
+                    totalPromptLen[0] = (totalPromptLen[0] < 0L ? added : totalPromptLen[0] + added);
+                  }
+                }
+              }
+            }
           }
-          Object content = m.get("content");
-          if (content instanceof String) {
-            appendBoundedPromptLine(sb, totalPromptLen, (String) content);
-          } else if (content instanceof List) {
-            extractPromptFromContentBlocks((List<?>) content, sb, totalPromptLen, 0);
-          } else if (content != null) {
-            appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(content));
-          }
-          if (m.get("refusal") != null) {
-            Object refObj = m.get("refusal");
-            appendBoundedPromptLine(
-                sb,
-                totalPromptLen,
-                refObj instanceof String ? (String) refObj : StrictJson.stringify(refObj));
-          }
-          Map<String, Object> legacyFn = GlobMatcher.asMap(m.get("function_call"));
-          if (legacyFn != null) {
-            String lfName = legacyFn.get("name") != null ? String.valueOf(legacyFn.get("name")) : "function";
-            Object lfArgsObj = legacyFn.get("arguments");
-            String lfArgs =
-                lfArgsObj == null
-                    ? ""
-                    : (lfArgsObj instanceof String ? (String) lfArgsObj : StrictJson.stringify(lfArgsObj));
-            appendBoundedPromptLine(sb, totalPromptLen, lfName + ": " + lfArgs);
-          }
-          List<Object> toolCalls = GlobMatcher.asList(m.get("tool_calls"));
-          if (toolCalls != null) {
-            for (Object tcObj : toolCalls) {
-              Map<String, Object> tc = GlobMatcher.asMap(tcObj);
-              Map<String, Object> fn = tc != null ? GlobMatcher.asMap(tc.get("function")) : null;
-              if (fn != null && fn.get("arguments") != null) {
-                String argStr = String.valueOf(fn.get("arguments"));
-                if (sb != null && sb.length() < MAX_ARMOR_SCAN_CHARS) {
-                  appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(fn.get("name")) + ": " + argStr);
-                } else {
-                  long added = argStr.length() + 4L;
-                  totalPromptLen[0] = (totalPromptLen[0] < 0L ? added : totalPromptLen[0] + added);
+          extractPromptFromStructuredControls(body, sb, totalPromptLen);
+        } else if (body.get("input") != null) {
+          isEmbeddings = true;
+          isStream = false;
+          Object inputObj = body.get("input");
+          if (inputObj instanceof String) {
+            appendBoundedPromptLine(sb, totalPromptLen, (String) inputObj);
+          } else if (inputObj instanceof List) {
+            for (Object inp : (List<?>) inputObj) {
+              if (inp instanceof String) {
+                appendBoundedPromptLine(sb, totalPromptLen, (String) inp);
+              } else if (inp instanceof Number) {
+                totalPromptLen[0] = (totalPromptLen[0] < 0L ? 4L : totalPromptLen[0] + 4L);
+              } else if (inp instanceof List) {
+                for (Object subInp : (List<?>) inp) {
+                  if (subInp instanceof Number) {
+                    totalPromptLen[0] = (totalPromptLen[0] < 0L ? 4L : totalPromptLen[0] + 4L);
+                  } else if (subInp instanceof String) {
+                    appendBoundedPromptLine(sb, totalPromptLen, (String) subInp);
+                  }
                 }
               }
             }
           }
         }
-        extractPromptFromStructuredControls(body, sb, totalPromptLen);
-      } else if (body.get("input") != null) {
-        isEmbeddings = true;
-        isStream = false;
-        Object inputObj = body.get("input");
-        if (inputObj instanceof String) {
-          appendBoundedPromptLine(sb, totalPromptLen, (String) inputObj);
-        } else if (inputObj instanceof List) {
-          for (Object inp : (List<?>) inputObj) {
-            if (inp instanceof String) {
-              appendBoundedPromptLine(sb, totalPromptLen, (String) inp);
-            } else if (inp instanceof Number) {
-              totalPromptLen[0] = (totalPromptLen[0] < 0L ? 4L : totalPromptLen[0] + 4L);
-            } else if (inp instanceof List) {
-              for (Object subInp : (List<?>) inp) {
-                if (subInp instanceof Number) {
-                  totalPromptLen[0] = (totalPromptLen[0] < 0L ? 4L : totalPromptLen[0] + 4L);
-                } else if (subInp instanceof String) {
-                  appendBoundedPromptLine(sb, totalPromptLen, (String) subInp);
-                }
-              }
-            }
-          }
-        }
+        promptText = sb != null ? sb.toString() : null;
+        vars.set("prompt_char_len", String.valueOf(Math.max(0L, totalPromptLen[0])));
       }
-      promptText = sb != null ? sb.toString() : null;
-      vars.set("prompt_char_len", String.valueOf(Math.max(0L, totalPromptLen[0])));
       vars.set("has_routing_features", hasRoutingFeaturesInParsedBody(body, model) ? "true" : "false");
       vars.set("payload_strict_validated", "true");
       vars.set("raw_client_payload", reqContent);
@@ -1513,7 +1572,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       promptText = null;
     }
 
-    if (model.contains("embedding")) {
+    if (!isResponses && model.contains("embedding")) {
       isEmbeddings = true;
       isStream = false;
     }
@@ -1526,7 +1585,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       vars.set("extracted_prompt", promptText);
     }
     vars.set("prompt_already_extracted", "true");
-    vars.set("request_format", "openai");
+    vars.set("request_format", isResponses ? "openai_responses" : "openai");
   }
 
   // =========================================================================
@@ -2164,14 +2223,26 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
               }
             }
           }
+        } else if (body.get("input") != null) {
+          String fallbackRespInput = OpenAiResponsesSupport.extractJudgeInputFallbackText(body);
+          if (!fallbackRespInput.isEmpty()) {
+            parts.add(fallbackRespInput);
+          }
         }
         promptText = String.join("\n", parts);
       }
     }
 
     if (isJudge) {
-      if (promptText.length() > 1500) {
-        promptText = promptText.substring(0, 1500) + "... [truncated]";
+      int judgeLimit = 1500;
+      if ("openai_responses".equals(vars.getNonEmpty("request_format"))) {
+        long respInputLen = GlobMatcher.asLong(vars.get("responses_input_text_len"), 0L);
+        if (respInputLen > 0L && respInputLen < 1500L) {
+          judgeLimit = (int) respInputLen;
+        }
+      }
+      if (promptText.length() > judgeLimit) {
+        promptText = promptText.substring(0, judgeLimit) + "... [truncated]";
       }
       String safeDelimitedPrompt =
           (promptText.isEmpty() ? "Hello" : promptText)
@@ -3064,6 +3135,14 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       primaryModel = defaultModel;
       explicitPublisher = null;
     }
+    String requestFormat = vars.getNonEmpty("request_format");
+    boolean isOpenAiResponsesReq = "openai_responses".equals(requestFormat);
+    if (isOpenAiResponsesReq) {
+      fallbackModel = null;
+      allowFallbacks = false;
+      vars.remove("resolved_candidates_json");
+      vars.remove("resolved_prefixes_json");
+    }
     if (fallbackModel != null && !GlobMatcher.isSafeQuotaId(fallbackModel)) {
       fallbackModel = defaultFallback;
     }
@@ -3130,7 +3209,59 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     boolean isNonOpenAiCatalogCustomUrl =
         catalogCustomUrl != null && !GlobMatcher.isOfficialOpenAiUrl(catalogCustomUrl);
 
-    if ("openai".equals(publisher) && customUrl == null) {
+    boolean isVertexOpenMaasResponses = false;
+    if (isOpenAiResponsesReq) {
+      if (pendingJudgeFirstPass) {
+        if (!OpenAiResponsesSupport.hasAnyNativeResponsesCandidate(
+            vars,
+            catalogModels,
+            defaultModel,
+            defaultFallback,
+            defaultPublisher,
+            defaultTarget,
+            defaultFormat,
+            false,
+            true,
+            null)) {
+          throw new InvalidRequestViolationException(
+              "No model configured for auto:judge supports native /v1/responses.",
+              "unsupported_model_for_responses",
+              "model");
+        }
+      } else {
+        String prelimConfiguredTarget =
+            vars.getNonEmpty("propertyset.model_locations." + primaryModel + ".target");
+        String prelimConfiguredFormat =
+            vars.getNonEmpty("propertyset.model_locations." + primaryModel + ".format");
+        String prelimTarget =
+            OpenAiResponsesSupport.resolvePreliminaryTarget(
+                publisher,
+                customUrl,
+                prelimConfiguredTarget,
+                prelimConfiguredFormat,
+                defaultTarget,
+                defaultFormat);
+        String responsesUrlProp =
+            vars.getNonEmpty("propertyset.model_locations." + primaryModel + ".responses_url");
+        String supportsResponsesProp =
+            vars.getNonEmpty("propertyset.model_locations." + primaryModel + ".supports_responses");
+        OpenAiResponsesSupport.ResolvedResponsesUrl resolvedResponsesUrl =
+            OpenAiResponsesSupport.resolveResponsesUrlOrThrow(
+                vars,
+                requestedModel,
+                primaryModel,
+                publisher,
+                prelimTarget,
+                customUrl,
+                responsesUrlProp,
+                supportsResponsesProp,
+                isEmbeddings,
+                urlFromClientApp);
+        customUrl = resolvedResponsesUrl.url;
+        urlFromClientApp = resolvedResponsesUrl.fromClientApp;
+        isVertexOpenMaasResponses = (customUrl == null);
+      }
+    } else if ("openai".equals(publisher) && customUrl == null) {
       String clientOaiBaseUrl = vars.getNonEmpty("verifyapikey.VA-ApiKey.openai_base_url");
       if (clientOaiBaseUrl != null) {
         urlFromClientApp = true;
@@ -3234,7 +3365,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     // cloud-platform GoogleAccessToken to a tenant-controlled or external host.
     boolean useGoogleIam = !urlFromClientApp
         && isGoogleUrl
-        && ((!"openai".equals(publisher)
+        && (((!"openai".equals(publisher) || isVertexOpenMaasResponses)
                 && !"bearer".equals(normAuthType)
                 && !"header".equals(normAuthType)
                 && !"apikey".equals(normAuthType)
@@ -3243,7 +3374,10 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     boolean useExternalTarget =
         urlFromClientApp
             || !useGoogleIam
-            || ("openai".equals(publisher) && "openai".equals(modelFormat) && (customUrl == null || !isGoogleUrl))
+            || (!isVertexOpenMaasResponses
+                && "openai".equals(publisher)
+                && "openai".equals(modelFormat)
+                && (customUrl == null || !isGoogleUrl))
             || (customUrl != null && !isGoogleUrl);
 
     if (!useExternalTarget && !GlobMatcher.isSafeSegment(primaryModel)) {
@@ -3330,8 +3464,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     vars.set("endpoint_location", endpointLocation);
     vars.set("model_location", modelLocation);
 
-    String requestFormat = vars.getNonEmpty("request_format");
-    if ("openai".equals(requestFormat)) {
+    if ("openai".equals(requestFormat) || "openai_responses".equals(requestFormat)) {
       if (useExternalTarget) {
         vars.set("original_model", primaryModel);
       } else {
@@ -3484,9 +3617,9 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     vars.remove("request.header.OpenAI-Project");
     vars.remove("request.header.openai-project");
 
-    if ("openai".equals(publisher) || useExternalTarget) {
+    if (("openai".equals(publisher) && !isVertexOpenMaasResponses) || useExternalTarget) {
       boolean allowSharedOpenAiHeaders =
-          "openai".equals(publisher) && !isNonOpenAiCatalogCustomUrl;
+          "openai".equals(publisher) && !isVertexOpenMaasResponses && !isNonOpenAiCatalogCustomUrl;
       boolean allowPlatformOpenAiHeaders = allowSharedOpenAiHeaders && !urlFromClientApp;
       String openaiOrgId =
           vars.firstNonEmptyKey(
@@ -3883,8 +4016,20 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
                     && checkModelAllowed(requestedModel, hasWildcardAll, normAllowPatterns));
         if (!primaryOrReqAllowed
             && pendingDynamicJudge
-            && hasAnyAllowedJudgeCandidate(
-                vars, catalogModels, defaultModel, defaultFallback, hasWildcardAll, normAllowPatterns)) {
+            && (isOpenAiResponsesReq
+                ? OpenAiResponsesSupport.hasAnyNativeResponsesCandidate(
+                    vars,
+                    catalogModels,
+                    defaultModel,
+                    defaultFallback,
+                    defaultPublisher,
+                    defaultTarget,
+                    defaultFormat,
+                    true,
+                    hasWildcardAll,
+                    normAllowPatterns)
+                : hasAnyAllowedJudgeCandidate(
+                    vars, catalogModels, defaultModel, defaultFallback, hasWildcardAll, normAllowPatterns))) {
           primaryOrReqAllowed = true;
         }
         if (!primaryOrReqAllowed) {
@@ -3897,7 +4042,12 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           Map<String, Object> errInner = new LinkedHashMap<>();
           errInner.put("type", "permission_error");
           errInner.put("message", "Model '" + primaryModel + "' is not authorized for persona '" + safePersona + "'.");
-          errInner.put("code", 403L);
+          if (isOpenAiResponsesReq) {
+            errInner.put("param", null);
+            errInner.put("code", "model_not_authorized");
+          } else {
+            errInner.put("code", 403L);
+          }
           errOuter.put("error", errInner);
           vars.set("auth_error_payload", StrictJson.stringify(errOuter));
           if (isCircuitBreakerSecondPass) {
@@ -6330,8 +6480,11 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     String endpointHost = vars.getOrDefault("endpoint_host", "aiplatform.googleapis.com");
     String modelLocation = vars.getOrDefault("model_location", "global");
 
+    boolean isNativeResponses =
+        "openai_responses".equals(requestFormat)
+            && "responses_native".equals(vars.getNonEmpty("upstream_protocol"));
     String transcodedReasoningEffort = null;
-    if (!isEmbeddings && !"openai".equals(requestFormat) && reqContent != null) {
+    if (!isEmbeddings && !"openai".equals(requestFormat) && !isNativeResponses && reqContent != null) {
       transcodedReasoningEffort = extractTranscodedOpenAiReasoningEffort(body);
       boolean wantStream = resolveCanonicalStreamFlag(vars, body, false);
       body = transcodeRequestToOpenAiAst(body, requestFormat);
@@ -6345,7 +6498,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     body.remove("models");
     body.remove("plugins");
     body.remove("provider");
-    if (!isEmbeddings) {
+    if (!isEmbeddings && !isNativeResponses) {
       stripThoughtSignatureFromOpenAiToolCalls(body);
     }
 
@@ -6357,6 +6510,48 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         && !isAllowedCallerVertexUrl(customUrl, gatewayProj, projectId, vars)) {
       throw new SecurityAccessDeniedException(
           "Cross-project or non-Google custom_url is not permitted with Vertex IAM authentication.");
+    }
+    if (isNativeResponses) {
+      if (isVertexIamOpenAiTarget) {
+        validateAndRejectVertexOpenAiExtensions(body);
+      }
+      OpenAiResponsesSupport.prepareNativeResponsesRequest(body, vars, isVertexIamOpenAiTarget);
+      String finalOpenAiModel;
+      if (customUrl != null) {
+        vars.set("gateway_target_url", customUrl);
+        vars.set("target.url", customUrl);
+        boolean isVertexOpenApiUrl =
+            customUrl.contains("googleapis.com") && customUrl.contains("/endpoints/openapi/");
+        if (isVertexOpenApiUrl) {
+          String rawCustomModel = firstNonEmpty(upstreamModel, routedModel);
+          finalOpenAiModel =
+              rawCustomModel.indexOf('/') != -1 ? rawCustomModel : (publisher + "/" + rawCustomModel);
+        } else {
+          finalOpenAiModel = firstNonEmpty(upstreamModel, routedModel);
+        }
+      } else {
+        String vertexResponsesUrl =
+            "https://"
+                + endpointHost
+                + "/v1/projects/"
+                + projectId
+                + "/locations/"
+                + modelLocation
+                + "/endpoints/openapi/responses";
+        vars.set("gateway_target_url", vertexResponsesUrl);
+        vars.set("target.url", vertexResponsesUrl);
+        String rawOpenAiModel =
+            (upstreamModel != null && !upstreamModel.isEmpty())
+                ? upstreamModel
+                : vars.getOrDefault("original_model", routedModel);
+        finalOpenAiModel =
+            rawOpenAiModel.indexOf('/') != -1 ? rawOpenAiModel : (publisher + "/" + rawOpenAiModel);
+      }
+      body.put("model", finalOpenAiModel);
+      if (reqContent != null) {
+        vars.set("request.content", StrictJson.stringify(body));
+      }
+      return;
     }
     if (!isEmbeddings) {
       if (isVertexIamOpenAiTarget) {
@@ -7729,7 +7924,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     return blk;
   }
 
-  private static String resolveAllowedGcsBuckets(VarCache vars, String[] lazyCache) {
+  static String resolveAllowedGcsBuckets(VarCache vars, String[] lazyCache) {
     if (vars == null) {
       return null;
     }
@@ -7744,7 +7939,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     return lazyCache[0].isEmpty() ? null : lazyCache[0];
   }
 
-  private static String resolveAllowedMediaHosts(VarCache vars, String[] lazyCache) {
+  static String resolveAllowedMediaHosts(VarCache vars, String[] lazyCache) {
     if (vars == null) {
       return null;
     }

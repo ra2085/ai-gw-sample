@@ -2255,6 +2255,506 @@ function dispatchParsedSseEvent(parsedEvent, eventStr, eventType, frameState) {
     }
 }
 
+function findNextSseSep(text, startIdx) {
+    if (!text) return null;
+    var idxLf = text.indexOf("\n\n", startIdx);
+    var idxCrLf = text.indexOf("\r\n\r\n", startIdx);
+    var idxMix = text.indexOf("\n\r\n", startIdx);
+    var bestIdx = -1;
+    var bestLen = 0;
+    if (idxLf !== -1) {
+        bestIdx = idxLf;
+        bestLen = 2;
+    }
+    if (idxCrLf !== -1 && (bestIdx === -1 || idxCrLf < bestIdx)) {
+        bestIdx = idxCrLf;
+        bestLen = 4;
+    }
+    if (idxMix !== -1 && (bestIdx === -1 || idxMix < bestIdx)) {
+        bestIdx = idxMix;
+        bestLen = 3;
+    }
+    return bestIdx === -1 ? null : { idx: bestIdx, len: bestLen };
+}
+
+function isTerminalResponsesEventName(name) {
+    return name === "response.completed" || name === "response.incomplete" ||
+           name === "response.failed" || name === "error";
+}
+
+function classifyResponsesFrameHeader(text) {
+    if (!text) return "unknown";
+    var head = text.length > 160 ? text.substring(0, 160) : text;
+    var evtIdx = head.indexOf("event:");
+    if (evtIdx !== -1) {
+        var nlIdx = head.indexOf("\n", evtIdx);
+        var evtName = (nlIdx !== -1 ? head.substring(evtIdx + 6, nlIdx) : head.substring(evtIdx + 6)).trim();
+        if (evtName.length > 0) {
+            return isTerminalResponsesEventName(evtName) ? "terminal" : "non_terminal";
+        }
+    }
+    if (head.indexOf("\"response.completed\"") !== -1 ||
+        head.indexOf("\"response.incomplete\"") !== -1 ||
+        head.indexOf("\"response.failed\"") !== -1 ||
+        head.indexOf("\"type\":\"error\"") !== -1 ||
+        head.indexOf("\"type\": \"error\"") !== -1) {
+        return "terminal";
+    }
+    return "unknown";
+}
+
+function isTerminalResponsesFrameStart(text) {
+    return classifyResponsesFrameHeader(text) === "terminal";
+}
+
+function extractResponsesItemScanText(item) {
+    if (!item || typeof item !== "object") return "";
+    var out = [];
+    var t = item.type;
+    if (t === "message" && Array.isArray(item.content)) {
+        for (var i = 0; i < item.content.length; i++) {
+            var part = item.content[i];
+            if (!part || typeof part !== "object") continue;
+            if (part.type === "output_text" && typeof part.text === "string" && part.text.length > 0) {
+                out.push(part.text);
+            } else if (part.type === "refusal" && typeof part.refusal === "string" && part.refusal.length > 0) {
+                out.push(part.refusal);
+            }
+        }
+    } else if (t === "function_call" && typeof item.arguments === "string") {
+        out.push(item.arguments);
+    } else if (t === "custom_tool_call" && typeof item.input === "string") {
+        out.push(item.input);
+    } else if (t === "local_shell_call" && item.action) {
+        try { out.push(JSON.stringify(item.action)); } catch (ignoreAction) {}
+    } else if (t === "mcp_call") {
+        if (typeof item.arguments === "string") out.push(item.arguments);
+        if (typeof item.output === "string") out.push(item.output);
+    }
+    return out.join("\n");
+}
+
+function isValidResponsesUsageJson(jsonStr) {
+    if (!jsonStr || jsonStr.length > 1024) return false;
+    try {
+        var u = JSON.parse(jsonStr);
+        if (!u || typeof u !== "object" || Array.isArray(u)) return false;
+        return typeof u.input_tokens === "number" && typeof u.output_tokens === "number";
+    } catch (ignoreUsageErr) {
+        return false;
+    }
+}
+
+function advanceRootJsonDepth(combined, ovLen) {
+    var seenData = getVar("rsp_root_seen_data") === "true";
+    var started = getVar("rsp_root_started") === "true";
+    var depth = parseInt(getVar("rsp_root_depth") || "0", 10) || 0;
+    var inStr = parseInt(getVar("rsp_root_in_str") || "0", 10) || 0;
+    var pos = ovLen;
+    var len = combined.length;
+    var rootComplete = false;
+
+    if (!started) {
+        if (!seenData) {
+            var dPos = combined.indexOf("data:", Math.max(0, ovLen - 6));
+            if (dPos === -1) {
+                return false;
+            }
+            seenData = true;
+            pos = Math.max(ovLen, dPos + 5);
+        }
+        var bPos = combined.indexOf("{", pos);
+        if (bPos === -1) {
+            setVar("rsp_root_seen_data", "true");
+            return false;
+        }
+        started = true;
+        depth = 1;
+        inStr = 0;
+        pos = bPos + 1;
+    }
+
+    while (pos < len) {
+        var c = combined.charCodeAt(pos++);
+        if (inStr === 2) {
+            inStr = 1;
+        } else if (inStr === 1) {
+            if (c === 92) inStr = 2;
+            else if (c === 34) inStr = 0;
+        } else {
+            if (c === 34) inStr = 1;
+            else if (c === 123) depth++;
+            else if (c === 125) {
+                depth--;
+                if (depth === 0) {
+                    rootComplete = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (rootComplete) {
+        if (getVar("rsp_root_seen_data")) remVar("rsp_root_seen_data");
+        if (getVar("rsp_root_started")) remVar("rsp_root_started");
+        if (getVar("rsp_root_depth")) remVar("rsp_root_depth");
+        if (getVar("rsp_root_in_str")) remVar("rsp_root_in_str");
+        return true;
+    }
+    setVar("rsp_root_seen_data", "true");
+    setVar("rsp_root_started", started ? "true" : "false");
+    setVar("rsp_root_depth", String(depth));
+    setVar("rsp_root_in_str", String(inStr));
+    return false;
+}
+
+function scanOversizedResponsesChunk(chunk) {
+    if (!chunk || chunk.length === 0) return false;
+    var overlap = getVar("rsp_native_overlap") || "";
+    var activeBuf = getVar("rsp_usage_active_buf") || "";
+    var depth = parseInt(getVar("rsp_usage_depth") || "0", 10) || 0;
+    var inStr = parseInt(getVar("rsp_usage_in_str") || "0", 10) || 0;
+    var lastValid = getVar("rsp_usage_last_valid") || "";
+    var combined = overlap + chunk;
+    var ovLen = overlap.length;
+    var pos = ovLen;
+    var searchFrom = 0;
+    var len = combined.length;
+
+    while (pos < len) {
+        if (depth > 0) {
+            var ch = combined.charAt(pos);
+            pos++;
+            if (activeBuf.length < 1024) {
+                activeBuf += ch;
+            } else {
+                depth = 0;
+                activeBuf = "";
+                inStr = 0;
+                searchFrom = pos;
+                continue;
+            }
+            if (inStr === 2) {
+                inStr = 1;
+            } else if (inStr === 1) {
+                if (ch === "\\") inStr = 2;
+                else if (ch === "\"") inStr = 0;
+            } else {
+                if (ch === "\"") inStr = 1;
+                else if (ch === "{") depth++;
+                else if (ch === "}") {
+                    depth--;
+                    if (depth === 0) {
+                        if (isValidResponsesUsageJson(activeBuf)) {
+                            lastValid = activeBuf;
+                        }
+                        activeBuf = "";
+                        inStr = 0;
+                        searchFrom = pos;
+                    }
+                }
+            }
+        } else {
+            var uIdx = combined.indexOf("\"usage\"", searchFrom);
+            if (uIdx === -1) break;
+            searchFrom = uIdx + 7;
+            var j = uIdx + 7;
+            while (j < len && (combined.charAt(j) === " " || combined.charAt(j) === "\t" || combined.charAt(j) === "\r" || combined.charAt(j) === "\n")) {
+                j++;
+            }
+            if (j < len && combined.charAt(j) === ":") {
+                j++;
+                while (j < len && (combined.charAt(j) === " " || combined.charAt(j) === "\t" || combined.charAt(j) === "\r" || combined.charAt(j) === "\n")) {
+                    j++;
+                }
+                if (j < len && combined.charAt(j) === "{" && j >= ovLen) {
+                    activeBuf = "{";
+                    depth = 1;
+                    inStr = 0;
+                    pos = j + 1;
+                    continue;
+                }
+            }
+            pos = Math.max(pos, searchFrom);
+        }
+    }
+
+    var rootComplete = advanceRootJsonDepth(combined, ovLen);
+    var nextOverlap = len > 16 ? combined.substring(len - 16) : combined;
+    setVar("rsp_native_overlap", nextOverlap);
+    if (depth > 0 && activeBuf.length > 0) {
+        setVar("rsp_usage_active_buf", activeBuf);
+        setVar("rsp_usage_depth", String(depth));
+        setVar("rsp_usage_in_str", String(inStr));
+    } else {
+        if (getVar("rsp_usage_active_buf")) remVar("rsp_usage_active_buf");
+        if (getVar("rsp_usage_depth")) remVar("rsp_usage_depth");
+        if (getVar("rsp_usage_in_str")) remVar("rsp_usage_in_str");
+    }
+    if (lastValid.length > 0) {
+        setVar("rsp_usage_last_valid", lastValid);
+    }
+    return rootComplete;
+}
+
+function finalizeNativeResponsesTerminal(usageObj) {
+    if (getVar("stream_tokens_already_counted") !== "true") {
+        if (usageObj && typeof usageObj === "object" &&
+            (typeof usageObj.input_tokens === "number" || typeof usageObj.output_tokens === "number")) {
+            var inT = Math.max(0, parseInt(usageObj.input_tokens || 0, 10) || 0);
+            var cachedT = (usageObj.input_tokens_details && typeof usageObj.input_tokens_details.cached_tokens === "number")
+                ? Math.max(0, parseInt(usageObj.input_tokens_details.cached_tokens, 10) || 0) : 0;
+            var uncachedIn = Math.max(0, inT - cachedT);
+            var rawOutT = Math.max(0, parseInt(usageObj.output_tokens || 0, 10) || 0);
+            var reasoningT = (usageObj.output_tokens_details && typeof usageObj.output_tokens_details.reasoning_tokens === "number")
+                ? Math.max(0, parseInt(usageObj.output_tokens_details.reasoning_tokens, 10) || 0) : 0;
+            var totalT = typeof usageObj.total_tokens === "number" ? (parseInt(usageObj.total_tokens, 10) || 0) : 0;
+            var finalOut = normalizeOaiStreamOut(inT, rawOutT, reasoningT, totalT);
+            emitStreamTokenVariables(uncachedIn, cachedT, 0, finalOut, reasoningT, false);
+        } else {
+            var estIn = Math.ceil((parseInt(getVar("prompt_char_len") || "0", 10) || 0) / 4);
+            var estOut = Math.ceil((parseInt(getVar("stream_out_chars") || "0", 10) || 0) / 4);
+            if ((estIn + estOut) > 0) {
+                emitStreamTokenVariables(estIn, 0, 0, estOut, 0, false);
+            }
+        }
+    }
+    if (getVar("concurrency_slot_released") !== "true") {
+        setVar("release_concurrency_slot", "true");
+        setVar("concurrency_slot_released", "true");
+    }
+    updateArmorBuffer("", true);
+}
+
+function clearOversizedScannerVars() {
+    var keys = [
+        "rsp_native_overlap",
+        "rsp_usage_active_buf",
+        "rsp_usage_depth",
+        "rsp_usage_in_str",
+        "rsp_usage_last_valid",
+        "rsp_root_seen_data",
+        "rsp_root_started",
+        "rsp_root_depth",
+        "rsp_root_in_str",
+        "rsp_obs_is_terminal",
+        "rsp_obs_non_terminal"
+    ];
+    for (var i = 0; i < keys.length; i++) {
+        if (getVar(keys[i]) !== null) {
+            remVar(keys[i]);
+        }
+    }
+}
+
+function clearNativeResponsesObserverTemps() {
+    clearOversizedScannerVars();
+    if (getVar("rsp_obs_carry") !== null) remVar("rsp_obs_carry");
+    if (getVar("rsp_delta_scanned_item") !== null) remVar("rsp_delta_scanned_item");
+}
+
+function finishOversizedResponsesBlock() {
+    var isTerm = getVar("rsp_obs_is_terminal") === "true";
+    var isNonTerm = getVar("rsp_obs_non_terminal") === "true";
+    var finalUsageJson = getVar("rsp_usage_last_valid");
+    var shouldFinalize = isTerm || (!isNonTerm && Boolean(finalUsageJson));
+    var finalUsageObj = null;
+    if (shouldFinalize && finalUsageJson) {
+        try { finalUsageObj = JSON.parse(finalUsageJson); } catch (ignoreFinErr) {}
+    }
+    if (shouldFinalize) {
+        clearNativeResponsesObserverTemps();
+        finalizeNativeResponsesTerminal(finalUsageObj);
+    } else {
+        clearOversizedScannerVars();
+        remVar("rsp_native_oversized");
+    }
+}
+
+function enterOversizedResponsesBlock(text, chunkRaw) {
+    var cls = classifyResponsesFrameHeader(text);
+    setVar("rsp_native_oversized", "true");
+    setVar("sse_frame_dropped", "false");
+    setVar("rsp_obs_is_terminal", cls === "terminal" ? "true" : "false");
+    setVar("rsp_obs_non_terminal", cls === "non_terminal" ? "true" : "false");
+    flushHeldNativeResponsesStrictSync(chunkRaw);
+    if (scanOversizedResponsesChunk(text)) {
+        finishOversizedResponsesBlock();
+    }
+}
+
+function flushHeldNativeResponsesStrictSync(chunkRaw) {
+    var prevHeld = getVar("held_sse_frames") || "";
+    if (prevHeld.length > 0) {
+        setVar("response.event.current.content", prevHeld + (chunkRaw || ""));
+        remVar("held_sse_frames");
+        updateArmorBuffer("", true);
+    }
+}
+
+function processSmallNativeResponsesBlock(block) {
+    var lines = block.split("\n");
+    var evtName = "";
+    var dataParts = [];
+    for (var i = 0; i < lines.length; i++) {
+        var ln = lines[i];
+        if (ln.length > 0 && ln.charAt(ln.length - 1) === "\r") {
+            ln = ln.substring(0, ln.length - 1);
+        }
+        if (ln.indexOf("event:") === 0) {
+            evtName = ln.substring(6).trim();
+        } else if (ln.indexOf("data:") === 0) {
+            dataParts.push(ln.substring(5).trim());
+        }
+    }
+    var dataStr = dataParts.join("\n").trim();
+    if (!dataStr) {
+        return evtName.length > 0 ? "incomplete" : "empty";
+    }
+    if (dataStr === "[DONE]") return "empty";
+    var parsed = null;
+    try {
+        parsed = JSON.parse(dataStr);
+    } catch (ignoreParseErr) {
+        return "incomplete";
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "empty";
+    var evType = (typeof parsed.type === "string" && parsed.type.length > 0) ? parsed.type : evtName;
+    if (evType === "response.created" || evType === "response.in_progress") {
+        return "parsed";
+    }
+    if (evType === "response.output_text.delta" ||
+        evType === "response.reasoning_summary_text.delta" ||
+        evType === "response.function_call_arguments.delta" ||
+        evType === "response.custom_tool_call_input.delta") {
+        var deltaText = typeof parsed.delta === "string" ? parsed.delta : "";
+        if (deltaText.length > 0) {
+            updateArmorBuffer(deltaText, false);
+            recordStreamOutChars(deltaText.length);
+            if (typeof parsed.item_id === "string" && parsed.item_id.length > 0) {
+                var scanned = getVar("rsp_delta_scanned_item") || ",";
+                var marker = "," + parsed.item_id + ",";
+                if (scanned.indexOf(marker) === -1 && scanned.length + parsed.item_id.length + 1 <= 2048) {
+                    setVar("rsp_delta_scanned_item", scanned + parsed.item_id + ",");
+                }
+            }
+        }
+        return "parsed";
+    }
+    if (evType === "response.output_item.done") {
+        var item = parsed.item;
+        var itemId = (item && typeof item.id === "string") ? item.id : "";
+        var scannedItems = getVar("rsp_delta_scanned_item") || ",";
+        var alreadyScanned = itemId.length > 0 && scannedItems.indexOf("," + itemId + ",") !== -1;
+        if (item && !alreadyScanned) {
+            var itemText = extractResponsesItemScanText(item);
+            if (itemText.length > 0) {
+                updateArmorBuffer(itemText, false);
+                recordStreamOutChars(itemText.length);
+            }
+        }
+        if (isStrictStreamArmorActive()) {
+            updateArmorBuffer("", true);
+        }
+        return "parsed";
+    }
+    if (isTerminalResponsesEventName(evType)) {
+        var respObj = (parsed.response && typeof parsed.response === "object") ? parsed.response : parsed;
+        if (Array.isArray(respObj.output)) {
+            var scannedAll = getVar("rsp_delta_scanned_item") || ",";
+            for (var o = 0; o < respObj.output.length; o++) {
+                var oItem = respObj.output[o];
+                var oId = (oItem && typeof oItem.id === "string") ? oItem.id : "";
+                if (oId.length > 0 && scannedAll.indexOf("," + oId + ",") !== -1) continue;
+                var oText = extractResponsesItemScanText(oItem);
+                if (oText.length > 0) {
+                    updateArmorBuffer(oText, false);
+                    recordStreamOutChars(oText.length);
+                }
+            }
+        }
+        finalizeNativeResponsesTerminal(respObj.usage || parsed.usage || null);
+        clearNativeResponsesObserverTemps();
+        return "terminal";
+    }
+    return "parsed";
+}
+
+function handleNativeResponsesFrame(chunkRaw) {
+    if (!chunkRaw || chunkRaw.length === 0) return;
+    if (getVar("stream_tokens_already_counted") === "true" && getVar("rsp_native_oversized") === "true") {
+        flushHeldNativeResponsesStrictSync(chunkRaw);
+        return;
+    }
+    var nativeFrameState = { hasSecondData: false, modifiedMultiFrame: false, modifiedSingleFrame: false };
+
+    if (getVar("rsp_native_oversized") === "true") {
+        flushHeldNativeResponsesStrictSync(chunkRaw);
+        var prevOv = getVar("rsp_native_overlap") || "";
+        var sepInOv = findNextSseSep(prevOv + chunkRaw, Math.max(0, prevOv.length - 3));
+        if (sepInOv !== null) {
+            var chunkEndIdx = Math.max(0, sepInOv.idx - prevOv.length);
+            if (chunkEndIdx > 0) {
+                scanOversizedResponsesChunk(chunkRaw.substring(0, chunkEndIdx));
+            }
+            finishOversizedResponsesBlock();
+            var afterSepIdx = sepInOv.idx + sepInOv.len - prevOv.length;
+            if (afterSepIdx < chunkRaw.length && getVar("stream_tokens_already_counted") !== "true") {
+                handleNativeResponsesFrame(chunkRaw.substring(afterSepIdx));
+            }
+        } else if (scanOversizedResponsesChunk(chunkRaw)) {
+            finishOversizedResponsesBlock();
+        }
+        return;
+    }
+
+    var obsCarry = getVar("rsp_obs_carry") || "";
+    var obsBuf = obsCarry + chunkRaw;
+    var cursor = 0;
+    var enteredOversized = false;
+
+    while (cursor < obsBuf.length) {
+        var sep = findNextSseSep(obsBuf, cursor);
+        if (sep === null) break;
+        var block = obsBuf.substring(cursor, sep.idx);
+        cursor = sep.idx + sep.len;
+        if (block.length === 0) continue;
+        if (block.length > 4096) {
+            enteredOversized = true;
+            enterOversizedResponsesBlock(block, chunkRaw);
+            if (getVar("rsp_native_oversized") === "true" && getVar("stream_tokens_already_counted") !== "true") {
+                finishOversizedResponsesBlock();
+            }
+        } else {
+            processSmallNativeResponsesBlock(block);
+        }
+    }
+
+    var rem = obsBuf.substring(cursor);
+    if (rem.length === 0) {
+        if (obsCarry.length > 0) remVar("rsp_obs_carry");
+    } else if (rem.length > 4096) {
+        enteredOversized = true;
+        if (obsCarry.length > 0) remVar("rsp_obs_carry");
+        enterOversizedResponsesBlock(rem, chunkRaw);
+    } else {
+        var remStatus = processSmallNativeResponsesBlock(rem);
+        if (remStatus !== "incomplete") {
+            if (obsCarry.length > 0) remVar("rsp_obs_carry");
+        } else if (isTerminalResponsesFrameStart(rem)) {
+            enteredOversized = true;
+            if (obsCarry.length > 0) remVar("rsp_obs_carry");
+            enterOversizedResponsesBlock(rem, chunkRaw);
+        } else {
+            setVar("rsp_obs_carry", rem);
+        }
+    }
+
+    if (!enteredOversized) {
+        applyStrictStreamArmorHold(chunkRaw, nativeFrameState);
+    }
+}
+
 function isStrictStreamArmorActive() {
     if (getVar("propertyset.config.model_armor_strict_stream_sync") !== "true") {
         return false;
@@ -2358,6 +2858,11 @@ function isSseCommentOrBlankOnly(s) {
         return false;
     }
     return true;
+}
+
+if (getVar("request_format") === "openai_responses" && getVar("upstream_protocol") === "responses_native") {
+    handleNativeResponsesFrame(rawContent);
+    return;
 }
 
 var prevPartialCarry = getVar("sse_partial_carry");
