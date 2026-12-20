@@ -1,4 +1,4 @@
-# Copyright 2027 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -38,7 +38,7 @@ features:
     template: "ai-gw-template"             # Global fallback template (used for both request & response unless overridden)
     request_template: "ai-gw-template"     # Default user prompt sanitization template (or "none" to skip request scanning)
     response_template: "ai-gw-template"    # Default model response sanitization template (or "none" to skip response scanning)
-    allow_claim_bypass: true               # Set false to block token claims from disabling Model Armor ("none") or overriding admin identity_rules
+    allow_claim_bypass: false              # Default false blocks token claims from disabling Model Armor ("none") or overriding admin identity_rules; set true only for trusted IdPs
     strict_stream_sync: false              # Opt-in: set true to hold SSE batches until SMR-SanitizeModelResponse passes before socket flush
     # stream_buffer_size: 50               # Optional SSE chunk batch interval for response-phase Model Armor scanning (default: 50)
     # Optional context-aware template enforcement by Persona or Identity/Team glob pattern:
@@ -115,7 +115,7 @@ features:
       enabled: false
       limit: 20                            # Fallback max simultaneous in-flight requests per application
       identifier_ref: "rate_limit_client_id"
-      ttl_minutes: 1                       # Dead-man switch window (minutes) to auto-expire leaked slots on client disconnect
+      ttl_minutes: 1                       # Rolling window (minutes) for active SSE streams and leaked-slot expiry; unary/faulted calls release immediately (raise to 5 for long streams)
       synchronous: true                    # Keep true for cross-pod acquire/release slot accuracy
   auth:
     enabled: true
@@ -129,7 +129,7 @@ features:
       # allowed_email_suffix: "@your-gcp-project-id.iam.gserviceaccount.com"  # Defaults to "@<gateway.project_id>.iam.gserviceaccount.com" (same-project SAs only)
       # expected_audience: ""              # Optional comma-separated allowed 'aud' values on tokeninfo responses
       # required_scopes: ""                # Optional comma/space-separated required OAuth2 'scope' values (e.g. "https://www.googleapis.com/auth/cloud-platform")
-      persona: "agent"
+      # persona: "agent"                   # Optional opt-in fallback claim appended to every verified agent; omit when scoping personas by project or principal URI
       token_ttl_ms: 3600000
     idp_opaque:
       enabled: false                       # Option 4a: Local Harness (Claude App, Copilot, CLI) with Enterprise IdP Opaque Token

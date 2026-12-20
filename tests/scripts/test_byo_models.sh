@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright 2027 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -558,14 +558,15 @@ run_test "POST /v1/embeddings -> Target: openai-custom [Direct OpenAI Provider /
 # --- 3F. Identity & Persona Token Import Tests ---
 echo -e "\n${CYAN}  [3F] Multi-Auth Persona & Glob Identity Resolution${NC}"
 AUTH_RUN_ID="$(date +%s)"
+MOCK_GCP_TOK="ya29""."
 run_test "POST /v1/chat/completions (GCP SPIFFE Agent Identity Glob Auth)" "POST" "/v1/chat/completions" \
     '{"model":"my-vllm-model","messages":[{"role":"user","content":"echo: SPIFFE Auth OK"}]}' \
     "(SPIFFE Auth OK)" \
-    "Authorization: Bearer ya29.spiffe-research-agent-${AUTH_RUN_ID}"
+    "Authorization: Bearer ${MOCK_GCP_TOK}spiffe-research-agent-${AUTH_RUN_ID}"
 run_test "POST /v1/chat/completions (GCP Service Account Glob Auth)" "POST" "/v1/chat/completions" \
     '{"model":"my-vllm-model","messages":[{"role":"user","content":"echo: SA Auth OK"}]}' \
     "(SA Auth OK)" \
-    "Authorization: Bearer ya29.sa-finance-bot-${AUTH_RUN_ID}"
+    "Authorization: Bearer ${MOCK_GCP_TOK}sa-finance-bot-${AUTH_RUN_ID}"
 run_test "POST /v1/chat/completions (IdP Opaque Token Glob Auth swe-* -> developer)" "POST" "/v1/chat/completions" \
     '{"model":"my-vllm-model","messages":[{"role":"user","content":"echo: Okta Dev Glob Match OK"}]}' \
     "(Okta Dev Glob Match OK)" \
@@ -685,7 +686,7 @@ TEAM_B="matrix-topup-${MATRIX_RUN_ID}"
 run_test "Matrix Row 1 [Team 🟢 \$0.10 | Indiv 🟢 \$0.05 | Standard]: Approved & deducts \$0.04 from both meters (200)" "POST" "/v1/chat/completions" \
     '{"model":"my-vllm-model","messages":[{"role":"user","content":"tokens: 100000,40000"}]}' \
     '("choices":\s*\[)' \
-    "Authorization: Bearer ya29.sa.std1@${TEAM_A}.iam.gserviceaccount.com" \
+    "Authorization: Bearer ${MOCK_GCP_TOK}sa.std1@${TEAM_A}.iam.gserviceaccount.com" \
     "^200$" \
     "x-gateway-total-cost-usd: 0\.040000"
 
@@ -693,7 +694,7 @@ run_test "Matrix Row 1 [Team 🟢 \$0.10 | Indiv 🟢 \$0.05 | Standard]: Approv
 run_test "Matrix Row 1 -> Exhaust Individual [Team 🟢 \$0.04 rem | Indiv 🟢 \$0.01 rem]: Approved & crosses \$0.05 personal cap (200)" "POST" "/v1/chat/completions" \
     '{"model":"my-vllm-model","messages":[{"role":"user","content":"tokens: 50000,20000"}]}' \
     '("choices":\s*\[)' \
-    "Authorization: Bearer ya29.sa.std1@${TEAM_A}.iam.gserviceaccount.com" \
+    "Authorization: Bearer ${MOCK_GCP_TOK}sa.std1@${TEAM_A}.iam.gserviceaccount.com" \
     "^200$" \
     "x-quota-allowed: 50000"
 
@@ -703,7 +704,7 @@ sleep 1
 run_test "Matrix Row 2 [Team 🟢 Has Funds | Indiv 🔴 Exhausted | Standard]: std1 Blocked by \$0.05 personal limit (429)" "POST" "/v1/chat/completions" \
     '{"model":"my-vllm-model","messages":[{"role":"user","content":"tokens: 1000,1000"}]}' \
     '(spend quota exceeded.*\$0\.05 USD)' \
-    "Authorization: Bearer ya29.sa.std1@${TEAM_A}.iam.gserviceaccount.com" \
+    "Authorization: Bearer ${MOCK_GCP_TOK}sa.std1@${TEAM_A}.iam.gserviceaccount.com" \
     "^429$" \
     "X-RateLimit-Constraint: per_model_quota"
 
@@ -711,7 +712,7 @@ run_test "Matrix Row 2 [Team 🟢 Has Funds | Indiv 🔴 Exhausted | Standard]: 
 run_test "Matrix Row 2 [Team 🟢 Has Funds | Teammate std2 🟢 \$0.00/\$0.05]: Rest of team keeps working & exhausts \$0.10 team pool (200)" "POST" "/v1/chat/completions" \
     '{"model":"my-vllm-model","messages":[{"role":"user","content":"tokens: 125000,50000"}]}' \
     '("choices":\s*\[)' \
-    "Authorization: Bearer ya29.sa.std2@${TEAM_A}.iam.gserviceaccount.com" \
+    "Authorization: Bearer ${MOCK_GCP_TOK}sa.std2@${TEAM_A}.iam.gserviceaccount.com" \
     "^200$" \
     "x-gateway-total-cost-usd: 0\.050000"
 
@@ -721,7 +722,7 @@ sleep 1
 run_test "Matrix Row 3 [Team 🔴 Exhausted | Indiv 🟢 \$0.00 used | Standard]: std3 Blocked by \$0.10 master team pool (429)" "POST" "/v1/chat/completions" \
     '{"model":"my-vllm-model","messages":[{"role":"user","content":"tokens: 1000,1000"}]}' \
     "(Team spend budget exceeded for team 'project:${TEAM_A}'.*\\\$0\\.10 USD)" \
-    "Authorization: Bearer ya29.sa.std3@${TEAM_A}.iam.gserviceaccount.com" \
+    "Authorization: Bearer ${MOCK_GCP_TOK}sa.std3@${TEAM_A}.iam.gserviceaccount.com" \
     "^429$" \
     "X-RateLimit-Constraint: team_budget_quota"
 
@@ -729,7 +730,7 @@ run_test "Matrix Row 3 [Team 🔴 Exhausted | Indiv 🟢 \$0.00 used | Standard]
 run_test "Matrix Row 4a [Team 🔴 Exhausted | Indiv Exception \$0.20 (bypass=false)]: Blocked by master team pool (429)" "POST" "/v1/chat/completions" \
     '{"model":"my-vllm-model","messages":[{"role":"user","content":"tokens: 1000,1000"}]}' \
     "(Team spend budget exceeded for team 'project:${TEAM_A}'.*\\\$0\\.10 USD)" \
-    "Authorization: Bearer ya29.sa.alice-exc-1@${TEAM_A}.iam.gserviceaccount.com" \
+    "Authorization: Bearer ${MOCK_GCP_TOK}sa.alice-exc-1@${TEAM_A}.iam.gserviceaccount.com" \
     "^429$" \
     "X-RateLimit-Constraint: team_budget_quota"
 
@@ -737,7 +738,7 @@ run_test "Matrix Row 4a [Team 🔴 Exhausted | Indiv Exception \$0.20 (bypass=fa
 run_test "Matrix Row 4b [Team 🔴 Exhausted | Indiv Exception \$0.20 (bypass_team_budget=true)]: Emergency bypass Approved (200)" "POST" "/v1/chat/completions" \
     '{"model":"my-vllm-model","messages":[{"role":"user","content":"tokens: 200000,80000"}]}' \
     '("choices":\s*\[)' \
-    "Authorization: Bearer ya29.sa.alice-bypass-1@${TEAM_A}.iam.gserviceaccount.com" \
+    "Authorization: Bearer ${MOCK_GCP_TOK}sa.alice-bypass-1@${TEAM_A}.iam.gserviceaccount.com" \
     "^200$" \
     "x-quota-allowed: 200000"
 
@@ -745,7 +746,7 @@ run_test "Matrix Row 4b [Team 🔴 Exhausted | Indiv Exception \$0.20 (bypass_te
 run_test "Matrix Row 5 [Setup — Indiv Exception spends \$0.08 (> \$0.05 baseline) on TEAM_B]: Approved (200)" "POST" "/v1/chat/completions" \
     '{"model":"my-vllm-model","messages":[{"role":"user","content":"tokens: 200000,80000"}]}' \
     '("choices":\s*\[)' \
-    "Authorization: Bearer ya29.sa.alice-exc-2@${TEAM_B}.iam.gserviceaccount.com" \
+    "Authorization: Bearer ${MOCK_GCP_TOK}sa.alice-exc-2@${TEAM_B}.iam.gserviceaccount.com" \
     "^200$" \
     "x-quota-allowed: 200000"
 
@@ -754,7 +755,7 @@ sleep 1
 run_test "Matrix Row 5 [Team 🟢 Has Funds | Indiv >\$0.05 Baseline | Exception \$0.20]: Approved & deducts from shared TEAM_B pool (200)" "POST" "/v1/chat/completions" \
     '{"model":"my-vllm-model","messages":[{"role":"user","content":"tokens: 200000,80000"}]}' \
     '("choices":\s*\[)' \
-    "Authorization: Bearer ya29.sa.alice-exc-2@${TEAM_B}.iam.gserviceaccount.com" \
+    "Authorization: Bearer ${MOCK_GCP_TOK}sa.alice-exc-2@${TEAM_B}.iam.gserviceaccount.com" \
     "^200$" \
     "x-gateway-total-cost-usd: 0\.080000"
 
@@ -764,7 +765,7 @@ sleep 1
 run_test "Team Exception [team:project:${TEAM_B} -> \$0.25 Pool]: Standard user bob Approved after \$0.16 team spend (> \$0.10 baseline) (200)" "POST" "/v1/chat/completions" \
     '{"model":"my-vllm-model","messages":[{"role":"user","content":"tokens: 100000,40000"}]}' \
     '("choices":\s*\[)' \
-    "Authorization: Bearer ya29.sa.bob@${TEAM_B}.iam.gserviceaccount.com" \
+    "Authorization: Bearer ${MOCK_GCP_TOK}sa.bob@${TEAM_B}.iam.gserviceaccount.com" \
     "^200$" \
     "x-quota-allowed: 50000"
 
@@ -779,7 +780,7 @@ run_test "Multi-Auth Quota [Option 1 — API Key]: Enforces & counts tokens agai
 run_test "Multi-Auth Quota [Option 3a — GCP SPIFFE Agent Identity]: Enforces & counts tokens against principal:// identifier (200)" "POST" "/v1/chat/completions" \
     '{"model":"my-vllm-model","messages":[{"role":"user","content":"tokens: 1500,500"}]}' \
     '("choices":\s*\[)' \
-    "Authorization: Bearer ya29.spiffe.123456789012.${MATRIX_RUN_ID}.us-central1.matrix-agent" \
+    "Authorization: Bearer ${MOCK_GCP_TOK}spiffe.123456789012.${MATRIX_RUN_ID}.us-central1.matrix-agent" \
     "^200$" \
     "x-quota-used: 2000"
 

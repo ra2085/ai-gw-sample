@@ -1,5 +1,5 @@
 {{/*
-Copyright 2027 Google LLC
+Copyright 2026 Google LLC
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -15,6 +15,7 @@ limitations under the License.
 */ -}}
 # Core Routing & Error Policies
 - {{ include "./policies/AM-CustomError.yaml" . | indent 2 | trim }}
+- {{ include "./policies/AM-ApplyTargetUrl.yaml" . | indent 2 | trim }}
 - {{ include "./policies/AM-DisablePathSuffixCopy.yaml" . | indent 2 | trim }}
 - {{ include "./policies/AM-SanitizeGeminiNativeTarget.yaml" . | indent 2 | trim }}
 - {{ include "./policies/AM-NormalizePathSuffix.yaml" . | indent 2 | trim }}
@@ -28,6 +29,7 @@ limitations under the License.
 - {{ include "./policies/OA-VerifyAccessToken.yaml" . | indent 2 | trim }}
 - {{ include "./policies/SC-VerifyAgentToken.yaml" . | indent 2 | trim }}
 - {{ include "./policies/SC-VerifyIdpOpaqueToken.yaml" . | indent 2 | trim }}
+- {{ include "./policies/AM-CaptureAuthCalloutResponse.yaml" . | indent 2 | trim }}
 - {{ include "./policies/VJ-VerifyIdpJwt.yaml" . | indent 2 | trim }}
 - {{ include "./policies/JS-resolve-auth-persona.yaml" . | indent 2 | trim }}
 - {{ include "./policies/OA-ImportExternalToken.yaml" . | indent 2 | trim }}
@@ -48,11 +50,13 @@ limitations under the License.
 - {{ include "./policies/JS-combine-resp.yaml" . | indent 2 | trim }}
 
 # Dynamic Models Catalog Endpoint
+- {{ include "./policies/AM-InitModelsResponse.yaml" . | indent 2 | trim }}
 - {{ include "./policies/JS-models-endpoint.yaml" . | indent 2 | trim }}
 
 # LLM as a Judge Policies
 - {{ include "./policies/JS-prepare-judge-request.yaml" . | indent 2 | trim }}
 - {{ include "./policies/SC-LLMJudge.yaml" . | indent 2 | trim }}
+- {{ include "./policies/AM-CaptureJudgeResponse.yaml" . | indent 2 | trim }}
 - {{ include "./policies/JS-process-judge-response.yaml" . | indent 2 | trim }}
 
 # Fallback Chains & Distributed Rolling-Window Circuit Breaker Policies
@@ -62,6 +66,7 @@ limitations under the License.
 - {{ include "./policies/JS-prepare-fallback-request.yaml" . | indent 2 | trim }}
 - {{ include "./policies/SC-FallbackGoogleIAM.yaml" . | indent 2 | trim }}
 - {{ include "./policies/SC-FallbackExternal.yaml" . | indent 2 | trim }}
+- {{ include "./policies/AM-CaptureFallbackResponse.yaml" . | indent 2 | trim }}
 - {{ include "./policies/JS-apply-fallback-response.yaml" . | indent 2 | trim }}
 {{- end }}
 

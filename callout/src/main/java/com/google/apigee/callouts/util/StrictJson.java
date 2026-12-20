@@ -1,5 +1,5 @@
 /*
- * Copyright 2027 Google LLC
+ * Copyright 2026 Google LLC
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -61,6 +61,8 @@ public final class StrictJson {
   public static final int MAX_STRING_LENGTH = 32 * 1024 * 1024;
   public static final long MAX_DOCUMENT_LENGTH = 32L * 1024L * 1024L;
   public static final int MAX_NUMBER_LENGTH = 1000;
+  public static final int MAX_DECIMAL_SCALE = 1000;
+  public static final int MAX_TOTAL_NODES = 200_000;
 
   private static final Pattern JACKSON_DUP_FIELD_PATTERN =
       Pattern.compile("Duplicate field '([^']*)'");
@@ -156,7 +158,8 @@ public final class StrictJson {
       if (firstToken == null) {
         throw new StrictJsonException("Unexpected end of JSON input");
       }
-      Object root = readValue(parser, firstToken, 0, failOnDuplicateKeys);
+      int[] nodeCount = new int[] {0};
+      Object root = readValue(parser, firstToken, 0, failOnDuplicateKeys, nodeCount);
       if (parser.nextToken() != null) {
         throw new StrictJsonException("Trailing tokens after JSON root value");
       }
@@ -177,10 +180,17 @@ public final class StrictJson {
   }
 
   private static Object readValue(
-      JsonParser parser, JsonToken token, int depth, boolean failOnDuplicateKeys)
+      JsonParser parser,
+      JsonToken token,
+      int depth,
+      boolean failOnDuplicateKeys,
+      int[] nodeCount)
       throws IOException {
     if (depth > MAX_DEPTH) {
       throw new StrictJsonException("Maximum JSON nesting depth (" + MAX_DEPTH + ") exceeded");
+    }
+    if (++nodeCount[0] > MAX_TOTAL_NODES) {
+      throw new StrictJsonException("Maximum JSON node count (" + MAX_TOTAL_NODES + ") exceeded");
     }
     switch (token) {
       case START_OBJECT:
@@ -198,7 +208,7 @@ public final class StrictJson {
           if (valToken == null) {
             throw new StrictJsonException("Unexpected end of JSON object after key: " + key);
           }
-          Object val = readValue(parser, valToken, depth + 1, failOnDuplicateKeys);
+          Object val = readValue(parser, valToken, depth + 1, failOnDuplicateKeys, nodeCount);
           if (failOnDuplicateKeys && map.containsKey(key)) {
             throw new DuplicateKeyException(key);
           }
@@ -214,7 +224,7 @@ public final class StrictJson {
           if (next == null) {
             throw new StrictJsonException("Unterminated JSON array");
           }
-          list.add(readValue(parser, next, depth + 1, failOnDuplicateKeys));
+          list.add(readValue(parser, next, depth + 1, failOnDuplicateKeys, nodeCount));
         }
       case VALUE_STRING:
         return parser.getText();
@@ -225,7 +235,12 @@ public final class StrictJson {
           return parser.getBigIntegerValue();
         }
       case VALUE_NUMBER_FLOAT:
-        return parser.getDecimalValue();
+        BigDecimal bd = parser.getDecimalValue();
+        if (Math.abs((long) bd.scale()) > MAX_DECIMAL_SCALE) {
+          throw new StrictJsonException(
+              "JSON numeric scale exceeds maximum allowed (" + MAX_DECIMAL_SCALE + ")");
+        }
+        return bd;
       case VALUE_TRUE:
         return Boolean.TRUE;
       case VALUE_FALSE:
@@ -245,6 +260,48 @@ public final class StrictJson {
       throw new StrictJsonException("Failed to serialize JSON value", ioe);
     }
     return sw.toString();
+  }
+
+  /**
+   * Streams a JSON payload with duplicate-key enforcement disabled so all JSON string escape
+   * sequences (including Unicode escapes and surrogate pairs) across every duplicate key occurrence
+   * are decoded into plaintext for Model Armor scanning.
+   */
+  public static String extractAllDecodedTextForScan(String rawJson, int maxChars) {
+    if (rawJson == null || rawJson.isEmpty()) {
+      return "";
+    }
+    StringBuilder out = new StringBuilder(Math.min(rawJson.length(), 1024));
+    try (JsonParser parser = LENIENT_FACTORY.createParser(rawJson)) {
+      JsonToken tok;
+      while ((tok = parser.nextToken()) != null) {
+        if (tok == JsonToken.FIELD_NAME
+            || tok == JsonToken.VALUE_STRING
+            || tok == JsonToken.VALUE_NUMBER_INT
+            || tok == JsonToken.VALUE_NUMBER_FLOAT
+            || tok == JsonToken.VALUE_TRUE
+            || tok == JsonToken.VALUE_FALSE) {
+          String piece = parser.getText();
+          if (piece != null && !piece.isEmpty()) {
+            if (out.length() > 0) {
+              out.append(' ');
+            }
+            if (maxChars > 0 && out.length() + piece.length() > maxChars) {
+              throw new IllegalStateException(
+                  "Model response exceeds Model Armor maximum scan limit (" + maxChars + " chars).");
+            }
+            out.append(piece);
+          }
+        }
+      }
+      return out.toString();
+    } catch (IllegalStateException ise) {
+      throw ise;
+    } catch (Exception e) {
+      throw new IllegalStateException(
+          "Malformed or constrained JSON payload cannot be safely decoded for Model Armor inspection.",
+          e);
+    }
   }
 
   @SuppressWarnings("unchecked")

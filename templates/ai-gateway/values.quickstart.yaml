@@ -1,4 +1,4 @@
-# Copyright 2027 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -58,8 +58,11 @@ models:
       input_rate: 0.150
       output_rate: 0.000
 
-  # Bonus: Custom Self-Hosted Model in 4 lines!
+  # Bonus: Custom Self-Hosted Model (explicit publisher & auth prevents sharing OpenAI keys)
   - name: "my-vllm-model"
     displayName: "Llama 4 (Self-Hosted)"
+    publisher: "custom"
     format: "openai"
     custom_url: "https://vllm.internal.corp/v1/chat/completions"
+    auth:
+      type: "none"

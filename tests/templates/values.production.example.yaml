@@ -1,4 +1,4 @@
-# Copyright 2027 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -57,9 +57,10 @@ features:
     agent_identity:
       enabled: true
       tokeninfo_url: "https://oauth2.googleapis.com/tokeninfo"
-      allowed_trust_domain: ".system.id.goog"
-      allowed_email_suffix: ".iam.gserviceaccount.com"
-      persona: "agent"
+      allowed_trust_domain: "agents.global.org-YOUR_GCP_ORG_ID.system.id.goog"
+      allowed_email_suffix: "@your-gcp-project-id.iam.gserviceaccount.com"
+      expected_audience: "https://api.example.com/ai-gateway"
+      # persona: ""  # Omit when scoping personas to specific projects or SPIFFE URIs
       token_ttl_ms: 3600000
     idp_opaque:
       enabled: false
@@ -76,7 +77,7 @@ features:
         match_claims: ["sre-*", "devops", "it"]
         client_id: "YOUR_PERSONA_CONSUMER_KEY"
       agent:
-        match_claims: ["principal://agents.global.org-*.system.id.goog/*", "*@*.iam.gserviceaccount.com", "agent"]
+        match_claims: ["principal://agents.global.org-YOUR_GCP_ORG_ID.system.id.goog/resources/*/projects/YOUR_GCP_PROJECT_NUMBER/*", "*@your-gcp-project-id.iam.gserviceaccount.com"]
         client_id: "YOUR_PERSONA_CONSUMER_KEY"
 
   quotas:

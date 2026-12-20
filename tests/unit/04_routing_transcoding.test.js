@@ -1,5 +1,5 @@
 /*
- * Copyright 2027 Google LLC
+ * Copyright 2026 Google LLC
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -107,6 +107,7 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
 
         // Native Vertex :predict route on /ai-gateway
         const nativePredictVars = {
+            'propertyset.config.project_id': 'demo-proj',
             'proxy.pathsuffix': '/v1/projects/demo-proj/locations/us-central1/publishers/google/models/text-embedding-005:predict',
             'request.content': JSON.stringify({
                 instances: [{ content: 'Native Vertex embedding test' }]
@@ -169,7 +170,7 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
         const clientBVars = {
             'proxy.pathsuffix': '/',
             'propertyset.config.client_b_openai_secret': 'sk-proj-client-B-secret',
-            'verifyapikey.VA-ApiKey.openai_api_key_ref': 'propertyset.config.client_b_openai_secret',
+            'apiproduct.openai_api_key_ref': 'propertyset.config.client_b_openai_secret',
             'verifyapikey.VA-ApiKey.openai_org_id': 'org-client-B',
             'request.content': JSON.stringify({
                 model: 'openai/gpt-4o-mini',
@@ -516,6 +517,7 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
     test('ROUTE-TRANSCODE-07: :streamGenerateContent without ?alt=sse JSON-Array PostFlow Accounting & Single-Model defaults.fallback Activation', () => {
         // 1. :streamGenerateContent WITHOUT ?alt=sse stays on non-SSE PostFlow (stream=false) and parses cumulative JSON array usage + response_partial
         const jsonArrGemVars = {
+            'propertyset.config.project_id': 'my-gcp-project',
             'proxy.pathsuffix': '/v1/projects/my-gcp-project/locations/global/publishers/google/models/gemini-2.5-flash:streamGenerateContent',
             'request.content': JSON.stringify({
                 contents: [{ role: 'user', parts: [{ text: 'Stream as JSON array' }] }]
@@ -542,10 +544,11 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
         assertEqual(jsonArrGemVars['thinking_tokens'], '8');
         assertEqual(jsonArrGemVars['completion_tokens'], '20');
         assertEqual(jsonArrGemVars['usage_total_tokens'], '35');
-        assertEqual(jsonArrGemVars['response_partial'], 'Hello World!', 'response_partial must concatenate non-thought parts across JSON array chunks for Model Armor');
+        assert(jsonArrGemVars['response_partial'].includes('internal reasoning') && jsonArrGemVars['response_partial'].includes('Hello') && jsonArrGemVars['response_partial'].includes('World!'), 'response_partial must scan all client-delivered parts including thought parts across native Gemini JSON array chunks');
 
         // 2. :streamGenerateContent WITH ?alt=sse sets stream=true for EventFlow SSE
         const sseGemVars = {
+            'propertyset.config.project_id': 'my-gcp-project',
             'proxy.pathsuffix': '/v1/projects/my-gcp-project/locations/global/publishers/google/models/gemini-2.5-flash:streamGenerateContent',
             'request.queryparam.alt': 'sse',
             'request.content': JSON.stringify({
@@ -809,14 +812,17 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
         runScript('gemini_to_anthropic_resp.js', gemThoughtRespVars);
         assert(!gemThoughtRespVars['response.content'].includes('INTERNAL_SECRET_REASONING'), 'Gemini thought:true must never leak into default Anthropic text blocks');
         assert(!gemThoughtRespVars['response_partial'].includes('INTERNAL_SECRET_REASONING'), 'Gemini thought:true must never enter response_partial');
-        assertEqual(gemThoughtRespVars['response_partial'], 'Checking weather now. get_weather: {"city":"NYC"}');
+        // Emitted thoughtSignature (sig_xyz) on tool_use is intentionally scanned in response_partial,
+        // while stripped thought:true reasoning stays excluded from both response.content and response_partial.
+        assertEqual(gemThoughtRespVars['response_partial'], 'Checking weather now. sig_xyz get_weather: {"city":"NYC"}');
         const parsedAnthResp = JSON.parse(gemThoughtRespVars['response.content']);
         assertEqual(parsedAnthResp.content.length, 2);
         assertEqual(parsedAnthResp.content[0].type, 'text');
         assertEqual(parsedAnthResp.content[1].type, 'tool_use');
+        assertEqual(parsedAnthResp.content[1].thought_signature, 'sig_xyz');
         assertEqual(parsedAnthResp.stop_reason, 'tool_use');
 
-        // 2. When anthropic_thinking_requested=true on Claude, thought:true maps to native type:"thinking" block (and still stays out of response_partial)
+        // 2. When anthropic_thinking_requested=true on Claude, thought:true maps to native type:"thinking" block and IS scanned in response_partial (since delivered to client)
         const explicitThinkingVars = {
             'request_format': 'claude',
             'anthropic_thinking_requested': 'true',
@@ -841,7 +847,7 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
         assertEqual(explicitThinkingResp.content[0].thinking, 'Explicitly requested reasoning');
         assertEqual(explicitThinkingResp.content[1].type, 'text');
         assertEqual(explicitThinkingResp.content[1].text, '42');
-        assertEqual(explicitThinkingVars['response_partial'], '42');
+        assert(explicitThinkingVars['response_partial'].includes('Explicitly requested reasoning') && explicitThinkingVars['response_partial'].includes('42'), 'Client-delivered thinking block must be scanned in response_partial');
 
         // 3. Fallback apply_fallback_response strips Gemini thought:true parts
         const fbThoughtVars = {
@@ -1276,7 +1282,7 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
         assertEqual(gemTurn2Body.generationConfig.responseSchema.type, 'object');
         assertEqual(gemTurn2Body.generationConfig.responseSchema.additionalProperties, undefined);
 
-        // 2. Streaming combine_resp.js: when anthropic_thinking_requested="true", emits thinking_delta + gem_ts: signature_delta (kept out of tmp_buffer_pre!)
+        // 2. Streaming combine_resp.js: when anthropic_thinking_requested="true", emits thinking_delta + gem_ts: signature_delta AND scans client-delivered thinking in tmp_buffer_pre
         const sseThinkingState = {
             'request_format': 'claude',
             'anthropic_thinking_requested': 'true',
@@ -1297,7 +1303,7 @@ suite('Smart Routing, Multi-Provider Transcoding, Streaming & Circuit Breaker Su
         assert(sseThinkingState['response.event.current.content'].includes('"type":"thinking"'));
         assert(sseThinkingState['response.event.current.content'].includes('"type":"thinking_delta"'));
         assert(sseThinkingState['response.event.current.content'].includes('"signature":"gem_ts:sig_stream_t1"'));
-        assertEqual(sseThinkingState['tmp_buffer_pre'], '', 'Thought text must still stay out of Model Armor buffer');
+        assert(sseThinkingState['tmp_buffer_pre'].includes('Step-by-step reasoning...'), 'Client-delivered thinking_delta text must be scanned in Model Armor buffer');
 
         sseThinkingState['response.event.current.count'] = 2;
         sseThinkingState['response.event.current.content'] = 'data: ' + JSON.stringify({

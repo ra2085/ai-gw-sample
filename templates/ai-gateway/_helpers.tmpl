@@ -1,5 +1,5 @@
 {{/*
-Copyright 2027 Google LLC
+Copyright 2026 Google LLC
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -224,7 +224,7 @@ alias.{{ (printf "%v" $alias) | replace ":" "\\:" }}={{ $targetStr }}
 {{- range $.Values.models }}
 {{- $mKey := (printf "%v" .name) | replace ":" "\\:" }}
 # --- {{ .displayName | default .name }} ---
-{{ $mKey }}.publisher={{ if .publisher }}{{ .publisher }}{{ else if eq .format "anthropic" }}anthropic{{ else if eq .format "openai" }}openai{{ else }}google{{ end }}
+{{ $mKey }}.publisher={{ if .publisher }}{{ .publisher }}{{ else if eq .format "anthropic" }}anthropic{{ else if and (eq .format "openai") (or (not .custom_url) (contains "api.openai.com" .custom_url) (contains ".openai.com/" .custom_url)) }}openai{{ else if .custom_url }}custom{{ else }}google{{ end }}
 {{ $mKey }}.target={{ if .target }}{{ .target }}{{ else if eq .format "anthropic" }}claude{{ else if or (eq .publisher "openai") (and .custom_url (not (contains "googleapis.com" .custom_url))) }}openai-custom{{ else if eq .format "openai" }}gemini-openai-compat{{ else }}gemini{{ end }}
 {{ $mKey }}.endpoint={{ .endpoint | default .region | default "global" }}
 {{ $mKey }}.model={{ .region | default "global" }}
@@ -377,7 +377,7 @@ model_armor_location={{ $maLocStr }}
 model_armor_template={{ if and $.Values.features $.Values.features.model_armor }}{{ $.Values.features.model_armor.template | default "ai-gw-template" }}{{ else }}ai-gw-template{{ end }}
 model_armor_request_template={{ if and $.Values.features $.Values.features.model_armor $.Values.features.model_armor.request_template }}{{ $.Values.features.model_armor.request_template }}{{ else if and $.Values.features $.Values.features.model_armor $.Values.features.model_armor.template }}{{ $.Values.features.model_armor.template }}{{ else }}ai-gw-template{{ end }}
 model_armor_response_template={{ if and $.Values.features $.Values.features.model_armor $.Values.features.model_armor.response_template }}{{ $.Values.features.model_armor.response_template }}{{ else if and $.Values.features $.Values.features.model_armor $.Values.features.model_armor.template }}{{ $.Values.features.model_armor.template }}{{ else }}ai-gw-template{{ end }}
-model_armor_allow_claim_bypass={{ if and $.Values.features $.Values.features.model_armor (hasKey $.Values.features.model_armor "allow_claim_bypass") }}{{ $.Values.features.model_armor.allow_claim_bypass }}{{ else }}true{{ end }}
+model_armor_allow_claim_bypass={{ if and $.Values.features $.Values.features.model_armor (hasKey $.Values.features.model_armor "allow_claim_bypass") }}{{ $.Values.features.model_armor.allow_claim_bypass }}{{ else }}false{{ end }}
 model_armor_strict_stream_sync={{ if and $.Values.features $.Values.features.model_armor (hasKey $.Values.features.model_armor "strict_stream_sync") }}{{ $.Values.features.model_armor.strict_stream_sync }}{{ else }}false{{ end }}
 default_burst_rate={{ if and $.Values.features $.Values.features.rate_limits $.Values.features.rate_limits.burst $.Values.features.rate_limits.burst.rate }}{{ $.Values.features.rate_limits.burst.rate }}{{ else if and $.Values.features $.Values.features.rate_limits $.Values.features.rate_limits.burst_rate }}{{ $.Values.features.rate_limits.burst_rate }}{{ else }}600pm{{ end }}
 default_prompt_token_rate={{ if and $.Values.features $.Values.features.rate_limits $.Values.features.rate_limits.prompt_tokens $.Values.features.rate_limits.prompt_tokens.rate }}{{ $.Values.features.rate_limits.prompt_tokens.rate }}{{ else }}100000pm{{ end }}
@@ -401,6 +401,40 @@ secondary_default_quota=0
 {{- end }}
 {{- end }}
 sanitize_upstream_errors={{ if and $.Values.features $.Values.features.security (hasKey $.Values.features.security "sanitize_upstream_errors") }}{{ $.Values.features.security.sanitize_upstream_errors }}{{ else if and $.Values.features $.Values.features.circuit_breaker (hasKey $.Values.features.circuit_breaker "sanitize_upstream_errors") }}{{ $.Values.features.circuit_breaker.sanitize_upstream_errors }}{{ else if and $.Values.gateway (hasKey $.Values.gateway "sanitize_upstream_errors") }}{{ $.Values.gateway.sanitize_upstream_errors }}{{ else }}false{{ end }}
+{{- $allowedMediaHosts := "" }}
+{{- if and $.Values.features $.Values.features.security $.Values.features.security.allowed_media_hosts }}
+  {{- if kindIs "slice" $.Values.features.security.allowed_media_hosts }}
+    {{- $allowedMediaHosts = $.Values.features.security.allowed_media_hosts | join "," | trim }}
+  {{- else }}
+    {{- $allowedMediaHosts = printf "%v" $.Values.features.security.allowed_media_hosts | trim }}
+  {{- end }}
+{{- else if and $.Values.gateway $.Values.gateway.allowed_media_hosts }}
+  {{- if kindIs "slice" $.Values.gateway.allowed_media_hosts }}
+    {{- $allowedMediaHosts = $.Values.gateway.allowed_media_hosts | join "," | trim }}
+  {{- else }}
+    {{- $allowedMediaHosts = printf "%v" $.Values.gateway.allowed_media_hosts | trim }}
+  {{- end }}
+{{- end }}
+{{- if ne $allowedMediaHosts "" }}
+allowed_media_hosts={{ $allowedMediaHosts }}
+{{- end }}
+{{- $allowedUpstreamHosts := "" }}
+{{- if and $.Values.features $.Values.features.security $.Values.features.security.allowed_upstream_hosts }}
+  {{- if kindIs "slice" $.Values.features.security.allowed_upstream_hosts }}
+    {{- $allowedUpstreamHosts = $.Values.features.security.allowed_upstream_hosts | join "," | trim }}
+  {{- else }}
+    {{- $allowedUpstreamHosts = printf "%v" $.Values.features.security.allowed_upstream_hosts | trim }}
+  {{- end }}
+{{- else if and $.Values.gateway $.Values.gateway.allowed_upstream_hosts }}
+  {{- if kindIs "slice" $.Values.gateway.allowed_upstream_hosts }}
+    {{- $allowedUpstreamHosts = $.Values.gateway.allowed_upstream_hosts | join "," | trim }}
+  {{- else }}
+    {{- $allowedUpstreamHosts = printf "%v" $.Values.gateway.allowed_upstream_hosts | trim }}
+  {{- end }}
+{{- end }}
+{{- if ne $allowedUpstreamHosts "" }}
+allowed_upstream_hosts={{ $allowedUpstreamHosts }}
+{{- end }}
 {{- if and $.Values.gateway $.Values.gateway.openai_base_url }}
 openai_base_url={{ $.Values.gateway.openai_base_url }}
 {{- end }}
@@ -434,7 +468,7 @@ auth_agent_expected_audience={{ if kindIs "slice" $agentAud }}{{ $agentAud | joi
 {{- $agentScopes := default $auth.agent_identity.scope $auth.agent_identity.required_scopes }}
 auth_agent_required_scopes={{ if kindIs "slice" $agentScopes }}{{ $agentScopes | join "," }}{{ else }}{{ $agentScopes }}{{ end }}
 {{- end }}
-auth_agent_persona={{ if and $auth.agent_identity $auth.agent_identity.persona }}{{ $auth.agent_identity.persona }}{{ else }}agent{{ end }}
+auth_agent_persona={{ if and $auth.agent_identity (hasKey $auth.agent_identity "persona") }}{{ $auth.agent_identity.persona }}{{ end }}
 auth_agent_token_ttl_ms={{ if and $auth.agent_identity $auth.agent_identity.token_ttl_ms }}{{ $auth.agent_identity.token_ttl_ms }}{{ else }}3600000{{ end }}
 
 auth_idp_opaque_enabled={{ if and $auth.idp_opaque (hasKey $auth.idp_opaque "enabled") }}{{ $auth.idp_opaque.enabled }}{{ else }}false{{ end }}
@@ -444,6 +478,15 @@ auth_idp_opaque_persona_claim={{ if and $auth.idp_opaque $auth.idp_opaque.person
 auth_idp_opaque_team_claim={{ if and $auth.idp_opaque $auth.idp_opaque.team_claim }}{{ $auth.idp_opaque.team_claim }}{{ else }}department{{ end }}
 auth_idp_opaque_quota_override_claim={{ if and $auth.idp_opaque $auth.idp_opaque.quota_override_claim }}{{ $auth.idp_opaque.quota_override_claim }}{{ else }}ai_quota_override{{ end }}
 auth_idp_opaque_token_ttl_ms={{ if and $auth.idp_opaque $auth.idp_opaque.token_ttl_ms }}{{ $auth.idp_opaque.token_ttl_ms }}{{ else }}3600000{{ end }}
+auth_idp_opaque_no_exp_max_ttl_ms={{ if and $auth.idp_opaque $auth.idp_opaque.no_exp_max_ttl_ms }}{{ $auth.idp_opaque.no_exp_max_ttl_ms }}{{ else }}60000{{ end }}
+{{- if and $auth.idp_opaque (or $auth.idp_opaque.audience $auth.idp_opaque.expected_audience) }}
+{{- $opaqueAud := default $auth.idp_opaque.audience $auth.idp_opaque.expected_audience }}
+auth_idp_opaque_audience={{ if kindIs "slice" $opaqueAud }}{{ $opaqueAud | join "," }}{{ else }}{{ $opaqueAud }}{{ end }}
+{{- end }}
+{{- if and $auth.idp_opaque (or $auth.idp_opaque.required_scopes $auth.idp_opaque.scope) }}
+{{- $opaqueScopes := default $auth.idp_opaque.scope $auth.idp_opaque.required_scopes }}
+auth_idp_opaque_required_scopes={{ if kindIs "slice" $opaqueScopes }}{{ $opaqueScopes | join "," }}{{ else }}{{ $opaqueScopes }}{{ end }}
+{{- end }}
 
 {{- $idpJwtEnabled := and $auth.idp_jwt (hasKey $auth.idp_jwt "enabled") (eq (printf "%v" $auth.idp_jwt.enabled) "true") }}
 {{- $idpJwtJwksUri := "" }}
@@ -504,6 +547,9 @@ auth_default_client_id={{ $defaultClientId }}
 {{- $pNames := list -}}
 {{- range $pName, $pVal := $personas -}}
   {{- if kindIs "map" $pVal -}}
+    {{- if or (not (regexMatch "^[A-Za-z0-9._-]+$" $pName)) (contains ".." $pName) -}}
+      {{- fail (printf "Invalid persona name '%s': must match ^[A-Za-z0-9._-]+$ and cannot contain '..'" $pName) -}}
+    {{- end -}}
     {{- $pNames = append $pNames $pName -}}
   {{- end -}}
 {{- end }}
@@ -815,20 +861,23 @@ buffer_size={{ if and $.Values.features $.Values.features.model_armor $.Values.f
     Name: VA-ApiKey
 {{- if $apigeeOauthEnabled }}
 - Step:
-    Condition: '(auth_bearer_token != null) and (verifyapikey.VA-ApiKey.failed != "false")'
+    Condition: '(auth_has_bearer_token = "true") and (verifyapikey.VA-ApiKey.failed != "false")'
     Name: OA-VerifyAccessToken
 {{- end }}
 - Step:
-    Condition: '(auth_bearer_token != null) and (verifyapikey.VA-ApiKey.failed != "false"){{ if $apigeeOauthEnabled }} and (oauthV2.OA-VerifyAccessToken.failed = "true"){{ end }} and (auth_token_type = "agent_identity") and (propertyset.config.auth_agent_token_enabled = "true")'
+    Condition: '(auth_has_bearer_token = "true") and (verifyapikey.VA-ApiKey.failed != "false"){{ if $apigeeOauthEnabled }} and (oauthV2.OA-VerifyAccessToken.failed = "true"){{ end }} and (auth_token_type = "agent_identity") and (propertyset.config.auth_agent_token_enabled = "true")'
     Name: SC-VerifyAgentToken
 - Step:
-    Condition: '(auth_bearer_token != null) and (verifyapikey.VA-ApiKey.failed != "false"){{ if $apigeeOauthEnabled }} and (oauthV2.OA-VerifyAccessToken.failed = "true"){{ end }} and (auth_token_type = "idp_opaque") and (propertyset.config.auth_idp_opaque_enabled = "true")'
+    Condition: '(auth_has_bearer_token = "true") and (verifyapikey.VA-ApiKey.failed != "false"){{ if $apigeeOauthEnabled }} and (oauthV2.OA-VerifyAccessToken.failed = "true"){{ end }} and (auth_token_type = "idp_opaque") and (propertyset.config.auth_idp_opaque_enabled = "true")'
     Name: SC-VerifyIdpOpaqueToken
 - Step:
-    Condition: '(auth_bearer_token != null) and (verifyapikey.VA-ApiKey.failed != "false"){{ if $apigeeOauthEnabled }} and (oauthV2.OA-VerifyAccessToken.failed = "true"){{ end }} and (auth_token_type = "idp_jwt") and (propertyset.config.auth_idp_jwt_enabled = "true")'
+    Condition: '(auth_has_bearer_token = "true") and (verifyapikey.VA-ApiKey.failed != "false"){{ if $apigeeOauthEnabled }} and (oauthV2.OA-VerifyAccessToken.failed = "true"){{ end }} and (auth_token_type = "idp_jwt") and (propertyset.config.auth_idp_jwt_enabled = "true")'
     Name: VJ-VerifyIdpJwt
 - Step:
-    Condition: '(auth_bearer_token != null) and (verifyapikey.VA-ApiKey.failed != "false"){{ if $apigeeOauthEnabled }} and (oauthV2.OA-VerifyAccessToken.failed = "true"){{ end }} and ((agentTokenVerifyResponse.status.code = 200) or (idpOpaqueVerifyResponse.status.code = 200) or (jwt.VJ-VerifyIdpJwt.valid = "true") or (jwt.VJ-VerifyIdpJwt.failed = "false"))'
+    Condition: '(auth_has_bearer_token = "true") and (verifyapikey.VA-ApiKey.failed != "false"){{ if $apigeeOauthEnabled }} and (oauthV2.OA-VerifyAccessToken.failed = "true"){{ end }} and ((agentTokenVerifyResponse.status.code = 200) or (idpOpaqueVerifyResponse.status.code = 200))'
+    Name: AM-CaptureAuthCalloutResponse
+- Step:
+    Condition: '(auth_has_bearer_token = "true") and (verifyapikey.VA-ApiKey.failed != "false"){{ if $apigeeOauthEnabled }} and (oauthV2.OA-VerifyAccessToken.failed = "true"){{ end }} and ((agentTokenVerifyResponse.status.code = 200) or (idpOpaqueVerifyResponse.status.code = 200) or (jwt.VJ-VerifyIdpJwt.valid = "true") or (jwt.VJ-VerifyIdpJwt.failed = "false"))'
     Name: JS-resolve-auth-persona
 - Step:
     Condition: 'auth_ready_to_import = "true"'
@@ -837,13 +886,13 @@ buffer_size={{ if and $.Values.features $.Values.features.model_armor $.Values.f
     Condition: '(auth_ready_to_import = "true") and (oauthV2.OA-ImportExternalToken.failed = "false")'
     Name: OA-SaveTokenAttributes
 - Step:
-    Condition: 'auth_ready_to_import = "true"'
-    Name: JS-restore-request-payload
-- Step:
     Condition: '(auth_ready_to_import = "true") and (oauthV2.OA-ImportExternalToken.failed = "false")'
     Name: OA-VerifyAccessToken
 - Step:
-    Condition: '(verifyapikey.VA-ApiKey.failed != "false") and ((oauthV2.OA-VerifyAccessToken.failed = "false") or (auth_ready_to_import = "true"))'
+    Condition: '(auth_ready_to_import = "true") or ((verifyapikey.VA-ApiKey.failed != "false") and (oauthV2.OA-VerifyAccessToken.failed = "false")) or (auth_has_bearer_token = "true")'
+    Name: JS-restore-request-payload
+- Step:
+    Condition: '(verifyapikey.VA-ApiKey.failed != "false") and (oauthV2.OA-VerifyAccessToken.failed = "false")'
     Name: VA-ApiKey
 - Step:
     Condition: '(verifyapikey.VA-ApiKey.failed != "false") and (oauthV2.OA-VerifyAccessToken.failed != "false")'
@@ -861,6 +910,9 @@ buffer_size={{ if and $.Values.features $.Values.features.model_armor $.Values.f
 - Step:
     Condition: '(judge_routing_requested != "true") and (fallback_model != null) and (fallback_model != "") and (allow_fallbacks = "true") and ((ratelimit.LTQ-CircuitBreakerCheck.failed = true) or (ratelimit.LTQ-CircuitBreakerCheck.exceed.count > 0) or (ratelimit.LTQ-CircuitBreakerCheck.available.count = 0))'
     Name: JS-resolve-model-location
+- Step:
+    Condition: 'model_access_denied = "true"'
+    Name: RF-Unauthorized
 {{- end -}}
 
 {{/*
@@ -869,6 +921,7 @@ buffer_size={{ if and $.Values.features $.Values.features.model_armor $.Values.f
 */}}
 {{- define "judge_post_guardrail_steps" -}}
 {{- $quotasEnabled := or (not $.Values.features) (not $.Values.features.quotas) (not (hasKey $.Values.features.quotas "enabled")) (ne (printf "%v" $.Values.features.quotas.enabled) "false") -}}
+{{- $modelArmorEnabled := and $.Values.features $.Values.features.model_armor (eq (printf "%v" $.Values.features.model_armor.enabled) "true") -}}
 - Step:
     Condition: '(judge_routing_requested = "true") or (request.header.X-Gateway-Judge = "true") or (request.header.x-enable-judge = "true") or (model = "auto:judge") or (model = "gateway/judge") or (judge_plugin_id = "judge") or (judge_plugin_id = "task-classifier") or (has_judge_payload = "true")'
     Name: JS-prepare-judge-request
@@ -877,13 +930,16 @@ buffer_size={{ if and $.Values.features $.Values.features.model_armor $.Values.f
     Name: SC-LLMJudge
 - Step:
     Condition: 'trigger_judge = "true"'
+    Name: AM-CaptureJudgeResponse
+- Step:
+    Condition: 'trigger_judge = "true"'
     Name: JS-process-judge-response
 - Step:
     Condition: 'trigger_judge = "true"'
     Name: JS-resolve-model-location
 {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
 - Step:
-    Condition: '(trigger_judge = "true") and (model_access_denied = "true") and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)'
+    Condition: '(trigger_judge = "true") and (model_access_denied = "true") and (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)'
     Name: RQ-ReleaseConcurrencySlot
 {{- end }}
 - Step:
@@ -896,14 +952,30 @@ buffer_size={{ if and $.Values.features $.Values.features.model_armor $.Values.f
 - Step:
     Condition: '(trigger_judge = "true") and (fallback_model != null) and (fallback_model != "") and (allow_fallbacks = "true") and ((ratelimit.LTQ-CircuitBreakerCheck.failed = true) or (ratelimit.LTQ-CircuitBreakerCheck.exceed.count > 0) or (ratelimit.LTQ-CircuitBreakerCheck.available.count = 0))'
     Name: JS-resolve-model-location
+{{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
+- Step:
+    Condition: '(trigger_judge = "true") and (model_access_denied = "true") and (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)'
+    Name: RQ-ReleaseConcurrencySlot
+{{- end }}
+- Step:
+    Condition: '(trigger_judge = "true") and (model_access_denied = "true")'
+    Name: RF-Unauthorized
 {{- end }}
 {{- if $quotasEnabled }}
 - Step:
     Condition: '(trigger_judge = "true") and (judge_quota_recheck_needed = "true") and (apiproduct.name != null) and (zero_primary_quota != "true")'
     Name: LTQ-EnforceOnly
 - Step:
-    Condition: '(trigger_judge = "true") and (judge_quota_recheck_needed = "true") and (apiproduct.name != null) and ((zero_primary_quota = "true") or ((propertyset.config.preflight_prompt_guard = "true") and (prompt_char_len != null) and (prompt_char_len != "0")))'
+    Condition: '(trigger_judge = "true") and (apiproduct.name != null) and ((zero_primary_quota = "true") or ((judge_quota_recheck_needed = "true") and (propertyset.config.preflight_prompt_guard = "true") and (prompt_char_len != null) and (prompt_char_len != "0")))'
     Name: JS-resolve-model-location
+{{- end }}
+{{- if $modelArmorEnabled }}
+- Step:
+    Condition: '(trigger_judge = "true") and (judge_armor_recheck_needed = "true") and (model_armor_request_enabled != "false") and (request_format = "gemini") and (gemini_text_prompt != null) and (gemini_text_prompt != "")'
+    Name: SUP-SanitizeUserPromptGemini
+- Step:
+    Condition: '(trigger_judge = "true") and (judge_armor_recheck_needed = "true") and (model_armor_request_enabled != "false") and (request_format != "gemini") and (extracted_prompt != null) and (extracted_prompt != "")'
+    Name: SUP-SanitizeUserPrompt
 {{- end }}
 {{- end -}}
 
@@ -912,6 +984,8 @@ buffer_size={{ if and $.Values.features $.Values.features.model_armor $.Values.f
   Increments rolling-window circuit breaker error count on upstream 429/5xx and executes fallback model retry
 */}}
 {{- define "fallback_postflow_steps" -}}
+{{- $quotasEnabled := or (not $.Values.features) (not $.Values.features.quotas) (not (hasKey $.Values.features.quotas "enabled")) (ne (printf "%v" $.Values.features.quotas.enabled) "false") -}}
+{{- $modelArmorEnabled := and $.Values.features $.Values.features.model_armor (eq (printf "%v" $.Values.features.model_armor.enabled) "true") -}}
 - Step:
     Condition: '((response.status.code = 429) or (response.status.code >= 500)) and (fallback_model != null) and (fallback_model != "") and (allow_fallbacks = "true")'
     Name: LTQ-CircuitBreakerCount
@@ -921,12 +995,28 @@ buffer_size={{ if and $.Values.features $.Values.features.model_armor $.Values.f
 - Step:
     Condition: '((response.status.code = 429) or (response.status.code >= 500)) and (fallback_model != null) and (fallback_model != "") and (allow_fallbacks = "true")'
     Name: JS-prepare-fallback-request
+{{- if $quotasEnabled }}
+- Step:
+    Condition: '(fallback_ready = "true") and (fallback_quota_recheck_needed = "true") and (apiproduct.name != null) and (zero_primary_quota != "true")'
+    Name: LTQ-EnforceOnly
+{{- end }}
+{{- if $modelArmorEnabled }}
+- Step:
+    Condition: '(fallback_ready = "true") and (fallback_armor_recheck_needed = "true") and (model_armor_request_enabled != "false") and (request_format = "gemini") and (gemini_text_prompt != null) and (gemini_text_prompt != "")'
+    Name: SUP-SanitizeUserPromptGemini
+- Step:
+    Condition: '(fallback_ready = "true") and (fallback_armor_recheck_needed = "true") and (model_armor_request_enabled != "false") and (request_format != "gemini") and (extracted_prompt != null) and (extracted_prompt != "")'
+    Name: SUP-SanitizeUserPrompt
+{{- end }}
 - Step:
     Condition: '(fallback_ready = "true") and (fallback_use_google_iam = "true")'
     Name: SC-FallbackGoogleIAM
 - Step:
     Condition: '(fallback_ready = "true") and (fallback_use_google_iam != "true")'
     Name: SC-FallbackExternal
+- Step:
+    Condition: 'fallback_ready = "true"'
+    Name: AM-CaptureFallbackResponse
 - Step:
     Condition: 'fallback_ready = "true"'
     Name: JS-apply-fallback-response
@@ -956,11 +1046,6 @@ buffer_size={{ if and $.Values.features $.Values.features.model_armor $.Values.f
 - FaultRule:
     .name: transport-fallback
     -Data:
-      {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
-      - Step:
-          Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
-          Name: RQ-ReleaseConcurrencySlot
-      {{- end }}
       - Step:
           Condition: '(fallback_model != null) and (fallback_model != "") and (allow_fallbacks = "true")'
           Name: LTQ-CircuitBreakerCount
@@ -971,44 +1056,55 @@ buffer_size={{ if and $.Values.features $.Values.features.model_armor $.Values.f
           Condition: '(!(stream = true) or (response.status.code = null)) and (fallback_model != null) and (fallback_model != "") and (allow_fallbacks = "true")'
           Name: JS-prepare-fallback-request
       - Step:
-          Condition: '(fallback_ready = "true") and (fallback_use_google_iam = "true")'
+          Condition: '(fallback_ready = "true") and (fallback_quota_recheck_needed != "true") and (fallback_armor_recheck_needed != "true") and (fallback_use_google_iam = "true")'
           Name: SC-FallbackGoogleIAM
       - Step:
-          Condition: '(fallback_ready = "true") and (fallback_use_google_iam != "true")'
+          Condition: '(fallback_ready = "true") and (fallback_quota_recheck_needed != "true") and (fallback_armor_recheck_needed != "true") and (fallback_use_google_iam != "true")'
           Name: SC-FallbackExternal
       - Step:
-          Condition: 'fallback_ready = "true"'
+          Condition: '(fallback_ready = "true") and (fallback_quota_recheck_needed != "true") and (fallback_armor_recheck_needed != "true")'
+          Name: AM-CaptureFallbackResponse
+      - Step:
+          Condition: '(fallback_ready = "true") and (fallback_quota_recheck_needed != "true") and (fallback_armor_recheck_needed != "true")'
           Name: JS-apply-fallback-response
       - Step:
           Condition: 'fallback_succeeded = "true"'
           Name: JS-calculate-tokens-non-streaming
+      - Step:
+          Condition: '(fallback_succeeded = "true") and (apigee.metrics.policy.JS-calculate-monetization-cost.timeTaken = null)'
+          Name: JS-calculate-monetization-cost
+      - Step:
+          Condition: '(fallback_succeeded = "true") and (apigee.metrics.policy.DC-CaptureTokenCountsNonStreaming.timeTaken = null)'
+          Name: DC-CaptureTokenCountsNonStreaming
+      {{- if $quotasEnabled }}
+      - Step:
+          Condition: '(fallback_succeeded = "true") and (((usage_total_tokens != null) and (usage_total_tokens != "0")) or ((judge_total_tokens != null) and (judge_total_tokens != "0"))) and (apiproduct.name != null) and (apigee.metrics.policy.LTQ-CountOnly.timeTaken = null)'
+          Name: LTQ-CountOnly
+      {{- if $secondaryQuotaEnabled }}
+      - Step:
+          Condition: '(fallback_succeeded = "true") and (((usage_total_tokens != null) and (usage_total_tokens != "0")) or ((judge_total_tokens != null) and (judge_total_tokens != "0"))) and (apiproduct.name != null) and (apigee.metrics.policy.LTQ-SecondaryCountOnly.timeTaken = null)'
+          Name: LTQ-SecondaryCountOnly
+      {{- end }}
+      {{- end }}
       {{- if $modelArmorEnabled }}
       - Step:
           Condition: '(fallback_succeeded = "true") and (model_armor_response_enabled != "false") and (response_partial != null) and (response_partial != "")'
           Name: SMR-SanitizeFallbackInFault
-      {{- end }}
       - Step:
-          Condition: '(fallback_succeeded = "true") and (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed != true) and (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState != "MATCH_FOUND") and (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState != "MATCH_FOUND")'
+          Condition: '(fallback_succeeded = "true") and (fault_recovered_body != null) and (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed = false) and (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState = "NO_MATCH_FOUND") and (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState != "MATCH_FOUND")'
           Name: JS-calculate-monetization-cost
-      - Step:
-          Condition: '(fallback_succeeded = "true") and (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed != true) and (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState != "MATCH_FOUND") and (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState != "MATCH_FOUND")'
-          Name: DC-CaptureTokenCountsNonStreaming
-      {{- if $quotasEnabled }}
-      - Step:
-          Condition: '(fallback_succeeded = "true") and (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed != true) and (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState != "MATCH_FOUND") and (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState != "MATCH_FOUND") and (((usage_total_tokens != null) and (usage_total_tokens != "0")) or ((judge_total_tokens != null) and (judge_total_tokens != "0"))) and (apiproduct.name != null)'
-          Name: LTQ-CountOnly
-      {{- if $secondaryQuotaEnabled }}
-      - Step:
-          Condition: '(fallback_succeeded = "true") and (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed != true) and (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState != "MATCH_FOUND") and (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState != "MATCH_FOUND") and (((usage_total_tokens != null) and (usage_total_tokens != "0")) or ((judge_total_tokens != null) and (judge_total_tokens != "0"))) and (apiproduct.name != null)'
-          Name: LTQ-SecondaryCountOnly
-      {{- end }}
       {{- end }}
       - Step:
-          Condition: '(fallback_succeeded != "true") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed = true) or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND")'
+          Condition: '(fallback_succeeded != "true") or (fault_armor_pending = "true") or (fault_recovered_body != null) or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed = true) or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND")'
           Name: JS-inject-deidentified-finding
       - Step:
-          Condition: '(fallback_succeeded != "true") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed = true) or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND")'
+          Condition: '(fallback_succeeded != "true") or (fault_armor_pending = "true") or (fault_recovered_body != null) or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed = true) or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND")'
           Name: AM-CustomError
+      {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
+      - Step:
+          Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+          Name: RQ-ReleaseConcurrencySlot
+      {{- end }}
       - Condition: (fault.category = "Transport") or (fault.name = "GatewayTimeout") or (fault.name = "ConnectTimeout") or (fault.name = "ServiceUnavailable") or (fault.name = "HostNotReachable") or (fault.name = "NoResolvedHost") or (fault.name = "UnresolvedHost") or (fault.name = "ErrorDnsLookupFailed") or (fault.name = "DnsLookupFailed") or (fault.name = "DNSLookupFailed") or (fault.name = "DNSLookupTimeout") or (fault.name = "UnexpectedEOFAtTarget") or (fault.name = "PrematurelyClosed") or (fault.name = "ConnectionResetByPeer") or (fault.name = "SslHandshakeFailed") or (fault.name = "SSLHandshakeFailed") or (fault.name = "GeneralSSLEngineProblem") or (fault.name = "NoActiveTargets") or (fault.name = "BadGateway") or (fault.name = "TargetConnectError") or ((callout_aborted != "true") and (response.status.code = null) and (fault.name != "RaiseFault") and (fault.name != "raisefault"))
 {{- end }}
 {{- end -}}
@@ -1019,7 +1115,7 @@ buffer_size={{ if and $.Values.features $.Values.features.model_armor $.Values.f
     -Data:
       {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
       - Step:
-          Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+          Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
           Name: RQ-ReleaseConcurrencySlot
       {{- end }}
       - Step:
@@ -1028,38 +1124,82 @@ buffer_size={{ if and $.Values.features $.Values.features.model_armor $.Values.f
 {{- end -}}
 
 {{- define "default_fault_rule" -}}
+{{- $quotasEnabled := or (not $.Values.features) (not $.Values.features.quotas) (not (hasKey $.Values.features.quotas "enabled")) (ne (printf "%v" $.Values.features.quotas.enabled) "false") -}}
+{{- $secondaryQuotaEnabled := and $quotasEnabled $.Values.features $.Values.features.quotas $.Values.features.quotas.secondary_window (eq (printf "%v" $.Values.features.quotas.secondary_window.enabled) "true") -}}
+{{- $monetizationEnabled := or (not $.Values.features) (not $.Values.features.monetization) (not (hasKey $.Values.features.monetization "enabled")) (ne (printf "%v" $.Values.features.monetization.enabled) "false") -}}
+{{- $llmJudgeEnabled := or (not $.Values.features) (not $.Values.features.llm_judge) (not (hasKey $.Values.features.llm_judge "enabled")) (ne (printf "%v" $.Values.features.llm_judge.enabled) "false") -}}
 - DefaultFaultRule:
     .name: default-fault-cleanup
     -Data:
       - AlwaysEnforce: true
       {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
       - Step:
-          Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+          Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
           Name: RQ-ReleaseConcurrencySlot
       {{- end }}
+      {{- if or $monetizationEnabled $quotasEnabled }}
       - Step:
-          Condition: (sanitized_error_applied != "true") and (fault.name != "RaiseFault") and (fault.name != "raisefault") and ((fallback_succeeded != "true") or (SanitizeModelResponse.SMR-SanitizeModelResponse.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeModelResponse.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed = true) or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND"))
+          Condition: (((usage_total_tokens != null) and (usage_total_tokens != "0")) or ((judge_total_tokens != null) and (judge_total_tokens != "0") and (judge_tokens_already_counted != "true"))) and (apigee.metrics.policy.JS-calculate-monetization-cost.timeTaken = null)
+          Name: JS-calculate-monetization-cost
+      {{- end }}
+      - Step:
+          Condition: (((usage_total_tokens != null) and (usage_total_tokens != "0")) or ((judge_total_tokens != null) and (judge_total_tokens != "0"))) and (apigee.metrics.policy.DC-CaptureTokenCountsNonStreaming.timeTaken = null) and (apigee.metrics.policy.DC-CaptureTokenCountsStreaming.timeTaken = null)
+          Name: DC-CaptureTokenCountsNonStreaming
+      {{- if $quotasEnabled }}
+      - Step:
+          Condition: (((usage_total_tokens != null) and (usage_total_tokens != "0")) or ((judge_total_tokens != null) and (judge_total_tokens != "0"))) and (apiproduct.name != null) and (apigee.metrics.policy.LTQ-CountOnly.timeTaken = null)
+          Name: LTQ-CountOnly
+      {{- if $secondaryQuotaEnabled }}
+      - Step:
+          Condition: (((usage_total_tokens != null) and (usage_total_tokens != "0")) or ((judge_total_tokens != null) and (judge_total_tokens != "0"))) and (apiproduct.name != null) and (apigee.metrics.policy.LTQ-SecondaryCountOnly.timeTaken = null)
+          Name: LTQ-SecondaryCountOnly
+      {{- end }}
+      {{- end }}
+      - Step:
+          Condition: (sanitized_error_applied != "true") and (fault.name != "RaiseFault") and (fault.name != "raisefault") and ((fallback_succeeded != "true") or (fault_armor_pending = "true") or (fault_recovered_body != null) or (SanitizeModelResponse.SMR-SanitizeModelResponse.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeModelResponse.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed = true) or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND"))
           Name: JS-inject-deidentified-finding
       - Step:
-          Condition: (sanitized_error_applied != "true") and (fault.name != "RaiseFault") and (fault.name != "raisefault") and ((fallback_succeeded != "true") or (SanitizeModelResponse.SMR-SanitizeModelResponse.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeModelResponse.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed = true) or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND"))
+          Condition: (sanitized_error_applied != "true") and (fault.name != "RaiseFault") and (fault.name != "raisefault") and ((fallback_succeeded != "true") or (fault_armor_pending = "true") or (fault_recovered_body != null) or (SanitizeModelResponse.SMR-SanitizeModelResponse.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeModelResponse.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed = true) or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND"))
           Name: AM-CustomError
 {{- end -}}
 
 {{- define "default_fault_rule_map" -}}
+{{- $quotasEnabled := or (not $.Values.features) (not $.Values.features.quotas) (not (hasKey $.Values.features.quotas "enabled")) (ne (printf "%v" $.Values.features.quotas.enabled) "false") -}}
+{{- $secondaryQuotaEnabled := and $quotasEnabled $.Values.features $.Values.features.quotas $.Values.features.quotas.secondary_window (eq (printf "%v" $.Values.features.quotas.secondary_window.enabled) "true") -}}
+{{- $monetizationEnabled := or (not $.Values.features) (not $.Values.features.monetization) (not (hasKey $.Values.features.monetization "enabled")) (ne (printf "%v" $.Values.features.monetization.enabled) "false") -}}
+{{- $llmJudgeEnabled := or (not $.Values.features) (not $.Values.features.llm_judge) (not (hasKey $.Values.features.llm_judge "enabled")) (ne (printf "%v" $.Values.features.llm_judge.enabled) "false") -}}
 DefaultFaultRule:
   .name: default-fault-cleanup
   -Data:
     - AlwaysEnforce: true
     {{- if and $.Values.features $.Values.features.rate_limits (or (and $.Values.features.rate_limits.concurrency $.Values.features.rate_limits.concurrency.enabled) $.Values.features.rate_limits.enabled) }}
     - Step:
-        Condition: (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
+        Condition: (ratelimit.Q-ConcurrencyLimit.failed != true) and (ratelimit.Q-ConcurrencyLimit.used.count != null) and (apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null)
         Name: RQ-ReleaseConcurrencySlot
     {{- end }}
+    {{- if or $monetizationEnabled $quotasEnabled }}
     - Step:
-        Condition: (sanitized_error_applied != "true") and (fault.name != "RaiseFault") and (fault.name != "raisefault") and ((fallback_succeeded != "true") or (SanitizeModelResponse.SMR-SanitizeModelResponse.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeModelResponse.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed = true) or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND"))
+        Condition: (((usage_total_tokens != null) and (usage_total_tokens != "0")) or ((judge_total_tokens != null) and (judge_total_tokens != "0") and (judge_tokens_already_counted != "true"))) and (apigee.metrics.policy.JS-calculate-monetization-cost.timeTaken = null)
+        Name: JS-calculate-monetization-cost
+    {{- end }}
+    - Step:
+        Condition: (((usage_total_tokens != null) and (usage_total_tokens != "0")) or ((judge_total_tokens != null) and (judge_total_tokens != "0"))) and (apigee.metrics.policy.DC-CaptureTokenCountsNonStreaming.timeTaken = null) and (apigee.metrics.policy.DC-CaptureTokenCountsStreaming.timeTaken = null)
+        Name: DC-CaptureTokenCountsNonStreaming
+    {{- if $quotasEnabled }}
+    - Step:
+        Condition: (((usage_total_tokens != null) and (usage_total_tokens != "0")) or ((judge_total_tokens != null) and (judge_total_tokens != "0"))) and (apiproduct.name != null) and (apigee.metrics.policy.LTQ-CountOnly.timeTaken = null)
+        Name: LTQ-CountOnly
+    {{- if $secondaryQuotaEnabled }}
+    - Step:
+        Condition: (((usage_total_tokens != null) and (usage_total_tokens != "0")) or ((judge_total_tokens != null) and (judge_total_tokens != "0"))) and (apiproduct.name != null) and (apigee.metrics.policy.LTQ-SecondaryCountOnly.timeTaken = null)
+        Name: LTQ-SecondaryCountOnly
+    {{- end }}
+    {{- end }}
+    - Step:
+        Condition: (sanitized_error_applied != "true") and (fault.name != "RaiseFault") and (fault.name != "raisefault") and ((fallback_succeeded != "true") or (fault_armor_pending = "true") or (fault_recovered_body != null) or (SanitizeModelResponse.SMR-SanitizeModelResponse.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeModelResponse.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed = true) or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND"))
         Name: JS-inject-deidentified-finding
     - Step:
-        Condition: (sanitized_error_applied != "true") and (fault.name != "RaiseFault") and (fault.name != "raisefault") and ((fallback_succeeded != "true") or (SanitizeModelResponse.SMR-SanitizeModelResponse.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeModelResponse.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed = true) or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND"))
+        Condition: (sanitized_error_applied != "true") and (fault.name != "RaiseFault") and (fault.name != "raisefault") and ((fallback_succeeded != "true") or (fault_armor_pending = "true") or (fault_recovered_body != null) or (SanitizeModelResponse.SMR-SanitizeModelResponse.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeModelResponse.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed = true) or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState = "MATCH_FOUND") or (SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState = "MATCH_FOUND"))
         Name: AM-CustomError
 {{- end -}}
 

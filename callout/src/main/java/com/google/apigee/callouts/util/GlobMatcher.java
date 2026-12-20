@@ -1,5 +1,5 @@
 /*
- * Copyright 2027 Google LLC
+ * Copyright 2026 Google LLC
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -38,11 +38,23 @@ public final class GlobMatcher {
   private static final Pattern SAFE_TOKEN_REF_PATTERN =
       Pattern.compile("^(propertyset\\.[a-zA-Z0-9_.-]+|private\\.[a-zA-Z0-9_.-]+|(?:verifyapikey\\.VA-ApiKey\\.)?apiproduct\\.[a-zA-Z0-9_.-]+)$");
 
+  private static final Pattern SAFE_CLIENT_APP_TOKEN_REF_PATTERN =
+      Pattern.compile(
+          "^verifyapikey\\.VA-ApiKey\\.(?!(?i)(?:apiproduct|developer)\\.|(?i)client_secret$)[a-zA-Z0-9_.-]+$");
+
   private static final Pattern FULL_ARMOR_TEMPLATE_PATTERN =
       Pattern.compile("^projects/([^/]+)/locations/([^/]+)/templates/([^/]+)$", Pattern.CASE_INSENSITIVE);
 
   private static final Pattern LOC_ARMOR_TEMPLATE_PATTERN =
       Pattern.compile("^([^/]+)/([^/]+)$");
+
+  private static final Pattern VERTEX_INFERENCE_PATH_PATTERN =
+      Pattern.compile(
+          "^/v1(?:beta1)?/projects/([a-zA-Z0-9._@-]{1,128})/locations/([a-zA-Z0-9-]{1,64})/"
+              + "(?:publishers/([a-zA-Z0-9._-]{1,64})/models/([a-zA-Z0-9._@-]{1,128})"
+              + ":(?:generateContent|streamGenerateContent|rawPredict|streamRawPredict|predict|embedContent|batchEmbedContents|countTokens)"
+              + "|endpoints/openapi/(?:chat/completions|embeddings)"
+              + "|endpoints/([a-zA-Z0-9._-]{1,128}):(?:predict|rawPredict|streamRawPredict|generateContent|streamGenerateContent))$");
 
   private GlobMatcher() {}
 
@@ -109,6 +121,10 @@ public final class GlobMatcher {
       }
     }
 
+    if (literalLen == 0) {
+      return 1000;
+    }
+
     if (candidate.startsWith("principal://")
         || candidate.startsWith("spiffe://")
         || candidate.startsWith("principalset://")) {
@@ -124,11 +140,14 @@ public final class GlobMatcher {
       return 10000 + (isExact ? 500 : 0) + literalLen;
     }
 
-    if (candidate.contains(".iam.gserviceaccount.com") && pattern.indexOf('@') != -1) {
+    if (candidate.contains(".iam.gserviceaccount.com")) {
       if (isExact) {
         return 40500 + literalLen;
       }
       int atIdx = pattern.indexOf('@');
+      if (atIdx == -1) {
+        return 10000 + literalLen;
+      }
       String localLit = pattern.substring(0, atIdx).replace("*", "");
       String domainPart = pattern.substring(atIdx + 1);
       if (domainPart.toLowerCase().endsWith(".iam.gserviceaccount.com")) {
@@ -147,6 +166,10 @@ public final class GlobMatcher {
       return 10000 + literalLen;
     }
 
+    if (candidate.startsWith("persona:")) {
+      return 15000 + (isExact ? 500 : 0) + literalLen;
+    }
+
     return (isExact ? 40500 : 30000) + literalLen;
   }
 
@@ -155,10 +178,22 @@ public final class GlobMatcher {
    * and {@code models_endpoint}.
    */
   public static int computeArmorRuleScore(String candidate, String pattern) {
-    boolean isExact = (pattern.indexOf('*') == -1);
-    int literalLen = pattern.replace("*", "").length();
-    if (candidate.startsWith("principal://") || candidate.startsWith("spiffe://")) {
-      if (pattern.contains("reasoningengines/")) {
+    boolean isExact = true;
+    int literalLen = 0;
+    for (int i = 0, n = pattern.length(); i < n; i++) {
+      if (pattern.charAt(i) == '*') {
+        isExact = false;
+      } else {
+        literalLen++;
+      }
+    }
+    if (literalLen == 0) {
+      return 1000;
+    }
+    if (candidate.startsWith("principal://")
+        || candidate.startsWith("spiffe://")
+        || candidate.startsWith("principalset://")) {
+      if (pattern.contains("reasoningengines/") || pattern.contains("/agents/")) {
         return 40000 + (isExact ? 500 : 0) + literalLen;
       }
       if (pattern.contains("/locations/")) {
@@ -169,11 +204,14 @@ public final class GlobMatcher {
       }
       return 10000 + (isExact ? 500 : 0) + literalLen;
     }
-    if (candidate.contains(".iam.gserviceaccount.com") && pattern.indexOf('@') != -1) {
+    if (candidate.contains(".iam.gserviceaccount.com")) {
       if (isExact) {
         return 40500 + literalLen;
       }
       int atIdx = pattern.indexOf('@');
+      if (atIdx == -1) {
+        return 10000 + literalLen;
+      }
       boolean hasLocalLit = hasNonStarChar(pattern, 0, atIdx);
       int domainStart = atIdx + 1;
       int domainEnd = pattern.length();
@@ -196,6 +234,9 @@ public final class GlobMatcher {
     }
     if (candidate.startsWith("team:") || candidate.startsWith("project:")) {
       return 20000 + (isExact ? 500 : 0) + literalLen;
+    }
+    if (candidate.startsWith("persona:")) {
+      return 15000 + (isExact ? 500 : 0) + literalLen;
     }
     return (isExact ? 40500 : 30000) + literalLen;
   }
@@ -309,23 +350,151 @@ public final class GlobMatcher {
     return subLen > 11 && u.regionMatches(true, subEnd - 11, "-aiplatform", 0, 11);
   }
 
+  /**
+   * Returns {@code true} if a Vertex AI URL path (optional {@code ?query}) contains percent-encoding,
+   * path traversal, matrix parameters, backslashes, duplicate slashes, fragments, or control characters.
+   */
+  public static boolean containsUnsafeVertexPathChars(String pathAndQuery) {
+    if (pathAndQuery == null || pathAndQuery.isEmpty()) {
+      return false;
+    }
+    int qIdx = pathAndQuery.indexOf('?');
+    String pathPart = (qIdx == -1) ? pathAndQuery : pathAndQuery.substring(0, qIdx);
+    if (containsUnsafeVertexResourceChars(pathPart)) {
+      return true;
+    }
+    if (qIdx != -1) {
+      String queryPart = pathAndQuery.substring(qIdx + 1);
+      for (int i = 0, n = queryPart.length(); i < n; i++) {
+        char c = queryPart.charAt(i);
+        if (c <= 0x20 || c == 0x7f || c == '\\' || c == '#') {
+          return true;
+        }
+      }
+      String lq = queryPart.toLowerCase();
+      if (lq.contains("..") || lq.contains("%2e") || lq.contains("%2f") || lq.contains("%5c")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Returns {@code true} if a Vertex AI resource identifier (such as {@code cachedContent} or batch
+   * {@code requests[].model}) contains percent-encoding, traversal, slashes duplication, query/fragment
+   * delimiters, matrix parameters, backslashes, or control characters.
+   */
+  public static boolean containsUnsafeVertexResourceChars(String resource) {
+    if (resource == null || resource.isEmpty()) {
+      return false;
+    }
+    char prev = '\0';
+    for (int i = 0, n = resource.length(); i < n; i++) {
+      char c = resource.charAt(i);
+      if (c <= 0x20
+          || c == 0x7f
+          || c == '%'
+          || c == '\\'
+          || c == ';'
+          || c == '?'
+          || c == '#') {
+        return true;
+      }
+      if ((c == '.' && prev == '.') || (c == '/' && prev == '/')) {
+        return true;
+      }
+      prev = c;
+    }
+    return false;
+  }
+
   public static boolean isGoogleCloudVertexUrl(
       String url, String expectedProjectId, String allowedProjectsCsv) {
     if (url == null || url.isEmpty()) {
       return false;
     }
-    if (!isGoogleCloudUrl(url)) {
+    String u = url.trim();
+    if (!isGoogleCloudUrl(u)) {
       return false;
     }
-    String lower = url.toLowerCase();
-    if (lower.contains("..") || lower.contains("%2e") || lower.contains("%2f")) {
+    int pathStart = u.indexOf('/', 8);
+    int queryStart = u.indexOf('?', 8);
+    if (pathStart == -1 || (queryStart != -1 && queryStart < pathStart)) {
       return false;
     }
-    String urlProj = extractPathProject(url);
-    if (urlProj != null) {
-      return isAllowedGcpProject(urlProj, expectedProjectId, allowedProjectsCsv);
+    java.net.URI parsed;
+    try {
+      parsed = new java.net.URI(u);
+    } catch (Exception e) {
+      return false;
     }
-    return true;
+    String rawPath = parsed.getRawPath();
+    String rawQuery = parsed.getRawQuery();
+    if (rawPath == null || rawPath.isEmpty()) {
+      return false;
+    }
+    String pathAndQuery = (rawQuery != null) ? (rawPath + "?" + rawQuery) : rawPath;
+    if (containsUnsafeVertexPathChars(pathAndQuery)) {
+      return false;
+    }
+    if (rawQuery != null && !rawQuery.isEmpty() && !"alt=sse".equals(rawQuery)) {
+      return false;
+    }
+    Matcher m = VERTEX_INFERENCE_PATH_PATTERN.matcher(rawPath);
+    if (!m.matches()) {
+      return false;
+    }
+    String urlProj = m.group(1);
+    String urlLoc = m.group(2);
+    if (!isSafeSegment(urlProj) || !isSafeLocation(urlLoc) || hasMultipleProjectSegments(rawPath)) {
+      return false;
+    }
+    return isAllowedGcpProject(urlProj, expectedProjectId, allowedProjectsCsv);
+  }
+
+  public static String[] parseVertexInferencePathSegments(String rawPath) {
+    if (rawPath == null || rawPath.isEmpty() || containsUnsafeVertexPathChars(rawPath)) {
+      return null;
+    }
+    int qIdx = rawPath.indexOf('?');
+    String pathOnly = (qIdx == -1) ? rawPath : rawPath.substring(0, qIdx);
+    Matcher m = VERTEX_INFERENCE_PATH_PATTERN.matcher(pathOnly);
+    if (!m.matches() || hasMultipleProjectSegments(pathOnly)) {
+      return null;
+    }
+    String ver = pathOnly.startsWith("/v1beta1/") ? "v1beta1" : "v1";
+    String proj = m.group(1);
+    String loc = m.group(2);
+    String prefix = "/" + ver + "/projects/" + proj + "/locations/" + loc + "/";
+    if (!pathOnly.startsWith(prefix)) {
+      return null;
+    }
+    String resPath = pathOnly.substring(prefix.length());
+    return new String[] {ver, proj, loc, resPath};
+  }
+
+  public static boolean hasMultipleProjectSegments(String pathOrUrl) {
+    if (pathOrUrl == null || pathOrUrl.isEmpty()) {
+      return false;
+    }
+    int count = 0;
+    int searchFrom = 0;
+    if (pathOrUrl.startsWith("projects/")) {
+      count++;
+      searchFrom = "projects/".length();
+    }
+    while (true) {
+      int idx = pathOrUrl.indexOf("/projects/", searchFrom);
+      if (idx == -1) {
+        break;
+      }
+      count++;
+      if (count > 1) {
+        return true;
+      }
+      searchFrom = idx + "/projects/".length();
+    }
+    return false;
   }
 
   /**
@@ -398,6 +567,10 @@ public final class GlobMatcher {
     if (allDigits || !hasAlphaNonHexPrefix || tld.startsWith("0x")) {
       return false;
     }
+    int port = parsed.getPort();
+    if (port != -1 && port != 443) {
+      return false;
+    }
     if ("localhost".equals(lh)
         || lh.endsWith(".localhost")
         || "metadata.goog".equals(lh)
@@ -408,20 +581,42 @@ public final class GlobMatcher {
         || lh.endsWith(".xip.io")) {
       return false;
     }
+    boolean isInternalDnsSuffix =
+        lh.endsWith(".internal")
+            || lh.endsWith(".local")
+            || lh.endsWith(".svc")
+            || lh.endsWith(".cluster.local")
+            || lh.endsWith(".home.arpa")
+            || lh.endsWith(".arpa");
     String rawPath = parsed.getRawPath();
     if (rawPath != null) {
       String lp = rawPath.toLowerCase();
-      if (lp.contains("/..") || lp.contains("../") || lp.contains("%2e%2e")) {
+      if (lp.contains("..")
+          || lp.contains("%2e")
+          || lp.contains("%2f")
+          || lp.contains("%5c")
+          || lp.contains("%252e")
+          || lp.contains("%252f")
+          || lp.contains("%255c")) {
         return false;
       }
     }
     if (allowedHostsCsv != null && !allowedHostsCsv.trim().isEmpty()) {
       for (String rawPat : allowedHostsCsv.split(",")) {
         String pat = cleanPatternToken(rawPat);
-        if (!pat.isEmpty() && matchesGlob(lh, pat)) {
+        if (pat.isEmpty()) {
+          continue;
+        }
+        if (isInternalDnsSuffix && pat.indexOf('*') != -1) {
+          continue;
+        }
+        if (matchesGlob(lh, pat)) {
           return true;
         }
       }
+      return false;
+    }
+    if (isInternalDnsSuffix) {
       return false;
     }
     return true;
@@ -431,25 +626,24 @@ public final class GlobMatcher {
     if (pathOrUrl == null || pathOrUrl.isEmpty()) {
       return null;
     }
-    final String marker = "/projects/";
-    int idx = pathOrUrl.indexOf(marker);
-    if (idx == -1) {
-      if (pathOrUrl.startsWith("projects/")) {
-        idx = -1; // handled below with start = 9
-        int start = "projects/".length();
-        int slash = pathOrUrl.indexOf('/', start);
-        return slash == -1 ? pathOrUrl.substring(start) : pathOrUrl.substring(start, slash);
+    int start;
+    if (pathOrUrl.startsWith("projects/")) {
+      start = "projects/".length();
+    } else {
+      final String marker = "/projects/";
+      int idx = pathOrUrl.indexOf(marker);
+      if (idx == -1) {
+        return null;
       }
-      return null;
+      start = idx + marker.length();
     }
-    int start = idx + marker.length();
     if (start >= pathOrUrl.length()) {
       return null;
     }
     int end = pathOrUrl.indexOf('/', start);
-    int colon = pathOrUrl.indexOf(':', start);
-    if (colon != -1 && (end == -1 || colon < end)) {
-      end = colon;
+    int query = pathOrUrl.indexOf('?', start);
+    if (query != -1 && (end == -1 || query < end)) {
+      end = query;
     }
     return end == -1 ? pathOrUrl.substring(start) : pathOrUrl.substring(start, end);
   }
@@ -459,10 +653,9 @@ public final class GlobMatcher {
     if (!isSafeSegment(candidateProj)) {
       return false;
     }
-    if (expectedProjectId == null || expectedProjectId.isEmpty()) {
-      return true;
-    }
-    if (candidateProj.equals(expectedProjectId)) {
+    if (expectedProjectId != null
+        && !expectedProjectId.isEmpty()
+        && candidateProj.equals(expectedProjectId)) {
       return true;
     }
     if (allowedProjectsCsv != null && !allowedProjectsCsv.trim().isEmpty()) {
@@ -492,7 +685,7 @@ public final class GlobMatcher {
     String bucket = rest.substring(0, slashIdx);
     String objectPath = rest.substring(slashIdx + 1);
     String lowerObj = objectPath.toLowerCase();
-    if (!isSafeSegment(bucket)
+    if (!isValidGcsBucketName(bucket)
         || objectPath.contains("..")
         || lowerObj.contains("%2e")
         || objectPath.indexOf('\\') != -1
@@ -509,6 +702,42 @@ public final class GlobMatcher {
       }
     }
     return false;
+  }
+
+  /**
+   * Strict Cloud Storage bucket name validator ({@code ^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$},
+   * rejecting {@code @}, {@code :}, uppercase letters, and consecutive dots {@code ..}).
+   */
+  public static boolean isValidGcsBucketName(String bucket) {
+    if (bucket == null) {
+      return false;
+    }
+    int n = bucket.length();
+    if (n < 3 || n > 63) {
+      return false;
+    }
+    char first = bucket.charAt(0);
+    char last = bucket.charAt(n - 1);
+    if (!((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9'))
+        || !((last >= 'a' && last <= 'z') || (last >= '0' && last <= '9'))) {
+      return false;
+    }
+    boolean prevDot = false;
+    for (int i = 0; i < n; i++) {
+      char c = bucket.charAt(i);
+      if (c == '.') {
+        if (prevDot) {
+          return false;
+        }
+        prevDot = true;
+      } else {
+        prevDot = false;
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   private static boolean hasControlChar(String s) {
@@ -597,6 +826,61 @@ public final class GlobMatcher {
       return false;
     }
     return SAFE_TOKEN_REF_PATTERN.matcher(r).matches();
+  }
+
+  /**
+   * Strict token reference validator for tenant-controlled Developer App attributes
+   * ({@code verifyapikey.VA-ApiKey.*_api_key_ref}). Restricts dereferencing strictly to attributes
+   * on the caller's own Developer App, blocking cross-tenant/platform {@code propertyset.*},
+   * {@code private.*}, and {@code apiproduct.*} secret exfiltration.
+   */
+  public static boolean isSafeClientAppTokenRef(String ref) {
+    if (ref == null || ref.isEmpty()) {
+      return false;
+    }
+    String r = ref.trim();
+    if (r.contains("..") || r.indexOf('\r') != -1 || r.indexOf('\n') != -1 || r.indexOf('\0') != -1 || r.indexOf(' ') != -1) {
+      return false;
+    }
+    return SAFE_CLIENT_APP_TOKEN_REF_PATTERN.matcher(r).matches();
+  }
+
+  /**
+   * Builds a safe {@code verifyapikey.VA-ApiKey.<suffix>} flow variable key, returning {@code null}
+   * if {@code suffix} would traverse into API Product ({@code apiproduct.*}), Developer
+   * ({@code developer.*}), or reserved credentials (e.g., dot-prefixed model/publisher injection).
+   */
+  public static String safeClientAppVarKey(String suffix) {
+    if (suffix == null || suffix.isEmpty()) {
+      return null;
+    }
+    String trimmed = suffix.trim();
+    if (trimmed.isEmpty()) {
+      return null;
+    }
+    String candidate = "verifyapikey.VA-ApiKey." + trimmed;
+    return isSafeClientAppTokenRef(candidate) ? candidate : null;
+  }
+
+  /**
+   * Returns {@code true} only when {@code url} is a safe HTTPS URL targeting an official OpenAI
+   * endpoint ({@code api.openai.com} or {@code *.openai.com}).
+   */
+  public static boolean isOfficialOpenAiUrl(String url) {
+    if (url == null || url.isEmpty() || !isSafeUpstreamHttpsUrl(url, null)) {
+      return false;
+    }
+    try {
+      java.net.URI parsed = new java.net.URI(url.trim());
+      String host = parsed.getHost();
+      if (host == null || host.isEmpty()) {
+        return false;
+      }
+      String lh = host.toLowerCase(java.util.Locale.ROOT);
+      return "api.openai.com".equals(lh) || lh.endsWith(".openai.com");
+    } catch (Exception e) {
+      return false;
+    }
   }
 
   public static boolean isSafeHeaderName(String hdr) {
@@ -836,7 +1120,7 @@ public final class GlobMatcher {
     int projEnd = projStart;
     while (projEnd < pathSuffix.length()) {
       char c = pathSuffix.charAt(projEnd);
-      if (c == '/' || c == ':' || c == '?') {
+      if (c == '/' || c == '?') {
         break;
       }
       projEnd++;
@@ -861,16 +1145,26 @@ public final class GlobMatcher {
     public final String projectId;
     public final String location;
     public final String template;
+    public final boolean valid;
 
     public ArmorTemplateSpec(boolean enabled, String projectId, String location, String template) {
+      this(enabled, projectId, location, template, true);
+    }
+
+    public ArmorTemplateSpec(
+        boolean enabled, String projectId, String location, String template, boolean valid) {
       this.enabled = enabled;
       this.projectId = projectId;
       this.location = location;
       this.template = template;
+      this.valid = valid;
     }
   }
 
-  public static ArmorTemplateSpec parseArmorTemplateSpec(String rawSpec, String defaultProj, String defaultLoc) {
+  public static ArmorTemplateSpec parseArmorTemplateSpec(
+      String rawSpec, String defaultProj, String defaultLoc) {
+    String safeDefProj = (defaultProj != null && isSafeSegment(defaultProj.trim())) ? defaultProj.trim() : "";
+    String safeDefLoc = (defaultLoc != null && isSafeLocation(defaultLoc.trim())) ? defaultLoc.trim() : "";
     String clean = rawSpec != null ? rawSpec.trim() : "";
     String lower = clean.toLowerCase();
     if (clean.isEmpty()
@@ -879,25 +1173,45 @@ public final class GlobMatcher {
         || "off".equals(lower)
         || "false".equals(lower)
         || "skip".equals(lower)) {
-      return new ArmorTemplateSpec(false, defaultProj, defaultLoc, "none");
+      return new ArmorTemplateSpec(false, safeDefProj, safeDefLoc, "none", true);
+    }
+    if (hasControlChar(clean)
+        || clean.indexOf('%') != -1
+        || clean.indexOf('?') != -1
+        || clean.indexOf('#') != -1
+        || clean.indexOf('\\') != -1
+        || clean.contains("..")) {
+      return new ArmorTemplateSpec(false, safeDefProj, safeDefLoc, "none", false);
     }
     Matcher fullMatch = FULL_ARMOR_TEMPLATE_PATTERN.matcher(clean);
     if (fullMatch.matches()) {
+      String proj = fullMatch.group(1);
       String loc = fullMatch.group(2);
+      String tmpl = fullMatch.group(3);
       if ("global".equalsIgnoreCase(loc)) {
-        loc = defaultLoc;
+        loc = safeDefLoc;
       }
-      return new ArmorTemplateSpec(true, fullMatch.group(1), loc, fullMatch.group(3));
+      boolean ok = isSafeSegment(proj) && isSafeLocation(loc) && isSafeSegment(tmpl);
+      return ok
+          ? new ArmorTemplateSpec(true, proj, loc, tmpl, true)
+          : new ArmorTemplateSpec(false, safeDefProj, safeDefLoc, "none", false);
     }
     Matcher locMatch = LOC_ARMOR_TEMPLATE_PATTERN.matcher(clean);
     if (locMatch.matches()) {
       String loc = locMatch.group(1);
+      String tmpl = locMatch.group(2);
       if ("global".equalsIgnoreCase(loc)) {
-        loc = defaultLoc;
+        loc = safeDefLoc;
       }
-      return new ArmorTemplateSpec(true, defaultProj, loc, locMatch.group(2));
+      boolean ok = isSafeLocation(loc) && isSafeSegment(tmpl);
+      return ok
+          ? new ArmorTemplateSpec(true, safeDefProj, loc, tmpl, true)
+          : new ArmorTemplateSpec(false, safeDefProj, safeDefLoc, "none", false);
     }
-    return new ArmorTemplateSpec(true, defaultProj, defaultLoc, clean);
+    if (isSafeSegment(clean)) {
+      return new ArmorTemplateSpec(true, safeDefProj, safeDefLoc, clean, true);
+    }
+    return new ArmorTemplateSpec(false, safeDefProj, safeDefLoc, "none", false);
   }
 
   public static String asString(Object obj) {
@@ -922,6 +1236,15 @@ public final class GlobMatcher {
       }
       if (obj instanceof java.math.BigDecimal) {
         java.math.BigDecimal bd = (java.math.BigDecimal) obj;
+        if (bd.signum() == 0) {
+          return 0L;
+        }
+        if (bd.scale() > 0 && bd.precision() <= bd.scale()) {
+          return 0L;
+        }
+        if (Math.abs((long) bd.scale()) > StrictJson.MAX_DECIMAL_SCALE) {
+          return defVal;
+        }
         if (bd.compareTo(MIN_LONG_BD) < 0 || bd.compareTo(MAX_LONG_BD) > 0) {
           return defVal;
         }
@@ -958,6 +1281,20 @@ public final class GlobMatcher {
     } catch (NumberFormatException e) {
       return defVal;
     }
+  }
+
+  public static long asNonNegativeLong(Object obj, long defVal) {
+    long parsed = asLong(obj, defVal);
+    return parsed < 0L ? 0L : parsed;
+  }
+
+  public static long saturatingAdd(long a, long b) {
+    long na = Math.max(0L, a);
+    long nb = Math.max(0L, b);
+    if (na > Long.MAX_VALUE - nb) {
+      return Long.MAX_VALUE;
+    }
+    return na + nb;
   }
 
   public static double asDouble(Object obj, double defVal) {

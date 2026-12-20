@@ -1,5 +1,5 @@
 /*
- * Copyright 2027 Google LLC
+ * Copyright 2026 Google LLC
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -35,6 +35,489 @@ function remVar(k) {
 }
 
 var rawContent = getVar("response.event.current.content");
+(function enforceUncompressedSseResponse() {
+    var countKeys = [
+        "response.header.Content-Encoding.values.count",
+        "response.header.content-encoding.values.count"
+    ];
+    for (var ci = 0; ci < countKeys.length; ci++) {
+        var cVal = parseInt(getVar(countKeys[ci]) || "0", 10);
+        if (cVal > 1) {
+            throw new Error("Multiple Content-Encoding SSE response headers are not permitted.");
+        }
+    }
+    var valKeys = [
+        "response.header.Content-Encoding.values.string",
+        "response.header.content-encoding.values.string",
+        "response.header.Content-Encoding",
+        "response.header.content-encoding"
+    ];
+    for (var vi = 0; vi < valKeys.length; vi++) {
+        var rawEnc = getVar(valKeys[vi]);
+        if (!rawEnc) {
+            continue;
+        }
+        var encStr = String(rawEnc).trim();
+        if (encStr.charAt(0) === "[" && encStr.charAt(encStr.length - 1) === "]") {
+            encStr = encStr.substring(1, encStr.length - 1);
+        }
+        var encParts = encStr.split(",");
+        for (var pi = 0; pi < encParts.length; pi++) {
+            var normEnc = encParts[pi].trim().toLowerCase();
+            if (normEnc && normEnc !== "identity") {
+                throw new Error("Compressed SSE upstream response (" + normEnc + ") is not permitted.");
+            }
+        }
+    }
+})();
+
+function stringifyScanValue(val) {
+    if (val === undefined || val === null) {
+        return "";
+    }
+    if (typeof val === "string") {
+        return val;
+    }
+    if (Array.isArray(val)) {
+        var parts = [];
+        for (var i = 0; i < val.length; i++) {
+            var item = val[i];
+            var onlyTypeAndText = false;
+            if (item && typeof item === "object" && !Array.isArray(item) && item.type === "text" && typeof item.text === "string") {
+                var itemKeys = Object.keys(item);
+                onlyTypeAndText = true;
+                for (var ik = 0; ik < itemKeys.length; ik++) {
+                    if (itemKeys[ik] !== "text" && itemKeys[ik] !== "type") {
+                        onlyTypeAndText = false;
+                        break;
+                    }
+                }
+            }
+            if (onlyTypeAndText) {
+                parts.push(item.text);
+            } else {
+                parts.push(stringifyScanValue(item));
+            }
+        }
+        return parts.join(" ");
+    }
+    if (typeof val === "object") {
+        try {
+            return JSON.stringify(val);
+        } catch (e) {
+            return String(val);
+        }
+    }
+    return String(val);
+}
+
+function sanitizeSseEventName(rawEvt) {
+    if (typeof rawEvt !== "string") {
+        return "";
+    }
+    var cleaned = rawEvt.replace(/[\r\n]/g, "").trim();
+    return /^[A-Za-z0-9._-]{1,64}$/.test(cleaned) ? cleaned : "";
+}
+var SAFE_SSE_META_ID_RE = /^[A-Za-z0-9._:/@-]{1,128}$/;
+var SAFE_SSE_THOUGHT_SIG_RE = /^[A-Za-z0-9+/=._:-]{1,4096}$/;
+function sanitizeSseId(rawVal, replaceFrom, replaceTo, fallbackPrefix, extraScans) {
+    if (typeof rawVal === "string") {
+        var s = rawVal.trim();
+        if (replaceFrom && replaceTo) {
+            s = s.replace(replaceFrom, replaceTo);
+        }
+        if (SAFE_SSE_META_ID_RE.test(s)) {
+            return s;
+        }
+        if (s && extraScans) {
+            extraScans.push(s);
+        }
+    } else if (rawVal !== undefined && rawVal !== null && extraScans) {
+        var rawIdStr = stringifyScanValue(rawVal);
+        if (rawIdStr) {
+            extraScans.push(rawIdStr);
+        }
+    }
+    return fallbackPrefix + Math.random().toString(36).substring(2, 12);
+}
+function sanitizeSseModelName(rawVal, fallbackModel, extraScans) {
+    if (typeof rawVal === "string") {
+        var s = rawVal.trim();
+        if (SAFE_SSE_META_ID_RE.test(s)) {
+            return s;
+        }
+        if (s && extraScans) {
+            extraScans.push(s);
+        }
+    } else if (rawVal !== undefined && rawVal !== null && extraScans) {
+        var rawModStr = stringifyScanValue(rawVal);
+        if (rawModStr) {
+            extraScans.push(rawModStr);
+        }
+    }
+    return fallbackModel;
+}
+function isValidNonNegativeTokenCount(v) {
+    return typeof v === "number" && isFinite(v) && v >= 0;
+}
+function parseSafeTokenInt(rawVal, fallbackNum) {
+    var n = parseInt(rawVal, 10);
+    if (!isNaN(n) && isFinite(n) && n >= 0) {
+        return n;
+    }
+    return isValidNonNegativeTokenCount(fallbackNum) ? Math.floor(fallbackNum) : 0;
+}
+function normalizeSseMime(rawMime) {
+    if (typeof rawMime !== "string") {
+        return "";
+    }
+    var lm = rawMime.trim().toLowerCase();
+    var semi = lm.indexOf(";");
+    if (semi !== -1) {
+        lm = lm.substring(0, semi).trim();
+    }
+    return lm;
+}
+function isTextSseMime(rawMime) {
+    var lm = normalizeSseMime(rawMime);
+    if (!lm) {
+        return true;
+    }
+    return lm.indexOf("text/") === 0 ||
+        lm === "application/json" ||
+        lm === "application/xml" ||
+        lm === "application/javascript" ||
+        lm === "application/x-yaml" ||
+        lm === "application/yaml" ||
+        lm === "application/csv" ||
+        lm.slice(-5) === "+json" ||
+        lm.slice(-4) === "+xml";
+}
+var B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function decodeUtf8Bytes(bytes) {
+    var out = [];
+    var i = 0;
+    var n = bytes.length;
+    while (i < n) {
+        var b0 = bytes[i++];
+        if (b0 < 0x80) {
+            out.push(String.fromCharCode(b0));
+        } else if ((b0 & 0xE0) === 0xC0 && i < n) {
+            var b1 = bytes[i++];
+            if ((b1 & 0xC0) === 0x80) {
+                var cp2 = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+                out.push(cp2 >= 0x80 ? String.fromCharCode(cp2) : "\uFFFD");
+            } else {
+                out.push("\uFFFD");
+            }
+        } else if ((b0 & 0xF0) === 0xE0 && i + 1 < n) {
+            var b1b = bytes[i++];
+            var b2 = bytes[i++];
+            if ((b1b & 0xC0) === 0x80 && (b2 & 0xC0) === 0x80) {
+                var cp3 = ((b0 & 0x0F) << 12) | ((b1b & 0x3F) << 6) | (b2 & 0x3F);
+                out.push((cp3 >= 0x800 && (cp3 < 0xD800 || cp3 > 0xDFFF)) ? String.fromCharCode(cp3) : "\uFFFD");
+            } else {
+                out.push("\uFFFD");
+            }
+        } else if ((b0 & 0xF8) === 0xF0 && i + 2 < n) {
+            var b1c = bytes[i++];
+            var b2c = bytes[i++];
+            var b3 = bytes[i++];
+            if ((b1c & 0xC0) === 0x80 && (b2c & 0xC0) === 0x80 && (b3 & 0xC0) === 0x80) {
+                var cp4 = ((b0 & 0x07) << 18) | ((b1c & 0x3F) << 12) | ((b2c & 0x3F) << 6) | (b3 & 0x3F);
+                if (cp4 >= 0x10000 && cp4 <= 0x10FFFF) {
+                    var u = cp4 - 0x10000;
+                    out.push(String.fromCharCode(0xD800 + (u >> 10), 0xDC00 + (u & 0x3FF)));
+                } else {
+                    out.push("\uFFFD");
+                }
+            } else {
+                out.push("\uFFFD");
+            }
+        } else {
+            out.push("\uFFFD");
+        }
+    }
+    return out.join("");
+}
+function decodeBase64TextIfTextMime(rawB64, rawMime) {
+    if (typeof rawB64 !== "string" || !rawB64 || !isTextSseMime(rawMime)) {
+        return "";
+    }
+    var clean = rawB64.replace(/[\r\n\t ]+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+    if (!clean) {
+        return "";
+    }
+    if (clean.length > 49152) {
+        clean = clean.substring(0, 49152);
+    }
+    var rem = clean.length % 4;
+    if (rem === 2) {
+        clean += "==";
+    } else if (rem === 3) {
+        clean += "=";
+    } else if (rem === 1) {
+        return normalizeSseMime(rawMime) ? clean : "";
+    }
+    var bytes = [];
+    for (var bi = 0; bi < clean.length; bi += 4) {
+        var c1 = B64_ALPHABET.indexOf(clean.charAt(bi));
+        var c2 = B64_ALPHABET.indexOf(clean.charAt(bi + 1));
+        var ch3 = clean.charAt(bi + 2);
+        var ch4 = clean.charAt(bi + 3);
+        var c3 = ch3 === "=" ? 0 : B64_ALPHABET.indexOf(ch3);
+        var c4 = ch4 === "=" ? 0 : B64_ALPHABET.indexOf(ch4);
+        if (c1 < 0 || c2 < 0 || c3 < 0 || c4 < 0) {
+            return normalizeSseMime(rawMime) ? clean : "";
+        }
+        var triple = (c1 << 18) | (c2 << 12) | (c3 << 6) | c4;
+        bytes.push((triple >> 16) & 255);
+        if (ch3 !== "=") {
+            bytes.push((triple >> 8) & 255);
+        }
+        if (ch4 !== "=") {
+            bytes.push(triple & 255);
+        }
+    }
+    var decoded = decodeUtf8Bytes(bytes);
+    if (normalizeSseMime(rawMime)) {
+        return decoded;
+    }
+    return decoded.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+/g, " ").trim();
+}
+function sanitizeSseThoughtSig(rawSig, extraScans) {
+    if (rawSig === undefined || rawSig === null || rawSig === "") {
+        return "";
+    }
+    var sigStr = stringifyScanValue(rawSig);
+    if (sigStr && extraScans) {
+        extraScans.push(sigStr);
+    }
+    if (typeof rawSig === "string" && SAFE_SSE_THOUGHT_SIG_RE.test(rawSig)) {
+        return rawSig;
+    }
+    return "";
+}
+function scanGeminiPart(np, nativeTxtArr, nativeToolArr) {
+    if (!np || typeof np !== "object") {
+        if (np !== undefined && np !== null) {
+            var rawNpScan = stringifyScanValue(np);
+            if (rawNpScan) {
+                nativeToolArr.push(rawNpScan);
+            }
+        }
+        return;
+    }
+    if (np.text !== undefined && np.text !== null) {
+        var npTxt = stringifyScanValue(np.text);
+        if (npTxt) {
+            nativeTxtArr.push(npTxt);
+        }
+    }
+    var fcKeys = ["functionCall", "function_call"];
+    for (var fci = 0; fci < fcKeys.length; fci++) {
+        var fcObj = np[fcKeys[fci]];
+        if (fcObj && typeof fcObj === "object") {
+            var fcNameScan = (fcObj.name !== undefined && fcObj.name !== null) ? stringifyScanValue(fcObj.name) : "tool";
+            nativeToolArr.push((fcNameScan || "tool") + ": " + JSON.stringify(fcObj.args || {}));
+            if (fcObj.partialArgs !== undefined && fcObj.partialArgs !== null) {
+                nativeToolArr.push(stringifyScanValue(fcObj.partialArgs));
+            }
+            if (fcObj.partial_args !== undefined && fcObj.partial_args !== null) {
+                nativeToolArr.push(stringifyScanValue(fcObj.partial_args));
+            }
+        }
+    }
+    var frKeys = ["functionResponse", "function_response"];
+    for (var fri = 0; fri < frKeys.length; fri++) {
+        var frObj = np[frKeys[fri]];
+        if (frObj !== undefined && frObj !== null) {
+            var frNameScan = (frObj && frObj.name !== undefined && frObj.name !== null) ? stringifyScanValue(frObj.name) : "tool_response";
+            nativeToolArr.push((frNameScan || "tool_response") + ": " + stringifyScanValue(frObj));
+        }
+    }
+    var ecKeys = ["executableCode", "executable_code"];
+    for (var eci = 0; eci < ecKeys.length; eci++) {
+        var ecObj = np[ecKeys[eci]];
+        if (ecObj && ecObj.code !== undefined && ecObj.code !== null) {
+            var ecScan = stringifyScanValue(ecObj.code);
+            if (ecScan) {
+                nativeToolArr.push(ecScan);
+            }
+        }
+    }
+    var cerKeys = ["codeExecutionResult", "code_execution_result"];
+    for (var ceri = 0; ceri < cerKeys.length; ceri++) {
+        var cerObj = np[cerKeys[ceri]];
+        if (cerObj && cerObj.output !== undefined && cerObj.output !== null) {
+            var cerScan = stringifyScanValue(cerObj.output);
+            if (cerScan) {
+                nativeToolArr.push(cerScan);
+            }
+        }
+    }
+    var fdKeys = ["fileData", "file_data"];
+    for (var fdi = 0; fdi < fdKeys.length; fdi++) {
+        var fdObj = np[fdKeys[fdi]];
+        if (fdObj !== undefined && fdObj !== null) {
+            var fdScan = stringifyScanValue(fdObj);
+            if (fdScan) {
+                nativeToolArr.push(fdScan);
+            }
+        }
+    }
+    var idKeys = ["inlineData", "inline_data"];
+    for (var idi = 0; idi < idKeys.length; idi++) {
+        var idObj = np[idKeys[idi]];
+        if (idObj && typeof idObj === "object") {
+            var idMime = idObj.mimeType || idObj.mime_type || "";
+            var idDecoded = decodeBase64TextIfTextMime(idObj.data, idMime);
+            if (idDecoded) {
+                nativeToolArr.push(idDecoded);
+            } else if (idMime) {
+                nativeToolArr.push(stringifyScanValue(idMime));
+            }
+        }
+    }
+    if (np.thoughtSignature !== undefined && np.thoughtSignature !== null) {
+        sanitizeSseThoughtSig(np.thoughtSignature, nativeToolArr);
+    }
+    if (np.thought_signature !== undefined && np.thought_signature !== null) {
+        sanitizeSseThoughtSig(np.thought_signature, nativeToolArr);
+    }
+}
+function scanOpenAiMessageOrDelta(obj, textArr, tcArr) {
+    if (!obj || typeof obj !== "object") {
+        return;
+    }
+    if (obj.content !== undefined && obj.content !== null) {
+        var cScan = stringifyScanValue(obj.content);
+        if (cScan) {
+            textArr.push(cScan);
+        }
+    }
+    if (obj.reasoning_content !== undefined && obj.reasoning_content !== null) {
+        var rcScan = stringifyScanValue(obj.reasoning_content);
+        if (rcScan) {
+            textArr.push(rcScan);
+        }
+    }
+    if (obj.reasoning !== undefined && obj.reasoning !== null) {
+        var rScan = stringifyScanValue(obj.reasoning);
+        if (rScan) {
+            textArr.push(rScan);
+        }
+    }
+    if (obj.refusal !== undefined && obj.refusal !== null) {
+        var refScan = stringifyScanValue(obj.refusal);
+        if (refScan) {
+            textArr.push(refScan);
+        }
+    }
+    if (obj.audio) {
+        if (obj.audio.transcript !== undefined && obj.audio.transcript !== null) {
+            var audScan = stringifyScanValue(obj.audio.transcript);
+            if (audScan) {
+                textArr.push(audScan);
+            }
+        }
+        if (obj.audio.data !== undefined && obj.audio.data !== null) {
+            var audDataStr = stringifyScanValue(obj.audio.data);
+            if (audDataStr) {
+                textArr.push(audDataStr);
+            }
+        }
+    }
+    if (obj.annotations !== undefined && obj.annotations !== null) {
+        var annScan = stringifyScanValue(obj.annotations);
+        if (annScan) {
+            tcArr.push(" " + annScan);
+        }
+    }
+    if (obj.reasoning_details !== undefined && obj.reasoning_details !== null) {
+        var rdScan = stringifyScanValue(obj.reasoning_details);
+        if (rdScan) {
+            tcArr.push(" " + rdScan);
+        }
+    }
+    if (obj.function_call) {
+        if (obj.function_call.name) {
+            tcArr.push(" " + stringifyScanValue(obj.function_call.name) + ": ");
+        }
+        if (obj.function_call.arguments !== undefined && obj.function_call.arguments !== null) {
+            tcArr.push(stringifyScanValue(obj.function_call.arguments));
+        }
+    }
+    if (Array.isArray(obj.tool_calls)) {
+        for (var ntcIdx = 0; ntcIdx < obj.tool_calls.length; ntcIdx++) {
+            var ntc = obj.tool_calls[ntcIdx];
+            if (ntc && ntc.function) {
+                if (ntc.function.name) {
+                    tcArr.push(" " + stringifyScanValue(ntc.function.name) + ": ");
+                }
+                if (ntc.function.arguments !== undefined && ntc.function.arguments !== null) {
+                    tcArr.push(stringifyScanValue(ntc.function.arguments));
+                }
+            }
+            if (ntc && ntc.custom !== undefined && ntc.custom !== null) {
+                var custScan = stringifyScanValue(ntc.custom);
+                if (custScan) {
+                    tcArr.push(" " + custScan);
+                }
+            }
+        }
+    }
+}
+function scanClaudeContentBlock(cb, textArr, toolArr) {
+    if (!cb || typeof cb !== "object") {
+        return;
+    }
+    if (cb.type === "tool_use" || cb.type === "server_tool_use" || cb.type === "mcp_tool_use") {
+        var tScan = " " + (cb.name ? stringifyScanValue(cb.name) : "tool") + ": ";
+        if (cb.input !== undefined && cb.input !== null && typeof cb.input === "object" && Object.keys(cb.input).length > 0) {
+            tScan += JSON.stringify(cb.input);
+        } else if (typeof cb.input === "string" && cb.input) {
+            tScan += cb.input;
+        }
+        toolArr.push(tScan);
+    }
+    if (cb.text !== undefined && cb.text !== null) {
+        var txtScan = stringifyScanValue(cb.text);
+        if (txtScan) {
+            textArr.push(txtScan);
+        }
+    }
+    if (cb.thinking !== undefined && cb.thinking !== null) {
+        var thkScan = stringifyScanValue(cb.thinking);
+        if (thkScan) {
+            textArr.push(thkScan);
+        }
+    }
+    if (cb.content !== undefined && cb.content !== null) {
+        var cntScan = stringifyScanValue(cb.content);
+        if (cntScan) {
+            toolArr.push(cntScan);
+        }
+    }
+    if (cb.citation !== undefined && cb.citation !== null) {
+        var citScan = stringifyScanValue(cb.citation);
+        if (citScan) {
+            toolArr.push(citScan);
+        }
+    }
+    if (cb.citations !== undefined && cb.citations !== null) {
+        var citsScan = stringifyScanValue(cb.citations);
+        if (citsScan) {
+            toolArr.push(citsScan);
+        }
+    }
+    if (cb.data !== undefined && cb.data !== null) {
+        var cbDataScan = stringifyScanValue(cb.data);
+        if (cbDataScan) {
+            toolArr.push(cbDataScan);
+        }
+    }
+}
 var targetName = getVar("route.target") || getVar("target.name") || getVar("route_target");
 var routeFormat = getVar("route_format") || "";
 var bufferSize = parseInt(getVar("buffer_size") || "0", 10);
@@ -63,9 +546,17 @@ if (getVar("release_concurrency_slot") === "true") {
     remVar("release_concurrency_slot");
 }
 
-function emitStreamTokenVariables(uncachedIn, cacheRead, cacheWrite, outTokens, thinkingTokens, isCheckpointOnly) {
+var chunkAccumPrimaryQuota = 0;
+var chunkAccumSecondaryQuota = 0;
+
+function emitStreamTokenVariables(uncachedIn, cacheRead, cacheWrite, outTokens, thinkingTokens, isCheckpointOnly, upstreamTotal) {
+    uncachedIn = Math.max(0, Number(uncachedIn) || 0);
+    cacheRead = Math.max(0, Number(cacheRead) || 0);
+    cacheWrite = Math.max(0, Number(cacheWrite) || 0);
+    outTokens = Math.max(0, Number(outTokens) || 0);
+    thinkingTokens = Math.max(0, Number(thinkingTokens) || 0);
     var totalIn = uncachedIn + cacheRead + cacheWrite;
-    var totalT = totalIn + outTokens;
+    var totalT = Math.max(totalIn + outTokens, Math.max(0, Number(upstreamTotal) || 0));
     if (totalT > 0) {
         var rawModel = getVar("model");
         var totalInStr = String(totalIn);
@@ -178,6 +669,8 @@ function emitStreamTokenVariables(uncachedIn, cacheRead, cacheWrite, outTokens, 
         var prevSecondary = parseInt(getVar("billed_secondary_quota") || "0", 10);
         var deltaPrimary = prevPrimary > 0 ? Math.max(0, rawPrimaryUsage - prevPrimary) : rawPrimaryUsage;
         var deltaSecondary = prevSecondary > 0 ? Math.max(0, rawSecondaryUsage - prevSecondary) : rawSecondaryUsage;
+        chunkAccumPrimaryQuota += deltaPrimary;
+        chunkAccumSecondaryQuota += deltaSecondary;
 
         setVar("tx_cost_usd", totalCostStr);
         setVar("tx_cost_micro_usd", totalCostMicroStr);
@@ -187,8 +680,8 @@ function emitStreamTokenVariables(uncachedIn, cacheRead, cacheWrite, outTokens, 
         setVar("tx_cache_write_cost_usd", cacheWriteCost.toFixed(6));
         setVar("tx_completion_cost_usd", completionCost.toFixed(6));
         setVar("tx_currency", currency);
-        setVar("primary_quota_usage", deltaPrimary.toFixed(0));
-        setVar("secondary_quota_usage", deltaSecondary.toFixed(0));
+        setVar("primary_quota_usage", chunkAccumPrimaryQuota.toFixed(0));
+        setVar("secondary_quota_usage", chunkAccumSecondaryQuota.toFixed(0));
         setVar("billed_primary_quota", Math.max(prevPrimary, rawPrimaryUsage).toFixed(0));
         setVar("billed_secondary_quota", Math.max(prevSecondary, rawSecondaryUsage).toFixed(0));
 
@@ -256,18 +749,23 @@ function updateArmorBuffer(scanDelta, forceFlush) {
     var hasDelta = Boolean(scanDelta && scanDelta.length > 0);
     if (getVar("buff_ready") === "true") {
         if (hasDelta) {
-            var updatedPartial = appendBoundedScan(getVar("response_partial") || "", scanDelta);
+            var curPartial = getVar("response_partial") || "";
+            if (curPartial.length + scanDelta.length > 32768) {
+                throw new Error("Model response exceeds Model Armor maximum scan limit (32768 chars).");
+            }
+            var updatedPartial = appendBoundedScan(curPartial, scanDelta);
             setVar("response_partial", updatedPartial);
-            var postOverlap = (!forceFlush && updatedPartial.length > 200) ? updatedPartial.substring(updatedPartial.length - 200) : "";
+            var postOverlap = updatedPartial.length > 200 ? updatedPartial.substring(updatedPartial.length - 200) : updatedPartial;
             setVar("tmp_buffer_pre", postOverlap);
-        } else if (forceFlush) {
-            setVar("tmp_buffer_pre", "");
         }
         setVar("tmp_buffer_has_new", "false");
         return;
     }
     var prevBuf = getVar("tmp_buffer_pre") || "";
     if (hasDelta) {
+        if (prevBuf.length + scanDelta.length > 32768) {
+            throw new Error("Model response exceeds Model Armor maximum scan limit (32768 chars).");
+        }
         setVar("tmp_buffer_has_new", "true");
     }
     var hasNew = hasDelta || (getVar("tmp_buffer_has_new") === "true");
@@ -277,7 +775,7 @@ function updateArmorBuffer(scanDelta, forceFlush) {
     if (((idx > 0 && idx % bufferSize === 0) || newBuf.length >= 8192 || forceFlush) && newBuf.length > 0 && hasNew) {
         setVar("response_partial", newBuf);
         setVar("buff_ready", "true");
-        var overlap = (!forceFlush && newBuf.length > 200) ? newBuf.substring(newBuf.length - 200) : "";
+        var overlap = newBuf.length > 200 ? newBuf.substring(newBuf.length - 200) : newBuf;
         setVar("tmp_buffer_pre", overlap);
         setVar("tmp_buffer_has_new", "false");
     } else {
@@ -427,45 +925,79 @@ function handleNativeGeminiFrame(parsedEvent, eventStr, tokensAlreadyCounted, fr
     var toolScanText = "";
     var isFinished = false;
     if (parsedEvent.usageMetadata) {
-        var inT = parsedEvent.usageMetadata.promptTokenCount || 0;
+        var baseInT = parsedEvent.usageMetadata.promptTokenCount || 0;
+        var toolUseInT = parsedEvent.usageMetadata.toolUsePromptTokenCount || 0;
+        var inT = baseInT + toolUseInT;
         var cachedT = parsedEvent.usageMetadata.cachedContentTokenCount || 0;
         var outT = parsedEvent.usageMetadata.candidatesTokenCount || 0;
         var thoughtsT = parsedEvent.usageMetadata.thoughtsTokenCount || 0;
-        if (inT > 0 || outT > 0 || cachedT > 0 || thoughtsT > 0) {
+        var totalMetaT = parsedEvent.usageMetadata.totalTokenCount || 0;
+        if (inT > 0 || outT > 0 || cachedT > 0 || thoughtsT > 0 || totalMetaT > 0) {
             setVar("saved_stream_prompt_tokens", String(inT));
             setVar("saved_stream_cached_tokens", String(cachedT));
             setVar("saved_stream_completion_tokens", String(outT));
             setVar("saved_stream_thinking_tokens", String(thoughtsT));
+            if (totalMetaT > 0) {
+                setVar("saved_stream_upstream_total_tokens", String(totalMetaT));
+            }
         }
     }
 
-    var candidate = parsedEvent.candidates ? parsedEvent.candidates[0] : null;
-    var isTrailingUsageOnly = Boolean(candidate === null && parsedEvent.usageMetadata);
-    var nativeParts = (candidate && candidate.content && Array.isArray(candidate.content.parts))
-                      ? candidate.content.parts
-                      : null;
-    if (nativeParts) {
-        var nativeTxtArr = [];
-        var nativeToolArr = [];
-        for (var npIdx = 0; npIdx < nativeParts.length; npIdx++) {
-            var np = nativeParts[npIdx];
-            if (!np || np.thought === true) {
-                continue;
-            }
-            if (np.text) {
-                nativeTxtArr.push(np.text);
-            }
-            if (np.functionCall) {
-                nativeToolArr.push((np.functionCall.name || "tool") + ": " + JSON.stringify(np.functionCall.args || {}));
+    var candidates = Array.isArray(parsedEvent.candidates) ? parsedEvent.candidates : [];
+    var isTrailingUsageOnly = Boolean(candidates.length === 0 && parsedEvent.usageMetadata);
+    var nativeTxtArr = [];
+    var nativeToolArr = [];
+    var finishReason = null;
+    for (var cIdx = 0; cIdx < candidates.length; cIdx++) {
+        var candidate = candidates[cIdx];
+        if (!candidate) {
+            continue;
+        }
+        if (candidate.finishReason && !finishReason) {
+            finishReason = candidate.finishReason;
+        }
+        var nativeParts = (candidate.content && Array.isArray(candidate.content.parts))
+                          ? candidate.content.parts
+                          : null;
+        if (nativeParts) {
+            for (var npIdx = 0; npIdx < nativeParts.length; npIdx++) {
+                scanGeminiPart(nativeParts[npIdx], nativeTxtArr, nativeToolArr);
             }
         }
-        eventText = nativeTxtArr.join("");
-        if (nativeToolArr.length > 0) {
-            toolScanText = (eventText ? " " : "") + nativeToolArr.join(" ");
+        var candMetaKeys = [
+            "groundingMetadata", "grounding_metadata",
+            "citationMetadata", "citation_metadata",
+            "urlContextMetadata", "url_context_metadata",
+            "logprobsResult", "logprobs_result",
+            "finishMessage", "finish_message"
+        ];
+        for (var cmIdx = 0; cmIdx < candMetaKeys.length; cmIdx++) {
+            var cmVal = candidate[candMetaKeys[cmIdx]];
+            if (cmVal !== undefined && cmVal !== null) {
+                var cmScan = stringifyScanValue(cmVal);
+                if (cmScan) {
+                    nativeToolArr.push(cmScan);
+                }
+            }
         }
     }
+    if (parsedEvent.promptFeedback !== undefined && parsedEvent.promptFeedback !== null) {
+        nativeToolArr.push(stringifyScanValue(parsedEvent.promptFeedback));
+    }
+    if (parsedEvent.prompt_feedback !== undefined && parsedEvent.prompt_feedback !== null) {
+        nativeToolArr.push(stringifyScanValue(parsedEvent.prompt_feedback));
+    }
+    if (parsedEvent.error !== undefined && parsedEvent.error !== null) {
+        var gemErrScan = stringifyScanValue(parsedEvent.error);
+        if (gemErrScan) {
+            nativeToolArr.push(gemErrScan);
+        }
+    }
+    eventText = nativeTxtArr.join(candidates.length > 1 ? "\n" : "");
+    if (nativeToolArr.length > 0) {
+        toolScanText = (eventText ? " " : "") + nativeToolArr.join(" ");
+    }
     recordStreamOutChars(eventText.length + toolScanText.length);
-    var finishReason = candidate ? candidate.finishReason : null;
     if (finishReason || isTrailingUsageOnly) {
         isFinished = true;
     }
@@ -473,12 +1005,14 @@ function handleNativeGeminiFrame(parsedEvent, eventStr, tokensAlreadyCounted, fr
     updateArmorBuffer(eventText + toolScanText, isFinished);
 
     if (isFinished && (!tokensAlreadyCounted || isTrailingUsageOnly)) {
-        var promptTokens = parseInt(getVar("saved_stream_prompt_tokens") || (parsedEvent.usageMetadata ? parsedEvent.usageMetadata.promptTokenCount : 0) || 0, 10);
+        var metaPromptFallback = parsedEvent.usageMetadata ? ((parsedEvent.usageMetadata.promptTokenCount || 0) + (parsedEvent.usageMetadata.toolUsePromptTokenCount || 0)) : 0;
+        var promptTokens = parseInt(getVar("saved_stream_prompt_tokens") || metaPromptFallback || 0, 10);
         var geminiCachedTokens = parseInt(getVar("saved_stream_cached_tokens") || (parsedEvent.usageMetadata ? parsedEvent.usageMetadata.cachedContentTokenCount : 0) || 0, 10);
         var geminiUncachedPrompt = Math.max(0, promptTokens - geminiCachedTokens);
         var geminiCandidateTokens = parseInt(getVar("saved_stream_completion_tokens") || (parsedEvent.usageMetadata ? parsedEvent.usageMetadata.candidatesTokenCount : 0) || 0, 10);
         var geminiThinkingTokens = parseInt(getVar("saved_stream_thinking_tokens") || (parsedEvent.usageMetadata ? parsedEvent.usageMetadata.thoughtsTokenCount : 0) || 0, 10);
-        emitStreamTokenVariables(geminiUncachedPrompt, geminiCachedTokens, 0, geminiCandidateTokens + geminiThinkingTokens, geminiThinkingTokens);
+        var geminiUpstreamTotal = parseInt(getVar("saved_stream_upstream_total_tokens") || (parsedEvent.usageMetadata ? parsedEvent.usageMetadata.totalTokenCount : 0) || 0, 10);
+        emitStreamTokenVariables(geminiUncachedPrompt, geminiCachedTokens, 0, geminiCandidateTokens + geminiThinkingTokens, geminiThinkingTokens, false, geminiUpstreamTotal);
     }
     if (frameState.hasSecondData) {
         frameState.multiFrameOut.push("data: " + eventStr);
@@ -494,48 +1028,63 @@ function handleAnthropicToOpenAiFrame(parsedEvent, modelName, tokensAlreadyCount
     var isFinished = false;
     var eventText = "";
     var toolScanText = "";
+    var metaScans = [];
+    modelName = sanitizeSseModelName(modelName, "claude", metaScans);
 
     if (parsedEvent.type === "message_start") {
         var msgStartUsage = (parsedEvent.message && parsedEvent.message.usage) ? parsedEvent.message.usage : {};
-        if (msgStartUsage.input_tokens !== undefined) {
-            setVar("saved_stream_uncached_prompt_tokens", String(msgStartUsage.input_tokens));
+        if (isValidNonNegativeTokenCount(msgStartUsage.input_tokens)) {
+            setVar("saved_stream_uncached_prompt_tokens", String(Math.floor(msgStartUsage.input_tokens)));
         }
-        if (msgStartUsage.cache_read_input_tokens !== undefined) {
-            setVar("saved_stream_cached_tokens", String(msgStartUsage.cache_read_input_tokens));
+        if (isValidNonNegativeTokenCount(msgStartUsage.cache_read_input_tokens)) {
+            setVar("saved_stream_cached_tokens", String(Math.floor(msgStartUsage.cache_read_input_tokens)));
         }
-        if (msgStartUsage.cache_creation_input_tokens !== undefined) {
-            setVar("saved_stream_cache_write_tokens", String(msgStartUsage.cache_creation_input_tokens));
+        if (isValidNonNegativeTokenCount(msgStartUsage.cache_creation_input_tokens)) {
+            setVar("saved_stream_cache_write_tokens", String(Math.floor(msgStartUsage.cache_creation_input_tokens)));
         }
-        if (parsedEvent.message && parsedEvent.message.id) {
-            setVar("stream_msg_id", parsedEvent.message.id.replace("msg_", "chatcmpl-"));
+        if (parsedEvent.message && parsedEvent.message.id !== undefined && parsedEvent.message.id !== null) {
+            setVar("stream_msg_id", sanitizeSseId(parsedEvent.message.id, "msg_", "chatcmpl-", "chatcmpl-", metaScans));
         }
     } else if (parsedEvent.type === "content_block_start") {
         if (parsedEvent.content_block && parsedEvent.content_block.type === "tool_use") {
-            anthToolStart = parsedEvent.content_block;
-            toolScanText = " " + (anthToolStart.name || "tool") + ": ";
+            var rawAnthTool = parsedEvent.content_block;
+            var anthStartName = (rawAnthTool.name !== undefined && rawAnthTool.name !== null)
+                ? stringifyScanValue(rawAnthTool.name)
+                : "tool";
+            if (!anthStartName) {
+                anthStartName = "tool";
+            }
+            sanitizeSseThoughtSig(rawAnthTool.thought_signature || rawAnthTool.thoughtSignature, metaScans);
+            anthToolStart = {
+                id: (rawAnthTool.id !== undefined && rawAnthTool.id !== null)
+                    ? sanitizeSseId(rawAnthTool.id, null, null, "call_", metaScans)
+                    : "",
+                name: anthStartName
+            };
+            toolScanText = " " + anthStartName + ": ";
         }
     } else if (parsedEvent.type === "content_block_delta") {
         if (parsedEvent.delta) {
-            if (parsedEvent.delta.type === "input_json_delta" && parsedEvent.delta.partial_json !== undefined) {
-                anthToolJsonDelta = parsedEvent.delta.partial_json;
+            if (parsedEvent.delta.type === "input_json_delta" && parsedEvent.delta.partial_json !== undefined && parsedEvent.delta.partial_json !== null) {
+                anthToolJsonDelta = stringifyScanValue(parsedEvent.delta.partial_json);
                 toolScanText = anthToolJsonDelta;
-            } else if (parsedEvent.delta.type !== "thinking_delta" && parsedEvent.delta.text) {
-                eventText = parsedEvent.delta.text;
+            } else if (parsedEvent.delta.type !== "thinking_delta" && parsedEvent.delta.text !== undefined && parsedEvent.delta.text !== null) {
+                eventText = stringifyScanValue(parsedEvent.delta.text);
             }
         }
     } else if (parsedEvent.type === "message_delta") {
         if (parsedEvent.usage) {
-            if (parsedEvent.usage.input_tokens !== undefined) {
-                setVar("saved_stream_uncached_prompt_tokens", String(parsedEvent.usage.input_tokens));
+            if (isValidNonNegativeTokenCount(parsedEvent.usage.input_tokens)) {
+                setVar("saved_stream_uncached_prompt_tokens", String(Math.floor(parsedEvent.usage.input_tokens)));
             }
-            if (parsedEvent.usage.cache_read_input_tokens !== undefined) {
-                setVar("saved_stream_cached_tokens", String(parsedEvent.usage.cache_read_input_tokens));
+            if (isValidNonNegativeTokenCount(parsedEvent.usage.cache_read_input_tokens)) {
+                setVar("saved_stream_cached_tokens", String(Math.floor(parsedEvent.usage.cache_read_input_tokens)));
             }
-            if (parsedEvent.usage.cache_creation_input_tokens !== undefined) {
-                setVar("saved_stream_cache_write_tokens", String(parsedEvent.usage.cache_creation_input_tokens));
+            if (isValidNonNegativeTokenCount(parsedEvent.usage.cache_creation_input_tokens)) {
+                setVar("saved_stream_cache_write_tokens", String(Math.floor(parsedEvent.usage.cache_creation_input_tokens)));
             }
-            if (parsedEvent.usage.output_tokens !== undefined) {
-                setVar("saved_stream_completion_tokens", String(parsedEvent.usage.output_tokens));
+            if (isValidNonNegativeTokenCount(parsedEvent.usage.output_tokens)) {
+                setVar("saved_stream_completion_tokens", String(Math.floor(parsedEvent.usage.output_tokens)));
             }
         }
         anthStopReason = (parsedEvent.delta && parsedEvent.delta.stop_reason) ? parsedEvent.delta.stop_reason : null;
@@ -544,9 +1093,15 @@ function handleAnthropicToOpenAiFrame(parsedEvent, modelName, tokensAlreadyCount
     } else if (parsedEvent.type === "message_stop") {
         isFinished = true;
     }
+    if (metaScans.length > 0) {
+        toolScanText += (toolScanText ? " " : "") + metaScans.join(" ");
+    }
     recordStreamOutChars(eventText.length + toolScanText.length);
 
-    var msgId = getVar("stream_msg_id") || ("chatcmpl-" + Math.random().toString(36).substring(2, 12));
+    var savedMsgId = getVar("stream_msg_id");
+    var msgId = (typeof savedMsgId === "string" && SAFE_SSE_META_ID_RE.test(savedMsgId))
+        ? savedMsgId
+        : ("chatcmpl-" + Math.random().toString(36).substring(2, 12));
     var oaiToolIdxRaw = (anthToolStart || anthToolJsonDelta !== null || isFinished) ? getVar("oai_tool_idx") : null;
     var outputChunks = [];
     var nowSec = Math.floor(Date.now() / 1000);
@@ -597,10 +1152,10 @@ function handleAnthropicToOpenAiFrame(parsedEvent, modelName, tokensAlreadyCount
     var aCacheW = 0;
     var aOut = 0;
     if (isFinished) {
-        aUncached = parseInt(getVar("saved_stream_uncached_prompt_tokens") || "0", 10);
-        aCached = parseInt(getVar("saved_stream_cached_tokens") || "0", 10);
-        aCacheW = parseInt(getVar("saved_stream_cache_write_tokens") || "0", 10);
-        aOut = parseInt(getVar("saved_stream_completion_tokens") || "0", 10);
+        aUncached = parseSafeTokenInt(getVar("saved_stream_uncached_prompt_tokens"), 0);
+        aCached = parseSafeTokenInt(getVar("saved_stream_cached_tokens"), 0);
+        aCacheW = parseSafeTokenInt(getVar("saved_stream_cache_write_tokens"), 0);
+        aOut = parseSafeTokenInt(getVar("saved_stream_completion_tokens"), 0);
     }
 
     if (!getVar("oai_sent_final") && (parsedEvent.type === "message_delta" || parsedEvent.type === "message_stop")) {
@@ -629,6 +1184,8 @@ function handleAnthropicToOpenAiFrame(parsedEvent, modelName, tokensAlreadyCount
         outputChunks.push("data: [DONE]");
     }
 
+    updateArmorBuffer(eventText + toolScanText, isFinished);
+
     if (frameState.hasSecondData) {
         frameState.modifiedMultiFrame = true;
         for (var ocIdx = 0; ocIdx < outputChunks.length; ocIdx++) {
@@ -643,7 +1200,6 @@ function handleAnthropicToOpenAiFrame(parsedEvent, modelName, tokensAlreadyCount
         emitStreamTokenVariables(aUncached, aCached, aCacheW, aOut, 0);
     }
 
-    updateArmorBuffer(eventText + toolScanText, isFinished);
     return isFinished;
 }
 
@@ -651,18 +1207,26 @@ function handleGeminiToOpenAiFrame(parsedEvent, modelName, tokensAlreadyCounted,
     var eventText = "";
     var toolScanText = "";
     var isFinished = false;
+    var metaScans = [];
+    modelName = sanitizeSseModelName(modelName, "gemini", metaScans);
 
     if (parsedEvent.usageMetadata) {
-        var gInT = parsedEvent.usageMetadata.promptTokenCount || 0;
+        var gBaseInT = parsedEvent.usageMetadata.promptTokenCount || 0;
+        var gToolUseInT = parsedEvent.usageMetadata.toolUsePromptTokenCount || 0;
+        var gInT = gBaseInT + gToolUseInT;
         var gCachedT = parsedEvent.usageMetadata.cachedContentTokenCount || 0;
         var gOutT = parsedEvent.usageMetadata.candidatesTokenCount || 0;
         var gThoughtsT = parsedEvent.usageMetadata.thoughtsTokenCount || 0;
-        if (gInT > 0 || gOutT > 0 || gCachedT > 0 || gThoughtsT > 0) {
+        var gTotalMetaT = parsedEvent.usageMetadata.totalTokenCount || 0;
+        if (gInT > 0 || gOutT > 0 || gCachedT > 0 || gThoughtsT > 0 || gTotalMetaT > 0) {
             setVar("saved_stream_prompt_tokens", String(gInT));
-            setVar("saved_stream_uncached_prompt_tokens", String(Math.max(0, gInT - gCachedT)));
+            setVar("saved_stream_uncached_prompt_tokens", String(Math.max(0, gBaseInT - gCachedT) + gToolUseInT));
             setVar("saved_stream_cached_tokens", String(gCachedT));
             setVar("saved_stream_completion_tokens", String(gOutT + gThoughtsT));
             setVar("saved_stream_thinking_tokens", String(gThoughtsT));
+            if (gTotalMetaT > 0) {
+                setVar("saved_stream_upstream_total_tokens", String(gTotalMetaT));
+            }
         }
     }
     var gCand = parsedEvent.candidates ? parsedEvent.candidates[0] : null;
@@ -675,11 +1239,12 @@ function handleGeminiToOpenAiFrame(parsedEvent, modelName, tokensAlreadyCounted,
         if (!gp || gp.thought === true) {
             continue;
         }
-        if (gp.text) {
-            gTxtParts.push(gp.text);
+        if (gp.text !== undefined && gp.text !== null) {
+            gTxtParts.push(stringifyScanValue(gp.text));
         }
         if (gp.functionCall) {
-            gFuncCalls.push({ fc: gp.functionCall, sig: gp.thoughtSignature || null });
+            var cleanGemSig = sanitizeSseThoughtSig(gp.thoughtSignature || gp.thought_signature, metaScans);
+            gFuncCalls.push({ fc: gp.functionCall, sig: cleanGemSig || null });
         }
     }
     eventText = gTxtParts.join("");
@@ -710,12 +1275,18 @@ function handleGeminiToOpenAiFrame(parsedEvent, modelName, tokensAlreadyCounted,
             var gfcWrap = gFuncCalls[gfcIdx];
             var gfc = gfcWrap.fc;
             var gfcArgsStr = JSON.stringify(gfc.args || {});
-            gToolScanParts.push((gfc.name || "tool") + ": " + gfcArgsStr);
+            var gfcName = (gfc.name !== undefined && gfc.name !== null) ? stringifyScanValue(gfc.name) : "tool";
+            if (!gfcName) {
+                gfcName = "tool";
+            }
+            gToolScanParts.push(gfcName + ": " + gfcArgsStr);
             var gTcEntry = {
                 index: gToolCount,
-                id: gfc.id || ("call_" + Math.random().toString(36).substring(2, 12)),
+                id: (gfc.id !== undefined && gfc.id !== null)
+                    ? sanitizeSseId(gfc.id, null, null, "call_", metaScans)
+                    : ("call_" + Math.random().toString(36).substring(2, 12)),
                 type: "function",
-                function: { name: gfc.name || "tool", arguments: gfcArgsStr }
+                function: { name: gfcName, arguments: gfcArgsStr }
             };
             if (gfcWrap.sig) {
                 gTcEntry.thought_signature = gfcWrap.sig;
@@ -732,6 +1303,9 @@ function handleGeminiToOpenAiFrame(parsedEvent, modelName, tokensAlreadyCounted,
             model: modelName,
             choices: [{ index: 0, delta: { tool_calls: oaiDeltaTcs }, finish_reason: null }]
         }));
+    }
+    if (metaScans.length > 0) {
+        toolScanText += (toolScanText ? " " : "") + metaScans.join(" ");
     }
     recordStreamOutChars(eventText.length + toolScanText.length);
 
@@ -789,6 +1363,8 @@ function handleGeminiToOpenAiFrame(parsedEvent, modelName, tokensAlreadyCounted,
             setVar("oai_awaiting_usage", "true");
         }
     }
+    updateArmorBuffer(eventText + toolScanText, isFinished);
+
     if (frameState.hasSecondData) {
         frameState.modifiedMultiFrame = true;
         for (var gcIdx = 0; gcIdx < gOutChunks.length; gcIdx++) {
@@ -800,10 +1376,10 @@ function handleGeminiToOpenAiFrame(parsedEvent, modelName, tokensAlreadyCounted,
     }
 
     if (isFinished && (!tokensAlreadyCounted || isTrailingGemUsage)) {
-        emitStreamTokenVariables(goUncached, goCacheRead, 0, goComp, goThinking);
+        var goUpstreamTotal = parseInt(getVar("saved_stream_upstream_total_tokens") || (parsedEvent.usageMetadata ? parsedEvent.usageMetadata.totalTokenCount : 0) || 0, 10);
+        emitStreamTokenVariables(goUncached, goCacheRead, 0, goComp, goThinking, false, goUpstreamTotal);
     }
 
-    updateArmorBuffer(eventText + toolScanText, isFinished);
     return isFinished;
 }
 
@@ -833,25 +1409,46 @@ function handleNativeOpenAiFrame(parsedEvent, eventStr, tokensAlreadyCounted, fr
         }
     }
 
-    var choice = parsedEvent.choices ? parsedEvent.choices[0] : null;
-    var eventText = (choice && choice.delta) ? (choice.delta.content || "") : "";
-    if (choice && choice.delta && Array.isArray(choice.delta.tool_calls)) {
-        var oaiNatTcScan = [];
-        for (var ntcIdx = 0; ntcIdx < choice.delta.tool_calls.length; ntcIdx++) {
-            var ntc = choice.delta.tool_calls[ntcIdx];
-            if (ntc && ntc.function) {
-                if (ntc.function.name) {
-                    oaiNatTcScan.push(" " + ntc.function.name + ": ");
-                }
-                if (ntc.function.arguments) {
-                    oaiNatTcScan.push(ntc.function.arguments);
-                }
+    var choices = Array.isArray(parsedEvent.choices) ? parsedEvent.choices : [];
+    var oaiTextArr = [];
+    var oaiNatTcScan = [];
+    var finishReason = null;
+    for (var chIdx = 0; chIdx < choices.length; chIdx++) {
+        var choice = choices[chIdx];
+        if (!choice) {
+            continue;
+        }
+        if (choice.finish_reason && !finishReason) {
+            finishReason = choice.finish_reason;
+        }
+        if (choice.delta) {
+            scanOpenAiMessageOrDelta(choice.delta, oaiTextArr, oaiNatTcScan);
+        }
+        if (choice.message) {
+            scanOpenAiMessageOrDelta(choice.message, oaiTextArr, oaiNatTcScan);
+        }
+        if (choice.text !== undefined && choice.text !== null) {
+            var chTxtScan = stringifyScanValue(choice.text);
+            if (chTxtScan) {
+                oaiTextArr.push(chTxtScan);
             }
         }
-        toolScanText = oaiNatTcScan.join("");
+        if (choice.logprobs !== undefined && choice.logprobs !== null) {
+            var lpScan = stringifyScanValue(choice.logprobs);
+            if (lpScan) {
+                oaiNatTcScan.push(" " + lpScan);
+            }
+        }
     }
+    if (parsedEvent.error !== undefined && parsedEvent.error !== null) {
+        var oaiErrScan = stringifyScanValue(parsedEvent.error);
+        if (oaiErrScan) {
+            oaiNatTcScan.push((oaiNatTcScan.length > 0 ? " " : "") + oaiErrScan);
+        }
+    }
+    var eventText = oaiTextArr.join(choices.length > 1 ? "\n" : "");
+    toolScanText = oaiNatTcScan.join("");
     recordStreamOutChars(eventText.length + toolScanText.length);
-    var finishReason = choice ? choice.finish_reason : null;
     if (finishReason || isTrailingEmptyChoicesUsage) {
         isFinished = true;
     }
@@ -873,8 +1470,10 @@ function handleNativeOpenAiFrame(parsedEvent, eventStr, tokensAlreadyCounted, fr
         emitStreamTokenVariables(oaiUncachedIn, oaiCacheRead, oaiCacheWrite, completionTokens, oaiThinking);
     }
 
-    if (isTrailingEmptyChoicesUsage && getVar("client_requested_include_usage") !== "true") {
-        suppressOpenAiFrame = true;
+    suppressOpenAiFrame = isTrailingEmptyChoicesUsage && getVar("client_requested_include_usage") !== "true";
+    updateArmorBuffer(eventText + toolScanText, isFinished && !suppressOpenAiFrame);
+
+    if (suppressOpenAiFrame) {
         if (frameState.hasSecondData) {
             frameState.modifiedMultiFrame = true;
         } else {
@@ -885,39 +1484,102 @@ function handleNativeOpenAiFrame(parsedEvent, eventStr, tokensAlreadyCounted, fr
         frameState.multiFrameOut.push("data: " + eventStr);
     }
 
-    updateArmorBuffer(eventText + toolScanText, isFinished && !suppressOpenAiFrame);
     return isFinished;
 }
 
 function handleNativeClaudeFrame(parsedEvent, eventStr, eventType, tokensAlreadyCounted, frameState) {
-    var eventText = "";
-    var toolScanText = "";
+    var claudeTextArr = [];
+    var claudeToolArr = [];
     var isFinished = false;
 
-    if (parsedEvent.type === "content_block_start" && parsedEvent.content_block && parsedEvent.content_block.type === "tool_use") {
-        toolScanText = " " + (parsedEvent.content_block.name || "tool") + ": ";
-    } else if (parsedEvent.delta) {
-        if (parsedEvent.delta.type === "input_json_delta" && parsedEvent.delta.partial_json !== undefined) {
-            toolScanText = parsedEvent.delta.partial_json;
-        } else if (parsedEvent.delta.type !== "thinking_delta" && parsedEvent.delta.text !== undefined) {
-            eventText = parsedEvent.delta.text;
+    if (parsedEvent.message && Array.isArray(parsedEvent.message.content)) {
+        for (var mcIdx = 0; mcIdx < parsedEvent.message.content.length; mcIdx++) {
+            scanClaudeContentBlock(parsedEvent.message.content[mcIdx], claudeTextArr, claudeToolArr);
         }
     }
+    if (parsedEvent.content_block) {
+        scanClaudeContentBlock(parsedEvent.content_block, claudeTextArr, claudeToolArr);
+    }
+    if (parsedEvent.delta && typeof parsedEvent.delta === "object") {
+        var cDelta = parsedEvent.delta;
+        if (cDelta.partial_json !== undefined && cDelta.partial_json !== null) {
+            var pjScan = stringifyScanValue(cDelta.partial_json);
+            if (pjScan) {
+                claudeToolArr.push(pjScan);
+            }
+        }
+        if (cDelta.thinking !== undefined && cDelta.thinking !== null) {
+            var dtScan = stringifyScanValue(cDelta.thinking);
+            if (dtScan) {
+                claudeTextArr.push(dtScan);
+            }
+        }
+        if (cDelta.citation !== undefined && cDelta.citation !== null) {
+            var citDeltaScan = stringifyScanValue(cDelta.citation);
+            if (citDeltaScan) {
+                claudeToolArr.push(citDeltaScan);
+            }
+        }
+        if (cDelta.citations !== undefined && cDelta.citations !== null) {
+            var citsDeltaScan = stringifyScanValue(cDelta.citations);
+            if (citsDeltaScan) {
+                claudeToolArr.push(citsDeltaScan);
+            }
+        }
+        if (cDelta.type === "citations_delta" && (cDelta.citation === undefined || cDelta.citation === null) && (cDelta.citations === undefined || cDelta.citations === null)) {
+            var fallbackCitScan = stringifyScanValue(cDelta);
+            if (fallbackCitScan) {
+                claudeToolArr.push(fallbackCitScan);
+            }
+        }
+        if (cDelta.text !== undefined && cDelta.text !== null) {
+            var dTxtScan = stringifyScanValue(cDelta.text);
+            if (dTxtScan) {
+                claudeTextArr.push(dTxtScan);
+            }
+        }
+        if (cDelta.stop_sequence !== undefined && cDelta.stop_sequence !== null) {
+            claudeToolArr.push(stringifyScanValue(cDelta.stop_sequence));
+        }
+        if (cDelta.signature !== undefined && cDelta.signature !== null) {
+            sanitizeSseThoughtSig(cDelta.signature, claudeToolArr);
+        }
+    }
+    if (parsedEvent.message && parsedEvent.message.stop_sequence !== undefined && parsedEvent.message.stop_sequence !== null) {
+        claudeToolArr.push(stringifyScanValue(parsedEvent.message.stop_sequence));
+    }
+    if (parsedEvent.error !== undefined && parsedEvent.error !== null) {
+        var claudeErrScan = stringifyScanValue(parsedEvent.error);
+        if (claudeErrScan) {
+            claudeToolArr.push(claudeErrScan);
+        }
+    }
+    var eventText = claudeTextArr.join(" ");
+    var toolScanText = claudeToolArr.join(" ");
     recordStreamOutChars(eventText.length + toolScanText.length);
 
     var claudeUsage = parsedEvent.usage || (parsedEvent.message && parsedEvent.message.usage);
     if (claudeUsage) {
-        if (claudeUsage.input_tokens !== undefined) {
-            setVar("saved_stream_uncached_prompt_tokens", String(claudeUsage.input_tokens));
+        if (isValidNonNegativeTokenCount(claudeUsage.input_tokens)) {
+            setVar("saved_stream_uncached_prompt_tokens", String(Math.floor(claudeUsage.input_tokens)));
         }
-        if (claudeUsage.cache_read_input_tokens !== undefined) {
-            setVar("saved_stream_cached_tokens", String(claudeUsage.cache_read_input_tokens));
+        if (isValidNonNegativeTokenCount(claudeUsage.cache_read_input_tokens)) {
+            setVar("saved_stream_cached_tokens", String(Math.floor(claudeUsage.cache_read_input_tokens)));
         }
-        if (claudeUsage.cache_creation_input_tokens !== undefined) {
-            setVar("saved_stream_cache_write_tokens", String(claudeUsage.cache_creation_input_tokens));
+        if (isValidNonNegativeTokenCount(claudeUsage.cache_creation_input_tokens)) {
+            setVar("saved_stream_cache_write_tokens", String(Math.floor(claudeUsage.cache_creation_input_tokens)));
         }
-        if (claudeUsage.output_tokens !== undefined) {
-            setVar("saved_stream_completion_tokens", String(claudeUsage.output_tokens));
+        if (isValidNonNegativeTokenCount(claudeUsage.output_tokens)) {
+            setVar("saved_stream_completion_tokens", String(Math.floor(claudeUsage.output_tokens)));
+        }
+    }
+
+    var safeParsedEvtType = sanitizeSseEventName(parsedEvent.type);
+    if (parsedEvent.type !== undefined && parsedEvent.type !== null && !safeParsedEvtType) {
+        var invalidEvtScan = stringifyScanValue(parsedEvent.type);
+        if (invalidEvtScan) {
+            toolScanText += (toolScanText ? " " : "") + invalidEvtScan;
+            recordStreamOutChars(invalidEvtScan.length);
         }
     }
 
@@ -925,19 +1587,20 @@ function handleNativeClaudeFrame(parsedEvent, eventStr, eventType, tokensAlready
         isFinished = true;
     }
 
+    updateArmorBuffer(eventText + toolScanText, isFinished);
+
     if (isFinished && !tokensAlreadyCounted) {
-        var claudeUncachedIn = parseInt(getVar("saved_stream_uncached_prompt_tokens") || (claudeUsage ? claudeUsage.input_tokens : 0) || "0", 10);
-        var claudeCacheRead = parseInt(getVar("saved_stream_cached_tokens") || (claudeUsage ? claudeUsage.cache_read_input_tokens : 0) || "0", 10);
-        var claudeCacheWrite = parseInt(getVar("saved_stream_cache_write_tokens") || (claudeUsage ? claudeUsage.cache_creation_input_tokens : 0) || "0", 10);
-        var completionTokens = parseInt(getVar("saved_stream_completion_tokens") || (claudeUsage ? claudeUsage.output_tokens : 0) || "0", 10);
+        var claudeUncachedIn = parseSafeTokenInt(getVar("saved_stream_uncached_prompt_tokens"), claudeUsage ? claudeUsage.input_tokens : 0);
+        var claudeCacheRead = parseSafeTokenInt(getVar("saved_stream_cached_tokens"), claudeUsage ? claudeUsage.cache_read_input_tokens : 0);
+        var claudeCacheWrite = parseSafeTokenInt(getVar("saved_stream_cache_write_tokens"), claudeUsage ? claudeUsage.cache_creation_input_tokens : 0);
+        var completionTokens = parseSafeTokenInt(getVar("saved_stream_completion_tokens"), claudeUsage ? claudeUsage.output_tokens : 0);
         emitStreamTokenVariables(claudeUncachedIn, claudeCacheRead, claudeCacheWrite, completionTokens, 0);
     }
     if (frameState.hasSecondData) {
-        var resolvedEvt = eventType || parsedEvent.type || "";
+        var resolvedEvt = sanitizeSseEventName(eventType) || safeParsedEvtType || "";
         frameState.multiFrameOut.push((resolvedEvt ? ("event: " + resolvedEvt + "\n") : "") + "data: " + eventStr);
     }
 
-    updateArmorBuffer(eventText + toolScanText, isFinished);
     return isFinished;
 }
 
@@ -970,7 +1633,7 @@ function appendClaudeThinkingAndTextChunks(outputChunks, wantThinkingStream, str
                     "delta": { "type": "thinking_delta", "thinking": stItem.text }
                 }));
             }
-            if (stItem.sig) {
+            if (stItem.sig && SAFE_SSE_THOUGHT_SIG_RE.test(stItem.sig)) {
                 var taggedStreamSig = stItem.sig.indexOf("gem_ts:") === 0 ? stItem.sig : ("gem_ts:" + stItem.sig);
                 setVar("sent_thinking_sig", "true");
                 outputChunks.push("event: content_block_delta\ndata: " + JSON.stringify({
@@ -1039,6 +1702,83 @@ function closeOpenClaudeThinkingAndTextBlocks(outputChunks) {
     }
 }
 
+function appendOpenAiToolCallsToClaude(outputChunks, openAiToolCalls, prevStreamToolCount) {
+    closeOpenClaudeThinkingAndTextBlocks(outputChunks);
+    var toolState = getOpenToolState();
+    var oaiToClaudeScans = [];
+    for (var tcIdx = 0; tcIdx < openAiToolCalls.length; tcIdx++) {
+        var oaiTc = openAiToolCalls[tcIdx];
+        if (!oaiTc) {
+            continue;
+        }
+        var rawOaiIdx = (oaiTc.index !== undefined && oaiTc.index !== null) ? parseInt(oaiTc.index, 10) : tcIdx;
+        if (isNaN(rawOaiIdx) || rawOaiIdx < 0) {
+            rawOaiIdx = tcIdx;
+        }
+        var mapKey = "k_" + rawOaiIdx;
+        var hasExistingKey = Object.prototype.hasOwnProperty.call(toolState.map, mapKey);
+        var oaiTcName = (oaiTc.function && oaiTc.function.name !== undefined && oaiTc.function.name !== null)
+            ? stringifyScanValue(oaiTc.function.name)
+            : "";
+        if (oaiTcName) {
+            if (hasExistingKey) {
+                outputChunks.push("event: content_block_stop\ndata: " + JSON.stringify({
+                    "type": "content_block_stop",
+                    "index": parseInt(toolState.map[mapKey], 10)
+                }));
+            } else {
+                toolState.order.push(mapKey);
+            }
+            var allocTcBlockIdx = parseInt(getVar("next_claude_block_idx") || "1", 10);
+            setVar("next_claude_block_idx", String(allocTcBlockIdx + 1));
+            toolState.map[mapKey] = allocTcBlockIdx;
+            hasExistingKey = true;
+            prevStreamToolCount++;
+            oaiToClaudeScans.push(" " + oaiTcName + ": ");
+            var oaiToolStartBlock = {
+                "type": "tool_use",
+                "id": (oaiTc.id !== undefined && oaiTc.id !== null)
+                    ? sanitizeSseId(oaiTc.id, null, null, "toolu_", oaiToClaudeScans)
+                    : ("toolu_" + Math.random().toString(36).substring(2, 12)),
+                "name": oaiTcName,
+                "input": {}
+            };
+            var cleanOaiTcSig = sanitizeSseThoughtSig(oaiTc.thought_signature || oaiTc.thoughtSignature, oaiToClaudeScans);
+            if (cleanOaiTcSig) {
+                oaiToolStartBlock.thought_signature = cleanOaiTcSig;
+            }
+            outputChunks.push("event: content_block_start\ndata: " + JSON.stringify({
+                "type": "content_block_start",
+                "index": allocTcBlockIdx,
+                "content_block": oaiToolStartBlock
+            }));
+        }
+        var oaiTcArgs = (oaiTc.function && oaiTc.function.arguments !== undefined && oaiTc.function.arguments !== null)
+            ? stringifyScanValue(oaiTc.function.arguments)
+            : "";
+        if (oaiTcArgs) {
+            var targetClaudeIdx;
+            if (hasExistingKey) {
+                targetClaudeIdx = parseInt(toolState.map[mapKey], 10);
+            } else {
+                targetClaudeIdx = parseInt(getVar("next_claude_block_idx") || "1", 10);
+                setVar("next_claude_block_idx", String(targetClaudeIdx + 1));
+                toolState.map[mapKey] = targetClaudeIdx;
+                toolState.order.push(mapKey);
+            }
+            oaiToClaudeScans.push(oaiTcArgs);
+            outputChunks.push("event: content_block_delta\ndata: " + JSON.stringify({
+                "type": "content_block_delta",
+                "index": targetClaudeIdx,
+                "delta": { "type": "input_json_delta", "partial_json": oaiTcArgs }
+            }));
+        }
+    }
+    saveOpenToolState(toolState);
+    setVar("stream_tool_count", String(prevStreamToolCount));
+    return oaiToClaudeScans.join("");
+}
+
 function handleTranscodedToClaudeFrame(parsedEvent, modelName, tokensAlreadyCounted, frameState) {
     var wantThinkingStream = (getVar("anthropic_thinking_requested") === "true");
     var streamThoughts = [];
@@ -1051,7 +1791,9 @@ function handleTranscodedToClaudeFrame(parsedEvent, modelName, tokensAlreadyCoun
     var finishReason = null;
     var eventText = "";
     var toolScanText = "";
+    var transMetaScans = [];
     var choice = null;
+    modelName = sanitizeSseModelName(modelName, "claude", transMetaScans);
 
     if (!parsedEvent.choices && (parsedEvent.candidates || parsedEvent.usageMetadata || targetName === "gemini" || routeFormat === "gemini")) {
         var candidate = parsedEvent.candidates ? parsedEvent.candidates[0] : null;
@@ -1066,17 +1808,36 @@ function handleTranscodedToClaudeFrame(parsedEvent, modelName, tokensAlreadyCoun
                     continue;
                 }
                 if (pItem.thought === true) {
-                    if (wantThinkingStream && (pItem.text || pItem.thoughtSignature)) {
-                        streamThoughts.push({ text: pItem.text || "", sig: pItem.thoughtSignature || "" });
+                    var thoughtTextStr = (pItem.text !== undefined && pItem.text !== null) ? stringifyScanValue(pItem.text) : "";
+                    var thoughtSigStr = sanitizeSseThoughtSig(pItem.thoughtSignature || pItem.thought_signature, transMetaScans);
+                    if (wantThinkingStream && (thoughtTextStr || thoughtSigStr)) {
+                        streamThoughts.push({ text: thoughtTextStr, sig: thoughtSigStr });
                     }
                     continue;
                 }
-                if (pItem.text) {
-                    gemVisibleTexts.push(pItem.text);
+                if (pItem.text !== undefined && pItem.text !== null) {
+                    gemVisibleTexts.push(stringifyScanValue(pItem.text));
                 }
                 if (pItem.functionCall) {
-                    streamFuncCalls.push({ fc: pItem.functionCall, sig: pItem.thoughtSignature || null });
-                    gemToolScans.push((pItem.functionCall.name || "tool") + ": " + JSON.stringify(pItem.functionCall.args || {}));
+                    var pfcName = (pItem.functionCall.name !== undefined && pItem.functionCall.name !== null)
+                        ? stringifyScanValue(pItem.functionCall.name)
+                        : "tool";
+                    if (!pfcName) {
+                        pfcName = "tool";
+                    }
+                    var cleanPfcId = (pItem.functionCall.id !== undefined && pItem.functionCall.id !== null)
+                        ? sanitizeSseId(pItem.functionCall.id, null, null, "toolu_", transMetaScans)
+                        : "";
+                    var cleanPfcSig = sanitizeSseThoughtSig(pItem.thoughtSignature || pItem.thought_signature, transMetaScans);
+                    streamFuncCalls.push({
+                        fc: {
+                            id: cleanPfcId,
+                            name: pfcName,
+                            args: pItem.functionCall.args
+                        },
+                        sig: cleanPfcSig || null
+                    });
+                    gemToolScans.push(pfcName + ": " + JSON.stringify(pItem.functionCall.args || {}));
                 }
             }
             eventText = gemVisibleTexts.join("");
@@ -1087,16 +1848,22 @@ function handleTranscodedToClaudeFrame(parsedEvent, modelName, tokensAlreadyCoun
         finishReason = candidate ? candidate.finishReason : null;
 
         if (parsedEvent.usageMetadata) {
-            var inT = parsedEvent.usageMetadata.promptTokenCount || 0;
+            var baseInT = parsedEvent.usageMetadata.promptTokenCount || 0;
+            var toolUseInT = parsedEvent.usageMetadata.toolUsePromptTokenCount || 0;
+            var inT = baseInT + toolUseInT;
             var cachedT = parsedEvent.usageMetadata.cachedContentTokenCount || 0;
             var outT = parsedEvent.usageMetadata.candidatesTokenCount || 0;
             var thoughtsT = parsedEvent.usageMetadata.thoughtsTokenCount || 0;
-            if (inT > 0 || outT > 0 || cachedT > 0 || thoughtsT > 0) {
+            var totalMetaT = parsedEvent.usageMetadata.totalTokenCount || 0;
+            if (inT > 0 || outT > 0 || cachedT > 0 || thoughtsT > 0 || totalMetaT > 0) {
                 setVar("saved_stream_prompt_tokens", String(inT));
-                setVar("saved_stream_uncached_prompt_tokens", String(Math.max(0, inT - cachedT)));
+                setVar("saved_stream_uncached_prompt_tokens", String(Math.max(0, baseInT - cachedT) + toolUseInT));
                 setVar("saved_stream_cached_tokens", String(cachedT));
                 setVar("saved_stream_completion_tokens", String(outT + thoughtsT));
                 setVar("saved_stream_thinking_tokens", String(thoughtsT));
+                if (totalMetaT > 0) {
+                    setVar("saved_stream_upstream_total_tokens", String(totalMetaT));
+                }
             }
         }
         if (finishReason || isTrailingGemUsageOnly) {
@@ -1105,7 +1872,9 @@ function handleTranscodedToClaudeFrame(parsedEvent, modelName, tokensAlreadyCoun
     } else {
         isOpenAiBackend = true;
         choice = parsedEvent.choices ? parsedEvent.choices[0] : null;
-        eventText = (choice && choice.delta) ? (choice.delta.content || "") : "";
+        eventText = (choice && choice.delta && choice.delta.content !== undefined && choice.delta.content !== null)
+            ? stringifyScanValue(choice.delta.content)
+            : "";
         finishReason = choice ? choice.finish_reason : null;
 
         if (parsedEvent.usage) {
@@ -1129,7 +1898,9 @@ function handleTranscodedToClaudeFrame(parsedEvent, modelName, tokensAlreadyCoun
         if (finishReason || isTrailingUsageChunk) {
             isFinished = true;
         }
-        modelName = parsedEvent.model || modelName;
+        if (parsedEvent.model !== undefined && parsedEvent.model !== null) {
+            modelName = sanitizeSseModelName(parsedEvent.model, modelName, transMetaScans);
+        }
     }
 
     var sentStart = getVar("sent_message_start");
@@ -1148,7 +1919,9 @@ function handleTranscodedToClaudeFrame(parsedEvent, modelName, tokensAlreadyCoun
     }
 
     var outputChunks = [];
-    var msgId = parsedEvent.id ? parsedEvent.id.replace("chatcmpl-", "msg_") : "msg_stream";
+    var msgId = (parsedEvent.id !== undefined && parsedEvent.id !== null && parsedEvent.id !== "")
+        ? sanitizeSseId(parsedEvent.id, "chatcmpl-", "msg_", "msg_", transMetaScans)
+        : "msg_stream";
 
     if (!sentStart) {
         setVar("sent_message_start", "true");
@@ -1216,71 +1989,10 @@ function handleTranscodedToClaudeFrame(parsedEvent, modelName, tokensAlreadyCoun
         setVar("stream_tool_count", String(prevStreamToolCount));
         finishReason = "tool_use";
     } else if (openAiToolCalls && openAiToolCalls.length > 0) {
-        closeOpenClaudeThinkingAndTextBlocks(outputChunks);
-        var toolState = getOpenToolState();
-        var oaiToClaudeScans = [];
-        for (var tcIdx = 0; tcIdx < openAiToolCalls.length; tcIdx++) {
-            var oaiTc = openAiToolCalls[tcIdx];
-            if (!oaiTc) {
-                continue;
-            }
-            var rawOaiIdx = (oaiTc.index !== undefined && oaiTc.index !== null) ? parseInt(oaiTc.index, 10) : tcIdx;
-            if (isNaN(rawOaiIdx) || rawOaiIdx < 0) {
-                rawOaiIdx = tcIdx;
-            }
-            var mapKey = "k_" + rawOaiIdx;
-            var hasExistingKey = Object.prototype.hasOwnProperty.call(toolState.map, mapKey);
-            if (oaiTc.function && oaiTc.function.name) {
-                if (hasExistingKey) {
-                    outputChunks.push("event: content_block_stop\ndata: " + JSON.stringify({
-                        "type": "content_block_stop",
-                        "index": parseInt(toolState.map[mapKey], 10)
-                    }));
-                } else {
-                    toolState.order.push(mapKey);
-                }
-                var allocTcBlockIdx = parseInt(getVar("next_claude_block_idx") || "1", 10);
-                setVar("next_claude_block_idx", String(allocTcBlockIdx + 1));
-                toolState.map[mapKey] = allocTcBlockIdx;
-                hasExistingKey = true;
-                prevStreamToolCount++;
-                oaiToClaudeScans.push(" " + oaiTc.function.name + ": ");
-                var oaiToolStartBlock = {
-                    "type": "tool_use",
-                    "id": oaiTc.id || ("toolu_" + Math.random().toString(36).substring(2, 12)),
-                    "name": oaiTc.function.name,
-                    "input": {}
-                };
-                if (oaiTc.thought_signature) {
-                    oaiToolStartBlock.thought_signature = oaiTc.thought_signature;
-                }
-                outputChunks.push("event: content_block_start\ndata: " + JSON.stringify({
-                    "type": "content_block_start",
-                    "index": allocTcBlockIdx,
-                    "content_block": oaiToolStartBlock
-                }));
-            }
-            if (oaiTc.function && oaiTc.function.arguments) {
-                var targetClaudeIdx;
-                if (hasExistingKey) {
-                    targetClaudeIdx = parseInt(toolState.map[mapKey], 10);
-                } else {
-                    targetClaudeIdx = parseInt(getVar("next_claude_block_idx") || "1", 10);
-                    setVar("next_claude_block_idx", String(targetClaudeIdx + 1));
-                    toolState.map[mapKey] = targetClaudeIdx;
-                    toolState.order.push(mapKey);
-                }
-                oaiToClaudeScans.push(oaiTc.function.arguments);
-                outputChunks.push("event: content_block_delta\ndata: " + JSON.stringify({
-                    "type": "content_block_delta",
-                    "index": targetClaudeIdx,
-                    "delta": { "type": "input_json_delta", "partial_json": oaiTc.function.arguments }
-                }));
-            }
-        }
-        saveOpenToolState(toolState);
-        setVar("stream_tool_count", String(prevStreamToolCount));
-        toolScanText = oaiToClaudeScans.join("");
+        toolScanText = appendOpenAiToolCallsToClaude(outputChunks, openAiToolCalls, prevStreamToolCount);
+    }
+    if (transMetaScans.length > 0) {
+        toolScanText += (toolScanText ? " " : "") + transMetaScans.join(" ");
     }
     recordStreamOutChars(eventText.length + toolScanText.length);
 
@@ -1301,8 +2013,24 @@ function handleTranscodedToClaudeFrame(parsedEvent, modelName, tokensAlreadyCoun
         }
     }
 
+    var thinkingScanText = "";
+    if (wantThinkingStream && streamThoughts.length > 0) {
+        var thoughtScanParts = [];
+        for (var tsIdx = 0; tsIdx < streamThoughts.length; tsIdx++) {
+            if (streamThoughts[tsIdx] && streamThoughts[tsIdx].text) {
+                thoughtScanParts.push(streamThoughts[tsIdx].text);
+            }
+        }
+        if (thoughtScanParts.length > 0) {
+            thinkingScanText = thoughtScanParts.join("") + ((eventText || toolScanText) ? " " : "");
+            recordStreamOutChars(thinkingScanText.length);
+        }
+    }
+    updateArmorBuffer(thinkingScanText + eventText + toolScanText, isFinished);
+
     if ((readyForClaudeStop && !tokensAlreadyCounted) || isTrailingGemUsageOnly) {
-        emitStreamTokenVariables(transUncachedIn, transCacheRead, 0, completionTokens, transThinking);
+        var transUpstreamTotal = parseInt(getVar("saved_stream_upstream_total_tokens") || (parsedEvent.usageMetadata ? parsedEvent.usageMetadata.totalTokenCount : 0) || 0, 10);
+        emitStreamTokenVariables(transUncachedIn, transCacheRead, 0, completionTokens, transThinking, false, transUpstreamTotal);
     }
 
     if (frameState.hasSecondData) {
@@ -1315,7 +2043,6 @@ function handleTranscodedToClaudeFrame(parsedEvent, modelName, tokensAlreadyCoun
         setVar("response.event.current.content", outputChunks.length > 0 ? (outputChunks.join("\n\n") + "\n\n") : "");
     }
 
-    updateArmorBuffer(eventText + toolScanText, isFinished);
     return isFinished;
 }
 
@@ -1474,7 +2201,27 @@ function parseCoalescedSseEvents(text) {
 }
 
 function dispatchParsedSseEvent(parsedEvent, eventStr, eventType, frameState) {
-    if (!parsedEvent || typeof parsedEvent !== "object" || Array.isArray(parsedEvent)) {
+    if (Array.isArray(parsedEvent)) {
+        if (parsedEvent.length === 0) {
+            recordStreamOutChars(eventStr.length);
+            updateArmorBuffer(eventStr, true);
+            return;
+        }
+        for (var arrIdx = 0; arrIdx < parsedEvent.length; arrIdx++) {
+            var arrItem = parsedEvent[arrIdx];
+            var arrItemStr = JSON.stringify(arrItem);
+            if (arrItem && typeof arrItem === "object" && !Array.isArray(arrItem)) {
+                dispatchParsedSseEvent(arrItem, arrItemStr, eventType, frameState);
+            } else {
+                recordStreamOutChars(arrItemStr.length);
+                updateArmorBuffer(arrItemStr, true);
+            }
+        }
+        return;
+    }
+    if (!parsedEvent || typeof parsedEvent !== "object") {
+        recordStreamOutChars(eventStr.length);
+        updateArmorBuffer(eventStr, true);
         return;
     }
     var requestFormat = getVar("request_format") || "claude";
@@ -1546,17 +2293,84 @@ function applyStrictStreamArmorHold(originalRaw, frameState) {
     }
 }
 
+function findLineStartDataIndex(s) {
+    if (!s) {
+        return -1;
+    }
+    if (s.indexOf("data:") === 0) {
+        return 0;
+    }
+    var lfIdx = s.indexOf("\ndata:");
+    var crlfIdx = s.indexOf("\r\ndata:");
+    if (lfIdx === -1 && crlfIdx === -1) {
+        return -1;
+    }
+    if (lfIdx !== -1 && (crlfIdx === -1 || lfIdx < crlfIdx)) {
+        return lfIdx + 1;
+    }
+    return crlfIdx + 2;
+}
+
+function hasTrailingNonEmptyLine(s, afterPos) {
+    var nl = s.indexOf("\n", afterPos);
+    if (nl === -1) {
+        return false;
+    }
+    for (var i = nl + 1; i < s.length; i++) {
+        var ch = s.charAt(i);
+        if (ch !== "\r" && ch !== "\n" && ch !== " " && ch !== "\t") {
+            return true;
+        }
+    }
+    return false;
+}
+
+function normalizeSseLineEndingsAndBom(s) {
+    if (!s) {
+        return s;
+    }
+    var out = s;
+    if (out.charCodeAt(0) === 0xFEFF) {
+        out = out.substring(1);
+    }
+    if (out.indexOf("\r") !== -1) {
+        out = out.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    }
+    return out;
+}
+
+function isSseCommentOrBlankOnly(s) {
+    if (!s) {
+        return true;
+    }
+    var lines = s.split("\n");
+    for (var i = 0; i < lines.length; i++) {
+        var ln = lines[i];
+        if (ln.length === 0) {
+            continue;
+        }
+        if (ln.charAt(0) === ":") {
+            continue;
+        }
+        if (ln.trim().length === 0) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 var prevPartialCarry = getVar("sse_partial_carry");
-var effectiveRaw = prevPartialCarry ? (prevPartialCarry + (rawContent || "")) : rawContent;
+var normalizedRaw = normalizeSseLineEndingsAndBom(rawContent || "");
+var effectiveRaw = prevPartialCarry ? (prevPartialCarry + normalizedRaw) : normalizedRaw;
 if (prevPartialCarry) {
     remVar("sse_partial_carry");
 }
 
-var dataIdx = effectiveRaw ? effectiveRaw.indexOf("data:") : -1;
+var dataIdx = findLineStartDataIndex(effectiveRaw);
 if (effectiveRaw && dataIdx !== -1) {
     var hasSecondData = Boolean(prevPartialCarry) ||
-                        effectiveRaw.indexOf("\ndata:", dataIdx + 5) !== -1 ||
-                        effectiveRaw.indexOf("\r\ndata:", dataIdx + 5) !== -1;
+                        hasTrailingNonEmptyLine(effectiveRaw, dataIdx + 5);
     var frameState = {
         hasSecondData: hasSecondData,
         multiFrameOut: [],
@@ -1565,7 +2379,8 @@ if (effectiveRaw && dataIdx !== -1) {
     };
 
     if (!hasSecondData) {
-        var singleStr = effectiveRaw.substring(dataIdx + 5).trim();
+        var lineEnd = effectiveRaw.indexOf("\n", dataIdx + 5);
+        var singleStr = (lineEnd !== -1 ? effectiveRaw.substring(dataIdx + 5, lineEnd) : effectiveRaw.substring(dataIdx + 5)).trim();
         var singleEvtType = "";
         if (dataIdx > 0) {
             var hdrSlice = effectiveRaw.substring(0, dataIdx);
@@ -1578,16 +2393,23 @@ if (effectiveRaw && dataIdx !== -1) {
         if (singleStr === "[DONE]") {
             handleDoneSentinelFrame(frameState);
         } else if (singleStr) {
+            var singleParsed = null;
+            var singleParseFailed = false;
             try {
-                var singleParsed = JSON.parse(singleStr);
-                dispatchParsedSseEvent(singleParsed, singleStr, singleEvtType, frameState);
+                singleParsed = JSON.parse(singleStr);
             } catch (singleErr) {
+                singleParseFailed = true;
                 if (!endsWithBlankSseSeparator(effectiveRaw) && effectiveRaw.length <= 65536) {
                     setVar("sse_partial_carry", effectiveRaw);
                     setVar("response.event.current.content", "");
                     return;
                 }
+                recordStreamOutChars(singleStr.length);
+                updateArmorBuffer(singleStr, true);
                 print("JSON Error: " + singleErr);
+            }
+            if (!singleParseFailed) {
+                dispatchParsedSseEvent(singleParsed, singleStr, singleEvtType, frameState);
             }
         }
     } else {
@@ -1601,10 +2423,12 @@ if (effectiveRaw && dataIdx !== -1) {
             if (eventStr === "[DONE]") {
                 handleDoneSentinelFrame(frameState);
             } else {
+                var parsedEvent = null;
+                var multiParseFailed = false;
                 try {
-                    var parsedEvent = JSON.parse(eventStr);
-                    dispatchParsedSseEvent(parsedEvent, eventStr, evObj.evt, frameState);
+                    parsedEvent = JSON.parse(eventStr);
                 } catch (multiErr) {
+                    multiParseFailed = true;
                     var isLastEv = (fIdx === sseEvents.length - 1);
                     if (isLastEv && !evObj.completeBlock) {
                         var carryRaw = (evObj.evt ? ("event: " + evObj.evt + "\n") : "") + "data: " + eventStr;
@@ -1614,7 +2438,12 @@ if (effectiveRaw && dataIdx !== -1) {
                             break;
                         }
                     }
+                    recordStreamOutChars(eventStr.length);
+                    updateArmorBuffer(eventStr, true);
                     print("JSON Error: " + multiErr);
+                }
+                if (!multiParseFailed) {
+                    dispatchParsedSseEvent(parsedEvent, eventStr, evObj.evt, frameState);
                 }
             }
         }
@@ -1641,9 +2470,20 @@ if (effectiveRaw && dataIdx !== -1) {
     }
 
     applyStrictStreamArmorHold(rawContent, frameState);
-} else if (prevPartialCarry && effectiveRaw && effectiveRaw.length <= 65536 && !endsWithBlankSseSeparator(effectiveRaw)) {
-    setVar("sse_partial_carry", effectiveRaw);
-    setVar("response.event.current.content", "");
+} else if (effectiveRaw && !isSseCommentOrBlankOnly(effectiveRaw)) {
+    if (!endsWithBlankSseSeparator(effectiveRaw) && effectiveRaw.length <= 65536) {
+        setVar("sse_partial_carry", effectiveRaw);
+        setVar("response.event.current.content", "");
+    } else {
+        recordStreamOutChars(effectiveRaw.length);
+        updateArmorBuffer(effectiveRaw, true);
+        applyStrictStreamArmorHold(rawContent, {
+            hasSecondData: false,
+            multiFrameOut: [],
+            modifiedMultiFrame: false,
+            modifiedSingleFrame: false
+        });
+    }
 }
 
 })();

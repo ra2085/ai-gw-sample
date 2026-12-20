@@ -1,5 +1,5 @@
 /*
- * Copyright 2027 Google LLC
+ * Copyright 2026 Google LLC
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -145,6 +145,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       setExceptionVariables(sje, msgCtxt);
       if ("process_judge_response".equals(action)) {
         vars.set("judge_tier", "medium");
+        vars.set("judge_re_resolve_pending", "true");
         return ExecutionResult.SUCCESS;
       }
       flagMalformedJsonViolation(vars);
@@ -153,6 +154,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       setExceptionVariables(e, msgCtxt);
       if ("process_judge_response".equals(action)) {
         vars.set("judge_tier", "medium");
+        vars.set("judge_re_resolve_pending", "true");
         return ExecutionResult.SUCCESS;
       }
       flagInternalProcessingError(vars);
@@ -255,7 +257,8 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     }
   }
 
-  private static void validateMediaUriForGemini(String rawUri, String allowedGcsBuckets) {
+  private static void validateMediaUriForGemini(
+      String rawUri, String allowedGcsBuckets, String allowedMediaHosts) {
     if (rawUri == null || rawUri.isEmpty()) {
       return;
     }
@@ -264,14 +267,29 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       return;
     }
     if (u.regionMatches(true, 0, "gs://", 0, 5)) {
-      if (!GlobMatcher.isAllowedGcsUri(u, allowedGcsBuckets)) {
+      String rest = u.substring(5);
+      int slashIdx = rest.indexOf('/');
+      String authority = slashIdx != -1 ? rest.substring(0, slashIdx) : rest;
+      if (authority.indexOf('@') != -1
+          || authority.indexOf(':') != -1
+          || !GlobMatcher.isAllowedGcsUri(u, allowedGcsBuckets)) {
         throw new SecurityAccessDeniedException(
             "Access to Cloud Storage URI is not permitted without an explicit bucket allowlist.");
       }
       return;
     }
-    if (!GlobMatcher.isSafeUpstreamHttpsUrl(u, null)) {
+    if (!GlobMatcher.isSafeUpstreamHttpsUrl(u, allowedMediaHosts)) {
       throw new InvalidRequestViolationException("Invalid or disallowed external media URI.");
+    }
+  }
+
+  static void validateAndRejectVertexOpenAiExtensions(Map<String, Object> body) {
+    if (body == null) {
+      return;
+    }
+    if (body.get("extra_body") != null || body.get("google") != null) {
+      throw new InvalidRequestViolationException(
+          "Vertex AI extension fields ('extra_body', 'google') are not permitted on OpenAI-compatible endpoints.");
     }
   }
 
@@ -461,6 +479,14 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     vars.remove("request.header.x-goog-fieldmask");
     vars.remove("request.header.X-Goog-User-Project");
     vars.remove("request.header.x-goog-user-project");
+    vars.remove("request.header.X-Vertex-AI-LLM-Request-Type");
+    vars.remove("request.header.x-vertex-ai-llm-request-type");
+    vars.remove("request.header.X-Vertex-AI-LLM-Shared-Request-Type");
+    vars.remove("request.header.x-vertex-ai-llm-shared-request-type");
+    vars.remove("request.header.OpenAI-Organization");
+    vars.remove("request.header.openai-organization");
+    vars.remove("request.header.OpenAI-Project");
+    vars.remove("request.header.openai-project");
     if (vars.getNonEmpty("request.queryparam.fields") != null
         || vars.getNonEmpty("request.queryparam.$fields") != null) {
       throw new InvalidRequestViolationException(
@@ -577,13 +603,15 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     String pathSuffix = vars.getOrDefault("proxy.pathsuffix", "");
     String reqPathProj = null;
     if (!pathSuffix.isEmpty()) {
-      String lowerPath = pathSuffix.toLowerCase(Locale.ROOT);
-      if (lowerPath.contains("..") || lowerPath.contains("%2e") || lowerPath.contains("%2f")) {
-        throw new InvalidRequestViolationException("Path traversal in Vertex AI resource path is not permitted.");
+      if (GlobMatcher.containsUnsafeVertexPathChars(pathSuffix)
+          || GlobMatcher.hasMultipleProjectSegments(pathSuffix)) {
+        throw new InvalidRequestViolationException(
+            "Unsafe or percent-encoded characters in Vertex AI resource path are not permitted.");
       }
       reqPathProj = GlobMatcher.extractPathProject(pathSuffix);
     }
     String model = "unknown";
+    String pathModel = "unknown";
     String requestFormat = "gemini";
     boolean isStream = false;
     boolean isEmbeddings = false;
@@ -606,6 +634,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     Matcher match = GEMINI_PATH_MODEL_PATTERN.matcher(pathSuffix);
     if (match.find()) {
       model = match.group(1);
+      pathModel = model;
       String action = match.group(2);
       if ("streamRawPredict".equals(action)
           || ("streamGenerateContent".equals(action) && hasAltSse)) {
@@ -643,9 +672,58 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     }
     Map<String, Object> body = reqContent != null ? StrictJson.parseObject(reqContent, true) : null;
     String ccProj = null;
+    List<String> batchProjects = null;
+    boolean hasBodyModelField = false;
     if (body != null) {
+      if ("gemini".equals(requestFormat)) {
+        if (body.get("messages") != null || body.get("system") != null) {
+          throw new InvalidRequestViolationException(
+              "Claude/OpenAI fields ('messages', 'system') are not permitted on Gemini-format endpoints.");
+        }
+      } else if ("claude".equals(requestFormat)) {
+        if (body.get("contents") != null
+            || body.get("systemInstruction") != null
+            || body.get("system_instruction") != null
+            || body.get("content") != null
+            || body.get("requests") != null
+            || body.get("instances") != null) {
+          throw new InvalidRequestViolationException(
+              "Gemini-format fields are not permitted on Anthropic native endpoints.");
+        }
+      }
+
+      List<Object> bodyModelsList = GlobMatcher.asList(body.get("models"));
+      String firstModelsCand = null;
+      if (bodyModelsList != null && !bodyModelsList.isEmpty() && bodyModelsList.get(0) instanceof String) {
+        String cand0 = ((String) bodyModelsList.get(0)).trim();
+        if (!cand0.isEmpty()) {
+          firstModelsCand = cand0;
+        }
+      }
       if (body.get("model") instanceof String && !((String) body.get("model")).isEmpty()) {
-        model = (String) body.get("model");
+        hasBodyModelField = true;
+      }
+      if (pathSuffix.contains("/publishers/anthropic/")) {
+        if (bodyModelsList != null && !bodyModelsList.isEmpty()) {
+          if (firstModelsCand == null
+              || (!"unknown".equals(pathModel) && !firstModelsCand.equals(pathModel))) {
+            throw new InvalidRequestViolationException(
+                "Body 'models' override is not permitted on native Anthropic publisher paths.");
+          }
+        }
+        if (hasBodyModelField
+            && !"unknown".equals(pathModel)
+            && !((String) body.get("model")).equals(pathModel)) {
+          throw new InvalidRequestViolationException(
+              "Body 'model' override differing from URL path model is not permitted on native Anthropic publisher paths.");
+        }
+      }
+      String overrideModel =
+          firstModelsCand != null
+              ? firstModelsCand
+              : (hasBodyModelField ? (String) body.get("model") : null);
+      if (overrideModel != null && !overrideModel.isEmpty()) {
+        model = overrideModel;
         if (model.contains("embedding")) {
           isEmbeddings = true;
         }
@@ -672,14 +750,54 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         }
       }
 
-      if (body.get("cachedContent") instanceof String) {
-        String cc = ((String) body.get("cachedContent")).trim();
-        String lowerCc = cc.toLowerCase(Locale.ROOT);
-        if (lowerCc.contains("..") || lowerCc.contains("%2e")) {
+      if (body.get("stream") != null) {
+        if (!(body.get("stream") instanceof Boolean)) {
+          throw new InvalidRequestViolationException("Field 'stream' must be a JSON boolean.");
+        }
+        if (Boolean.TRUE.equals(body.get("stream")) && !isStream) {
+          throw new InvalidRequestViolationException(
+              "Field 'stream: true' is not permitted on non-streaming Vertex AI endpoints; use :streamGenerateContent?alt=sse or :streamRawPredict.");
+        }
+        if (pathSuffix.contains(":streamRawPredict") && Boolean.FALSE.equals(body.get("stream"))) {
+          throw new InvalidRequestViolationException(
+              "Field 'stream: false' is not permitted on :streamRawPredict endpoints.");
+        }
+      }
+
+      if (body.get("modelArmorConfig") != null || body.get("model_armor_config") != null) {
+        throw new SecurityAccessDeniedException(
+            "Caller-supplied 'modelArmorConfig' is not permitted; Model Armor is enforced by the gateway.");
+      }
+
+      boolean hasCamelCc = body.containsKey("cachedContent") && body.get("cachedContent") != null;
+      boolean hasSnakeCc = body.containsKey("cached_content") && body.get("cached_content") != null;
+      if (hasCamelCc && hasSnakeCc) {
+        throw new InvalidRequestViolationException(
+            "Duplicate camelCase 'cachedContent' and snake_case 'cached_content' fields are not permitted.");
+      }
+      Object rawCcObj = hasCamelCc ? body.get("cachedContent") : body.get("cached_content");
+      if (rawCcObj != null) {
+        if (!(rawCcObj instanceof String)) {
           throw new InvalidRequestViolationException("Invalid cachedContent resource identifier.");
         }
-        ccProj = GlobMatcher.extractPathProject(cc);
+        String cc = ((String) rawCcObj).trim();
+        if (!cc.isEmpty()) {
+          if (GlobMatcher.containsUnsafeVertexResourceChars(cc)
+              || GlobMatcher.hasMultipleProjectSegments(cc)) {
+            throw new InvalidRequestViolationException("Invalid cachedContent resource identifier.");
+          }
+          ccProj = GlobMatcher.extractPathProject(cc);
+          if (ccProj == null || ccProj.isEmpty()) {
+            throw new InvalidRequestViolationException("Invalid cachedContent resource identifier.");
+          }
+        }
       }
+    }
+
+    if (ccProj != null) {
+      vars.set("extracted_cached_content_proj", ccProj);
+    } else {
+      vars.remove("extracted_cached_content_proj");
     }
 
     if (reqPathProj != null || ccProj != null) {
@@ -691,10 +809,9 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           throw new SecurityAccessDeniedException(
               "Cross-project Vertex AI resource access ('" + reqPathProj + "') is not permitted.");
         }
-        vars.set("gemini_path_project_verified", "true");
       }
       if (ccProj != null
-          && !isAllowedPreResolveGeminiProject(
+          && !isAllowedPreResolveGeminiBodyProject(
               ccProj, expectedProj, model, vars, cachedCallerProj)) {
         throw new SecurityAccessDeniedException(
             "Cross-project cachedContent access ('" + ccProj + "') is not permitted.");
@@ -705,40 +822,55 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       boolean materializePrompt = shouldMaterializePromptText(vars, model);
       long[] totalPromptLen = new long[] { -1L };
       if ("claude".equals(requestFormat)) {
+        List<Object> anthropicMsgs = GlobMatcher.asList(body.get("messages"));
+        if (anthropicMsgs != null) {
+          validateMessageMediaBlocks(anthropicMsgs, vars);
+        }
         promptText = extractPromptFromParsedBody(body, totalPromptLen, materializePrompt);
       } else {
         String allowedGcsBuckets = "\0";
         StringBuilder sb = materializePrompt ? new StringBuilder() : null;
         for (String sysKey : GEMINI_SYSTEM_KEYS) {
           Object rawSys = body.get(sysKey);
+          if (rawSys == null) {
+            continue;
+          }
           if (rawSys instanceof String) {
             appendBoundedPromptLine(sb, totalPromptLen, (String) rawSys);
-          } else {
+          } else if (rawSys instanceof Map) {
             Map<String, Object> sysInstr = GlobMatcher.asMap(rawSys);
-            if (sysInstr != null) {
-              List<Object> sParts = GlobMatcher.asList(sysInstr.get("parts"));
-              if (sParts != null) {
-                for (Object spObj : sParts) {
-                  Map<String, Object> sp = GlobMatcher.asMap(spObj);
-                  if (sp != null && sp.get("text") != null) {
-                    appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(sp.get("text")));
-                  }
-                }
-              } else if (sysInstr.get("text") != null) {
-                appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(sysInstr.get("text")));
-              }
-            }
-          }
-        }
-        List<Object> contents = GlobMatcher.asList(body.get("contents"));
-        if (contents != null) {
-          for (Object cObj : contents) {
             allowedGcsBuckets =
                 scanGeminiContentMapForPromptAndMedia(
-                    GlobMatcher.asMap(cObj), sb, totalPromptLen, vars, allowedGcsBuckets);
+                    sysInstr, sb, totalPromptLen, vars, allowedGcsBuckets);
+            if (sysInstr.get("text") != null) {
+              appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(sysInstr.get("text")));
+            }
+          } else {
+            throw new InvalidRequestViolationException(
+                "Field '" + sysKey + "' must be a JSON string or object.");
           }
         }
-        Map<String, Object> singleContent = GlobMatcher.asMap(body.get("content"));
+        Object rawContentsObj = body.get("contents");
+        if (rawContentsObj != null && !(rawContentsObj instanceof List)) {
+          throw new InvalidRequestViolationException("Field 'contents' must be a JSON array.");
+        }
+        List<Object> contents = GlobMatcher.asList(rawContentsObj);
+        if (contents != null) {
+          for (Object cObj : contents) {
+            Map<String, Object> cMap = GlobMatcher.asMap(cObj);
+            if (cObj != null && cMap == null) {
+              throw new InvalidRequestViolationException("Each entry in 'contents' must be a JSON object.");
+            }
+            allowedGcsBuckets =
+                scanGeminiContentMapForPromptAndMedia(
+                    cMap, sb, totalPromptLen, vars, allowedGcsBuckets);
+          }
+        }
+        Object rawSingleContentObj = body.get("content");
+        if (rawSingleContentObj != null && !(rawSingleContentObj instanceof Map)) {
+          throw new InvalidRequestViolationException("Field 'content' must be a JSON object.");
+        }
+        Map<String, Object> singleContent = GlobMatcher.asMap(rawSingleContentObj);
         if (singleContent != null) {
           if (contents == null) {
             isEmbeddings = true;
@@ -747,7 +879,11 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
               scanGeminiContentMapForPromptAndMedia(
                   singleContent, sb, totalPromptLen, vars, allowedGcsBuckets);
         }
-        List<Object> batchRequests = GlobMatcher.asList(body.get("requests"));
+        Object rawBatchReqsObj = body.get("requests");
+        if (rawBatchReqsObj != null && !(rawBatchReqsObj instanceof List)) {
+          throw new InvalidRequestViolationException("Field 'requests' must be a JSON array.");
+        }
+        List<Object> batchRequests = GlobMatcher.asList(rawBatchReqsObj);
         if (batchRequests != null) {
           isEmbeddings = true;
           String batchExpectedProj = null;
@@ -755,51 +891,94 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           for (Object brObj : batchRequests) {
             Map<String, Object> br = GlobMatcher.asMap(brObj);
             if (br == null) {
+              if (brObj != null) {
+                throw new InvalidRequestViolationException("Each entry in 'requests' must be a JSON object.");
+              }
               continue;
             }
             if (br.get("model") instanceof String) {
               String brModel = ((String) br.get("model")).trim();
-              String lowerBrModel = brModel.toLowerCase(Locale.ROOT);
-              if (lowerBrModel.contains("..") || lowerBrModel.contains("%2e")) {
+              if (GlobMatcher.containsUnsafeVertexResourceChars(brModel)
+                  || GlobMatcher.hasMultipleProjectSegments(brModel)) {
                 throw new InvalidRequestViolationException("Invalid batch request model resource identifier.");
               }
               String brProj = GlobMatcher.extractPathProject(brModel);
               if (brProj != null) {
+                if (batchProjects == null) {
+                  batchProjects = new ArrayList<>();
+                }
+                if (!batchProjects.contains(brProj)) {
+                  batchProjects.add(brProj);
+                }
                 if (batchExpectedProj == null) {
                   batchExpectedProj = resolveGcpProjectId(vars, false);
                   batchCallerProj = new String[1];
                 }
-                if (!isAllowedPreResolveGeminiProject(
+                if (!isAllowedPreResolveGeminiBodyProject(
                     brProj, batchExpectedProj, model, vars, batchCallerProj)) {
                   throw new SecurityAccessDeniedException(
                       "Cross-project Vertex AI resource access ('" + brProj + "') is not permitted.");
                 }
               }
             }
+            Object rawBrContent = br.get("content");
+            if (rawBrContent != null && !(rawBrContent instanceof Map)) {
+              throw new InvalidRequestViolationException("Batch request 'content' must be a JSON object.");
+            }
             allowedGcsBuckets =
                 scanGeminiContentMapForPromptAndMedia(
-                    GlobMatcher.asMap(br.get("content")),
+                    GlobMatcher.asMap(rawBrContent),
                     sb,
                     totalPromptLen,
                     vars,
                     allowedGcsBuckets);
           }
         }
-        List<Object> instances = GlobMatcher.asList(body.get("instances"));
+        Object rawInstancesObj = body.get("instances");
+        if (rawInstancesObj != null && !(rawInstancesObj instanceof List)) {
+          throw new InvalidRequestViolationException("Field 'instances' must be a JSON array.");
+        }
+        List<Object> instances = GlobMatcher.asList(rawInstancesObj);
         if (instances != null) {
           isEmbeddings = true;
+          String[] lazyPredictGcs =
+              new String[] { "\0".equals(allowedGcsBuckets) ? null : allowedGcsBuckets };
+          String[] lazyPredictMedia = new String[] { null };
           for (Object instObj : instances) {
-            Map<String, Object> inst = GlobMatcher.asMap(instObj);
-            if (inst != null) {
-              if (inst.get("content") != null) {
-                appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(inst.get("content")));
-              } else if (inst.get("text") != null) {
-                appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(inst.get("text")));
-              }
-            }
+            scanPredictInstanceForPromptAndMedia(
+                instObj, sb, totalPromptLen, vars, lazyPredictGcs, lazyPredictMedia, false, 0);
+          }
+          if (lazyPredictGcs[0] != null) {
+            allowedGcsBuckets = lazyPredictGcs[0];
           }
         }
+        Object rawParamsObj = body.get("parameters");
+        if (rawParamsObj != null) {
+          if (!(rawParamsObj instanceof Map)) {
+            throw new InvalidRequestViolationException("Field 'parameters' must be a JSON object.");
+          }
+          String[] lazyParamGcs =
+              new String[] { "\0".equals(allowedGcsBuckets) ? null : allowedGcsBuckets };
+          String[] lazyParamMedia = new String[] { null };
+          scanPredictInstanceForPromptAndMedia(
+              rawParamsObj, sb, totalPromptLen, vars, lazyParamGcs, lazyParamMedia, false, 0);
+          if (lazyParamGcs[0] != null) {
+            allowedGcsBuckets = lazyParamGcs[0];
+          }
+        }
+        extractPromptFromStructuredControls(body, sb, totalPromptLen);
         promptText = sb != null ? sb.toString() : null;
+      }
+      if (body.get("tools") != null) {
+        if (batchProjects == null) {
+          batchProjects = new ArrayList<>();
+        }
+        validateVertexToolsForIam(body.get("tools"), vars, model, null, batchProjects);
+      }
+      if (batchProjects != null && !batchProjects.isEmpty()) {
+        vars.set("extracted_batch_projects", String.join(",", batchProjects));
+      } else {
+        vars.remove("extracted_batch_projects");
       }
       vars.set("prompt_char_len", String.valueOf(Math.max(0L, totalPromptLen[0])));
 
@@ -814,10 +993,15 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
               || body.get("reasoning_effort") != null)) {
         mutatedNativeBody |= normalizeAnthropicThinkingForModel(body, model);
       }
+      boolean stripNativeModelField = "gemini".equals(requestFormat) && hasBodyModelField;
       if (mutatedNativeBody
+          || stripNativeModelField
           || body.containsKey("plugins")
           || body.containsKey("models")
           || body.containsKey("provider")) {
+        if (stripNativeModelField) {
+          body.remove("model");
+        }
         body.remove("plugins");
         body.remove("models");
         body.remove("provider");
@@ -829,6 +1013,11 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       promptText = null;
     }
 
+    if (!"unknown".equals(pathModel)) {
+      vars.set("path_extracted_model", pathModel);
+    } else {
+      vars.remove("path_extracted_model");
+    }
     vars.set("model", model);
     vars.set("stream", Boolean.valueOf(isStream));
     if (isJsonArrayStream) {
@@ -843,6 +1032,156 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     vars.set("request_format", requestFormat);
   }
 
+  private static boolean isPredictMediaUriKey(String lowerKey) {
+    return "gcsuri".equals(lowerKey)
+        || "gcs_uri".equals(lowerKey)
+        || "storageuri".equals(lowerKey)
+        || "storage_uri".equals(lowerKey)
+        || "outputgcsuri".equals(lowerKey)
+        || "output_gcs_uri".equals(lowerKey)
+        || "outputuri".equals(lowerKey)
+        || "output_uri".equals(lowerKey)
+        || "destinationuri".equals(lowerKey)
+        || "destination_uri".equals(lowerKey)
+        || "inputgcsuri".equals(lowerKey)
+        || "input_gcs_uri".equals(lowerKey)
+        || "inputuri".equals(lowerKey)
+        || "input_uri".equals(lowerKey)
+        || "fileuri".equals(lowerKey)
+        || "file_uri".equals(lowerKey)
+        || "uri".equals(lowerKey)
+        || "url".equals(lowerKey)
+        || "image_url".equals(lowerKey)
+        || "imageurl".equals(lowerKey)
+        || "video_url".equals(lowerKey)
+        || "videourl".equals(lowerKey)
+        || "audio_url".equals(lowerKey)
+        || "audiourl".equals(lowerKey)
+        || "file_data".equals(lowerKey)
+        || "filedata".equals(lowerKey)
+        || "source_uri".equals(lowerKey)
+        || "sourceuri".equals(lowerKey);
+  }
+
+  private static boolean isPredictPromptTextKey(String lowerKey) {
+    return "content".equals(lowerKey)
+        || "text".equals(lowerKey)
+        || "prompt".equals(lowerKey)
+        || "negativeprompt".equals(lowerKey)
+        || "negative_prompt".equals(lowerKey);
+  }
+
+  private static boolean isPredictMediaContainerKey(String lowerKey) {
+    return "image".equals(lowerKey)
+        || "images".equals(lowerKey)
+        || "video".equals(lowerKey)
+        || "videos".equals(lowerKey)
+        || "audio".equals(lowerKey)
+        || "file".equals(lowerKey)
+        || "files".equals(lowerKey)
+        || "document".equals(lowerKey)
+        || "documents".equals(lowerKey)
+        || "media".equals(lowerKey)
+        || "source".equals(lowerKey)
+        || "filedata".equals(lowerKey)
+        || "file_data".equals(lowerKey);
+  }
+
+  private static boolean looksLikeExternalMediaUri(String raw) {
+    if (raw == null) {
+      return false;
+    }
+    String s = raw.trim();
+    if (s.isEmpty() || s.regionMatches(true, 0, "data:", 0, 5)) {
+      return false;
+    }
+    return s.regionMatches(true, 0, "gs://", 0, 5)
+        || s.regionMatches(true, 0, "http://", 0, 7)
+        || s.regionMatches(true, 0, "https://", 0, 8)
+        || s.regionMatches(true, 0, "file://", 0, 7)
+        || s.regionMatches(true, 0, "ftp://", 0, 6)
+        || s.regionMatches(true, 0, "gopher://", 0, 9)
+        || s.regionMatches(true, 0, "dict://", 0, 7)
+        || s.regionMatches(true, 0, "ldap://", 0, 7)
+        || s.regionMatches(true, 0, "sftp://", 0, 7)
+        || s.regionMatches(true, 0, "tftp://", 0, 7)
+        || s.startsWith("//");
+  }
+
+  private static void scanPredictInstanceForPromptAndMedia(
+      Object node,
+      StringBuilder sb,
+      long[] totalPromptLen,
+      VarCache vars,
+      String[] lazyGcsBuckets,
+      String[] lazyMediaHosts,
+      boolean insideMediaContainer,
+      int depth) {
+    if (node == null) {
+      return;
+    }
+    if (depth > 6) {
+      throw new InvalidRequestViolationException(
+          "Predict instance nesting depth exceeds maximum allowed limit.");
+    }
+    if (node instanceof Map) {
+      for (Map.Entry<?, ?> entry : ((Map<?, ?>) node).entrySet()) {
+        String key = entry.getKey() != null ? String.valueOf(entry.getKey()) : "";
+        String lowerKey = key.toLowerCase(Locale.ROOT);
+        Object val = entry.getValue();
+        if (val == null) {
+          continue;
+        }
+        boolean childIsMedia = insideMediaContainer || isPredictMediaContainerKey(lowerKey);
+        if (val instanceof String) {
+          String strVal = (String) val;
+          String trimmed = strVal.trim();
+          boolean isPromptKey = isPredictPromptTextKey(lowerKey);
+          if (!trimmed.isEmpty() && !trimmed.regionMatches(true, 0, "data:", 0, 5)) {
+            if (isPredictMediaUriKey(lowerKey)
+                || ((!isPromptKey && !"title".equals(lowerKey)) && looksLikeExternalMediaUri(trimmed))
+                || (childIsMedia && looksLikeExternalMediaUri(trimmed))) {
+              validateMediaUriForGemini(
+                  trimmed,
+                  resolveAllowedGcsBuckets(vars, lazyGcsBuckets),
+                  resolveAllowedMediaHosts(vars, lazyMediaHosts));
+            }
+          }
+          if (isPromptKey) {
+            appendBoundedPromptLine(sb, totalPromptLen, strVal);
+          }
+        } else if (val instanceof Map || val instanceof List) {
+          scanPredictInstanceForPromptAndMedia(
+              val, sb, totalPromptLen, vars, lazyGcsBuckets, lazyMediaHosts, childIsMedia, depth + 1);
+        }
+      }
+    } else if (node instanceof List) {
+      for (Object item : (List<?>) node) {
+        if (item instanceof String) {
+          String trimmed = ((String) item).trim();
+          if (!trimmed.isEmpty()
+              && !trimmed.regionMatches(true, 0, "data:", 0, 5)
+              && looksLikeExternalMediaUri(trimmed)) {
+            validateMediaUriForGemini(
+                trimmed,
+                resolveAllowedGcsBuckets(vars, lazyGcsBuckets),
+                resolveAllowedMediaHosts(vars, lazyMediaHosts));
+          }
+        } else if (item instanceof Map || item instanceof List) {
+          scanPredictInstanceForPromptAndMedia(
+              item,
+              sb,
+              totalPromptLen,
+              vars,
+              lazyGcsBuckets,
+              lazyMediaHosts,
+              insideMediaContainer,
+              depth + 1);
+        }
+      }
+    }
+  }
+
   private String scanGeminiContentMapForPromptAndMedia(
       Map<String, Object> c,
       StringBuilder sb,
@@ -852,48 +1191,128 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     if (c == null) {
       return allowedGcsBuckets;
     }
-    List<Object> parts = GlobMatcher.asList(c.get("parts"));
+    Object rawPartsObj = c.get("parts");
+    if (rawPartsObj != null && !(rawPartsObj instanceof List)) {
+      throw new InvalidRequestViolationException("Field 'parts' must be a JSON array.");
+    }
+    List<Object> parts = GlobMatcher.asList(rawPartsObj);
     if (parts == null) {
       return allowedGcsBuckets;
     }
+    String[] lazyGcs =
+        new String[] { "\0".equals(allowedGcsBuckets) ? null : allowedGcsBuckets };
+    String[] lazyMedia = new String[] { null };
+    scanGeminiPartsListForPromptAndMedia(parts, sb, totalPromptLen, vars, lazyGcs, lazyMedia, 0);
+    return lazyGcs[0] != null ? lazyGcs[0] : allowedGcsBuckets;
+  }
+
+  private void scanGeminiPartsListForPromptAndMedia(
+      List<?> parts,
+      StringBuilder sb,
+      long[] totalPromptLen,
+      VarCache vars,
+      String[] lazyGcsBuckets,
+      String[] lazyMediaHosts,
+      int depth) {
+    if (parts == null) {
+      return;
+    }
+    if (depth > 3) {
+      throw new InvalidRequestViolationException(
+          "Gemini content part nesting depth exceeds maximum allowed limit.");
+    }
     for (Object ptObj : parts) {
       Map<String, Object> pt = GlobMatcher.asMap(ptObj);
-      if (pt == null || Boolean.TRUE.equals(pt.get("thought"))) {
+      if (pt == null) {
+        if (ptObj != null) {
+          throw new InvalidRequestViolationException("Each entry in 'parts' must be a JSON object.");
+        }
         continue;
       }
+      // Always validate media URIs (both camelCase and proto3 snake_case) regardless of 'thought'
+      for (String fdKey : new String[] {"fileData", "file_data"}) {
+        if (pt.get(fdKey) instanceof Map) {
+          Map<String, Object> fd = GlobMatcher.asMap(pt.get(fdKey));
+          if (fd != null) {
+            for (String uriKey : new String[] {"fileUri", "file_uri"}) {
+              String fUri = GlobMatcher.asString(fd.get(uriKey));
+              if (fUri != null && !fUri.isEmpty()) {
+                validateMediaUriForGemini(
+                    fUri,
+                    resolveAllowedGcsBuckets(vars, lazyGcsBuckets),
+                    resolveAllowedMediaHosts(vars, lazyMediaHosts));
+              }
+            }
+          }
+        }
+      }
+      // Scan untrusted client-supplied text/tool/code payloads even if 'thought: true' is set
       if (pt.get("text") != null) {
         appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(pt.get("text")));
       }
-      if (pt.get("fileData") instanceof Map) {
-        Map<String, Object> fd = GlobMatcher.asMap(pt.get("fileData"));
-        String fUri = fd != null ? GlobMatcher.asString(fd.get("fileUri")) : null;
-        if (fUri != null && !fUri.isEmpty()) {
-          if ("\0".equals(allowedGcsBuckets)) {
-            allowedGcsBuckets =
-                vars.firstNonEmptyKey(
-                    "apiproduct.allowed_gcs_buckets",
-                    "verifyapikey.VA-ApiKey.apiproduct.allowed_gcs_buckets",
-                    "propertyset.config.allowed_gcs_buckets");
+      for (String idKey : new String[] {"inlineData", "inline_data"}) {
+        if (pt.get(idKey) instanceof Map) {
+          extractTextFromGeminiInlineData(GlobMatcher.asMap(pt.get(idKey)), sb, totalPromptLen);
+        }
+      }
+      for (String frKey : new String[] {"functionResponse", "function_response"}) {
+        if (pt.get(frKey) instanceof Map) {
+          Map<String, Object> frMap = GlobMatcher.asMap(pt.get(frKey));
+          if (frMap != null && frMap.get("parts") != null) {
+            if (!(frMap.get("parts") instanceof List)) {
+              throw new InvalidRequestViolationException(
+                  "Field '" + frKey + ".parts' must be a JSON array.");
+            }
+            scanGeminiPartsListForPromptAndMedia(
+                (List<?>) frMap.get("parts"),
+                sb,
+                totalPromptLen,
+                vars,
+                lazyGcsBuckets,
+                lazyMediaHosts,
+                depth + 1);
           }
-          validateMediaUriForGemini(fUri, allowedGcsBuckets);
+          if (sb != null && sb.length() < MAX_ARMOR_SCAN_CHARS) {
+            appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(pt.get(frKey)));
+          } else {
+            long est = estimateJsonCharLength(pt.get(frKey), 0, 10_000_000L);
+            totalPromptLen[0] = (totalPromptLen[0] < 0L ? est : totalPromptLen[0] + est);
+          }
         }
       }
-      if (pt.get("functionResponse") instanceof Map) {
-        if (sb != null && sb.length() < MAX_ARMOR_SCAN_CHARS) {
-          appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(pt.get("functionResponse")));
-        } else {
-          totalPromptLen[0] = (totalPromptLen[0] < 0L ? 32L : totalPromptLen[0] + 32L);
+      for (String fcKey : new String[] {"functionCall", "function_call"}) {
+        if (pt.get(fcKey) instanceof Map) {
+          if (sb != null && sb.length() < MAX_ARMOR_SCAN_CHARS) {
+            appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(pt.get(fcKey)));
+          } else {
+            long est = estimateJsonCharLength(pt.get(fcKey), 0, 10_000_000L);
+            totalPromptLen[0] = (totalPromptLen[0] < 0L ? est : totalPromptLen[0] + est);
+          }
         }
       }
-      if (pt.get("functionCall") instanceof Map) {
-        if (sb != null && sb.length() < MAX_ARMOR_SCAN_CHARS) {
-          appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(pt.get("functionCall")));
-        } else {
-          totalPromptLen[0] = (totalPromptLen[0] < 0L ? 32L : totalPromptLen[0] + 32L);
+      for (String ecKey : new String[] {"executableCode", "executable_code"}) {
+        if (pt.get(ecKey) instanceof Map) {
+          Map<String, Object> ecMap = GlobMatcher.asMap(pt.get(ecKey));
+          Object codeObj = ecMap != null ? ecMap.get("code") : null;
+          if (codeObj != null) {
+            appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(codeObj));
+          } else {
+            appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(pt.get(ecKey)));
+          }
+        }
+      }
+      for (String cerKey : new String[] {"codeExecutionResult", "code_execution_result"}) {
+        if (pt.get(cerKey) instanceof Map) {
+          Map<String, Object> cerMap = GlobMatcher.asMap(pt.get(cerKey));
+          Object outObj = cerMap != null ? cerMap.get("output") : null;
+          if (outObj != null) {
+            appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(outObj));
+          } else {
+            appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(pt.get(cerKey)));
+          }
         }
       }
     }
-    return allowedGcsBuckets;
   }
 
   // =========================================================================
@@ -915,6 +1334,29 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
 
     if (reqContent != null) {
       Map<String, Object> body = StrictJson.parseObject(reqContent, true);
+      if (body.get("contents") != null
+          || body.get("systemInstruction") != null
+          || body.get("system_instruction") != null
+          || body.get("cachedContent") != null
+          || body.get("cached_content") != null) {
+        throw new InvalidRequestViolationException(
+            "Gemini-format fields ('contents', 'systemInstruction', 'cachedContent') are not permitted on OpenAI endpoints.");
+      }
+      validateAndRejectVertexOpenAiExtensions(body);
+      if (body.get("messages") != null && body.get("input") != null) {
+        throw new InvalidRequestViolationException(
+            "Request cannot contain both 'messages' and 'input' fields.");
+      }
+      if (isEmbeddings) {
+        if (body.get("messages") != null || body.get("system") != null) {
+          throw new InvalidRequestViolationException(
+              "Chat fields ('messages', 'system') are not permitted on the /v1/embeddings endpoint.");
+        }
+        if (body.get("input") == null) {
+          throw new InvalidRequestViolationException(
+              "The /v1/embeddings endpoint requires an 'input' field.");
+        }
+      }
       if (body.get("model") != null) {
         String rawModel = String.valueOf(body.get("model"));
         int slashIdx = rawModel.indexOf('/');
@@ -929,6 +1371,9 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         } else {
           model = rawModel;
         }
+      }
+      if (body.get("tools") != null) {
+        validateVertexToolsForIam(body.get("tools"), vars, model, null, null);
       }
 
       List<Object> plugins = GlobMatcher.asList(body.get("plugins"));
@@ -947,7 +1392,15 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         }
       }
 
-      if (Boolean.TRUE.equals(body.get("stream"))) {
+      Object rawStreamObj = body.get("stream");
+      if (rawStreamObj != null && !(rawStreamObj instanceof Boolean)) {
+        throw new InvalidRequestViolationException("Field 'stream' must be a JSON boolean.");
+      }
+      if (Boolean.TRUE.equals(rawStreamObj)) {
+        if (isEmbeddings) {
+          throw new InvalidRequestViolationException(
+              "Streaming ('stream: true') is not supported on the /v1/embeddings endpoint.");
+        }
         isStream = true;
         Map<String, Object> sOpts = GlobMatcher.asMap(body.get("stream_options"));
         if (sOpts != null
@@ -960,8 +1413,25 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       boolean materializePrompt = shouldMaterializePromptText(vars, model);
       StringBuilder sb = materializePrompt ? new StringBuilder() : null;
       long[] totalPromptLen = new long[] { -1L };
+      Object topSysObj = body.get("system");
+      if (topSysObj instanceof String) {
+        appendBoundedPromptLine(sb, totalPromptLen, (String) topSysObj);
+      } else if (topSysObj instanceof List) {
+        for (Object sItem : (List<?>) topSysObj) {
+          if (sItem instanceof String) {
+            appendBoundedPromptLine(sb, totalPromptLen, (String) sItem);
+          } else if (sItem instanceof Map && ((Map<?, ?>) sItem).get("text") != null) {
+            appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(((Map<?, ?>) sItem).get("text")));
+          } else if (sItem != null) {
+            appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(sItem));
+          }
+        }
+      } else if (topSysObj != null) {
+        appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(topSysObj));
+      }
       List<Object> messages = GlobMatcher.asList(body.get("messages"));
       if (messages != null) {
+        validateMessageMediaBlocks(messages, vars);
         for (Object mObj : messages) {
           Map<String, Object> m = GlobMatcher.asMap(mObj);
           if (m == null) {
@@ -971,12 +1441,26 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           if (content instanceof String) {
             appendBoundedPromptLine(sb, totalPromptLen, (String) content);
           } else if (content instanceof List) {
-            for (Object bObj : (List<?>) content) {
-              Map<String, Object> b = GlobMatcher.asMap(bObj);
-              if (b != null && b.get("text") != null) {
-                appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(b.get("text")));
-              }
-            }
+            extractPromptFromContentBlocks((List<?>) content, sb, totalPromptLen, 0);
+          } else if (content != null) {
+            appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(content));
+          }
+          if (m.get("refusal") != null) {
+            Object refObj = m.get("refusal");
+            appendBoundedPromptLine(
+                sb,
+                totalPromptLen,
+                refObj instanceof String ? (String) refObj : StrictJson.stringify(refObj));
+          }
+          Map<String, Object> legacyFn = GlobMatcher.asMap(m.get("function_call"));
+          if (legacyFn != null) {
+            String lfName = legacyFn.get("name") != null ? String.valueOf(legacyFn.get("name")) : "function";
+            Object lfArgsObj = legacyFn.get("arguments");
+            String lfArgs =
+                lfArgsObj == null
+                    ? ""
+                    : (lfArgsObj instanceof String ? (String) lfArgsObj : StrictJson.stringify(lfArgsObj));
+            appendBoundedPromptLine(sb, totalPromptLen, lfName + ": " + lfArgs);
           }
           List<Object> toolCalls = GlobMatcher.asList(m.get("tool_calls"));
           if (toolCalls != null) {
@@ -995,6 +1479,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
             }
           }
         }
+        extractPromptFromStructuredControls(body, sb, totalPromptLen);
       } else if (body.get("input") != null) {
         isEmbeddings = true;
         isStream = false;
@@ -1056,11 +1541,27 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     }
 
     Map<String, Object> body = StrictJson.parseObject(reqContent, true);
+    if (body.get("contents") != null
+        || body.get("systemInstruction") != null
+        || body.get("system_instruction") != null
+        || body.get("cachedContent") != null
+        || body.get("cached_content") != null) {
+      throw new InvalidRequestViolationException(
+          "Gemini-format fields ('contents', 'systemInstruction', 'cachedContent') are not permitted on Claude endpoints.");
+    }
+    if (body.get("input") != null) {
+      throw new InvalidRequestViolationException(
+          "Field 'input' is not permitted on Claude /v1/messages endpoints; use /v1/embeddings for embedding requests.");
+    }
     String resolvedClaudeModel = null;
     Object rawModelObj = body.get("model");
     if (rawModelObj != null) {
       String rawModel = String.valueOf(rawModelObj);
       if (!rawModel.isEmpty()) {
+        if (rawModel.toLowerCase(Locale.ROOT).contains("embedding")) {
+          throw new InvalidRequestViolationException(
+              "Embedding models are not supported on the Claude /v1/messages endpoint; use /v1/embeddings.");
+        }
         resolvedClaudeModel = rawModel;
         vars.set("model", rawModel);
         int slashIdx = rawModel.indexOf('/');
@@ -1073,7 +1574,11 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       }
     }
 
-    boolean isStream = Boolean.TRUE.equals(body.get("stream"));
+    Object rawClaudeStream = body.get("stream");
+    if (rawClaudeStream != null && !(rawClaudeStream instanceof Boolean)) {
+      throw new InvalidRequestViolationException("Field 'stream' must be a JSON boolean.");
+    }
+    boolean isStream = Boolean.TRUE.equals(rawClaudeStream);
     vars.set("stream", Boolean.valueOf(isStream));
 
     List<Object> plugins = GlobMatcher.asList(body.get("plugins"));
@@ -1097,6 +1602,11 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           }
         }
       }
+    }
+
+    List<Object> claudeMsgs = GlobMatcher.asList(body.get("messages"));
+    if (claudeMsgs != null) {
+      validateMessageMediaBlocks(claudeMsgs, vars);
     }
 
     boolean materializePrompt = shouldMaterializePromptText(vars, resolvedClaudeModel);
@@ -1187,9 +1697,15 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           Object t = ((Map<?, ?>) sItem).get("text");
           if (t != null) {
             appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(t));
+          } else {
+            appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(sItem));
           }
+        } else if (sItem != null) {
+          appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(sItem));
         }
       }
+    } else if (sysObj != null) {
+      appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(sysObj));
     }
 
     List<Object> messages = GlobMatcher.asList(body.get("messages"));
@@ -1203,40 +1719,26 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         if (content instanceof String) {
           appendBoundedPromptLine(sb, totalPromptLen, (String) content);
         } else if (content instanceof List) {
-          for (Object bObj : (List<?>) content) {
-            Map<String, Object> b = GlobMatcher.asMap(bObj);
-            if (b == null) {
-              continue;
-            }
-            String bType = GlobMatcher.asString(b.get("type"));
-            if (!"thinking".equals(bType) && b.get("text") != null) {
-              appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(b.get("text")));
-            } else if ("tool_result".equals(bType)) {
-              Object trContent = b.get("content");
-              if (trContent instanceof String) {
-                appendBoundedPromptLine(sb, totalPromptLen, (String) trContent);
-              } else if (trContent instanceof List) {
-                for (Object trbObj : (List<?>) trContent) {
-                  Map<String, Object> trb = GlobMatcher.asMap(trbObj);
-                  if (trb != null && trb.get("text") != null) {
-                    appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(trb.get("text")));
-                  }
-                }
-              }
-            } else if ("tool_use".equals(bType) && b.get("input") != null) {
-              if (sb != null && sb.length() < MAX_ARMOR_SCAN_CHARS) {
-                appendBoundedPromptLine(
-                    sb, totalPromptLen, String.valueOf(b.get("name")) + ": " + StrictJson.stringify(b.get("input")));
-              } else {
-                totalPromptLen[0] = (totalPromptLen[0] < 0L ? 32L : totalPromptLen[0] + 32L);
-              }
-            } else if ("document".equals(bType)) {
-              Map<String, Object> docSrc = GlobMatcher.asMap(b.get("source"));
-              if (docSrc != null && "text".equals(docSrc.get("type")) && docSrc.get("data") instanceof String) {
-                appendBoundedPromptLine(sb, totalPromptLen, (String) docSrc.get("data"));
-              }
-            }
-          }
+          extractPromptFromContentBlocks((List<?>) content, sb, totalPromptLen, 0);
+        } else if (content != null) {
+          appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(content));
+        }
+        if (m.get("refusal") != null) {
+          Object refObj = m.get("refusal");
+          appendBoundedPromptLine(
+              sb,
+              totalPromptLen,
+              refObj instanceof String ? (String) refObj : StrictJson.stringify(refObj));
+        }
+        Map<String, Object> legacyFn = GlobMatcher.asMap(m.get("function_call"));
+        if (legacyFn != null) {
+          String lfName = legacyFn.get("name") != null ? String.valueOf(legacyFn.get("name")) : "function";
+          Object lfArgsObj = legacyFn.get("arguments");
+          String lfArgs =
+              lfArgsObj == null
+                  ? ""
+                  : (lfArgsObj instanceof String ? (String) lfArgsObj : StrictJson.stringify(lfArgsObj));
+          appendBoundedPromptLine(sb, totalPromptLen, lfName + ": " + lfArgs);
         }
         List<Object> toolCalls = GlobMatcher.asList(m.get("tool_calls"));
         if (toolCalls != null) {
@@ -1256,7 +1758,293 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         }
       }
     }
+    extractPromptFromStructuredControls(body, sb, totalPromptLen);
     return sb != null ? sb.toString() : null;
+  }
+
+  static String normalizeMimeType(String mime) {
+    if (mime == null) {
+      return "";
+    }
+    String lm = mime.trim().toLowerCase(Locale.ROOT);
+    int semi = lm.indexOf(';');
+    if (semi != -1) {
+      lm = lm.substring(0, semi).trim();
+    }
+    return lm;
+  }
+
+  static boolean isTextInlineDataMime(String mime) {
+    String lm = normalizeMimeType(mime);
+    if (lm.isEmpty()) {
+      return true;
+    }
+    return lm.startsWith("text/")
+        || lm.equals("application/json")
+        || lm.equals("application/xml")
+        || lm.equals("application/javascript")
+        || lm.equals("application/x-yaml")
+        || lm.equals("application/yaml")
+        || lm.equals("application/csv")
+        || lm.endsWith("+json")
+        || lm.endsWith("+xml");
+  }
+
+  private static boolean isMostlyPrintableText(String s) {
+    if (s == null || s.isEmpty()) {
+      return false;
+    }
+    int len = Math.min(s.length(), 256);
+    int bad = 0;
+    for (int i = 0; i < len; i++) {
+      char c = s.charAt(i);
+      if (c == '\uFFFD' || (c < 0x20 && c != '\n' && c != '\r' && c != '\t')) {
+        bad++;
+      }
+    }
+    return bad * 10 <= len;
+  }
+
+  private static long estimateJsonCharLength(Object node, int depth, long maxCap) {
+    if (node == null || maxCap <= 0L) {
+      return 4L;
+    }
+    if (depth > 32) {
+      return maxCap;
+    }
+    if (node instanceof String) {
+      return Math.min(maxCap, ((String) node).length() + 2L);
+    }
+    if (node instanceof Number || node instanceof Boolean) {
+      return String.valueOf(node).length();
+    }
+    if (node instanceof Map) {
+      long sum = 2L;
+      for (Map.Entry<?, ?> e : ((Map<?, ?>) node).entrySet()) {
+        if (e.getKey() != null) {
+          sum += String.valueOf(e.getKey()).length() + 4L;
+        }
+        if (sum >= maxCap) {
+          return maxCap;
+        }
+        sum += estimateJsonCharLength(e.getValue(), depth + 1, maxCap - sum);
+        if (sum >= maxCap) {
+          return maxCap;
+        }
+      }
+      return sum;
+    }
+    if (node instanceof List) {
+      long sum = 2L;
+      for (Object item : (List<?>) node) {
+        if (sum >= maxCap) {
+          return maxCap;
+        }
+        sum += estimateJsonCharLength(item, depth + 1, maxCap - sum) + 1L;
+        if (sum >= maxCap) {
+          return maxCap;
+        }
+      }
+      return sum;
+    }
+    return Math.min(maxCap, String.valueOf(node).length());
+  }
+
+  private static boolean isCanonicalBase64DataUriHeader(String header) {
+    if (header == null || header.isEmpty()) {
+      return false;
+    }
+    String[] parts = header.split(";");
+    for (int i = 1; i < parts.length; i++) {
+      if ("base64".equalsIgnoreCase(parts[i].trim())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static String decodeBase64TextForScan(String rawData, String mime) {
+    return decodeBase64TextForScan(rawData, mime, null, false);
+  }
+
+  static String decodeBase64TextForScan(
+      String rawData, String mime, boolean[] truncated, boolean failClosedOnDecodeError) {
+    if (rawData == null || rawData.isEmpty()) {
+      return null;
+    }
+    String normMime = normalizeMimeType(mime);
+    if (!isTextInlineDataMime(normMime)) {
+      return null;
+    }
+    // Strip ASCII whitespace and normalize URL-safe Base64 before slicing; track overflow past 49,152 chars.
+    StringBuilder clean = new StringBuilder(Math.min(rawData.length(), 49152));
+    boolean overflowed = false;
+    for (int i = 0; i < rawData.length(); i++) {
+      char c = rawData.charAt(i);
+      if (c == ' ' || c == '\n' || c == '\r' || c == '\t') {
+        continue;
+      }
+      if (clean.length() >= 49152) {
+        overflowed = true;
+        break;
+      }
+      if (c == '-') {
+        clean.append('+');
+      } else if (c == '_') {
+        clean.append('/');
+      } else {
+        clean.append(c);
+      }
+    }
+    if (overflowed && truncated != null && truncated.length > 0) {
+      truncated[0] = true;
+    }
+    if (clean.length() == 0) {
+      return null;
+    }
+    try {
+      String toDecode;
+      if (overflowed) {
+        int capLen = clean.length() - (clean.length() % 4);
+        toDecode = clean.substring(0, capLen);
+      } else {
+        int rem = clean.length() % 4;
+        if (rem == 1) {
+          throw new IllegalArgumentException("Invalid Base64 length.");
+        } else if (rem == 2) {
+          clean.append("==");
+        } else if (rem == 3) {
+          clean.append('=');
+        }
+        toDecode = clean.toString();
+      }
+      if (toDecode.isEmpty()) {
+        if (failClosedOnDecodeError && !normMime.isEmpty()) {
+          throw new InvalidRequestViolationException("Invalid Base64 encoding in text inline data payload.");
+        }
+        return !normMime.isEmpty() ? clean.toString() : null;
+      }
+      byte[] decoded = java.util.Base64.getDecoder().decode(toDecode);
+      String decodedStr = new String(decoded, java.nio.charset.StandardCharsets.UTF_8);
+      if (!normMime.isEmpty() || isMostlyPrintableText(decodedStr)) {
+        return decodedStr;
+      }
+      return null;
+    } catch (InvalidRequestViolationException irve) {
+      throw irve;
+    } catch (Exception ignored) {
+      if (failClosedOnDecodeError && !normMime.isEmpty()) {
+        throw new InvalidRequestViolationException("Invalid Base64 encoding in text inline data payload.");
+      }
+      return !normMime.isEmpty() ? clean.toString() : null;
+    }
+  }
+
+  private static void extractTextFromBase64Payload(
+      String rawData, String mime, StringBuilder sb, long[] totalPromptLen) {
+    if (rawData == null || rawData.trim().isEmpty()) {
+      return;
+    }
+    String decodedStr = decodeBase64TextForScan(rawData, mime, null, true);
+    if (decodedStr != null && !decodedStr.isEmpty()) {
+      appendBoundedPromptLine(sb, totalPromptLen, decodedStr);
+    }
+  }
+
+  private static void extractTextFromDataUri(
+      String rawUrl, String defaultMime, StringBuilder sb, long[] totalPromptLen) {
+    if (rawUrl == null) {
+      return;
+    }
+    String url = rawUrl.trim();
+    if (!url.regionMatches(true, 0, "data:", 0, 5)) {
+      return;
+    }
+    int commaIdx = url.indexOf(',');
+    if (commaIdx == -1) {
+      return;
+    }
+    String header = url.substring(5, commaIdx);
+    String payload = url.substring(commaIdx + 1);
+    boolean isBase64 = isCanonicalBase64DataUriHeader(header);
+    String mime = normalizeMimeType(header);
+    if (mime.isEmpty()) {
+      mime = defaultMime != null ? defaultMime : "";
+    }
+    if (!isTextInlineDataMime(mime)) {
+      return;
+    }
+    if (isBase64) {
+      extractTextFromBase64Payload(payload, mime, sb, totalPromptLen);
+    } else if (!payload.isEmpty()) {
+      try {
+        String decoded =
+            java.net.URLDecoder.decode(
+                payload.length() > 49152 ? payload.substring(0, 49152) : payload,
+                java.nio.charset.StandardCharsets.UTF_8);
+        appendBoundedPromptLine(sb, totalPromptLen, decoded);
+      } catch (Exception ignored) {
+        appendBoundedPromptLine(sb, totalPromptLen, payload);
+      }
+    }
+  }
+
+  private static void extractTextFromGeminiInlineData(
+      Map<String, Object> inlineData, StringBuilder sb, long[] totalPromptLen) {
+    if (inlineData == null) {
+      return;
+    }
+    Object rawData = inlineData.get("data");
+    if (!(rawData instanceof String)) {
+      return;
+    }
+    String mime = firstNonEmpty(
+        GlobMatcher.asString(inlineData.get("mimeType")),
+        GlobMatcher.asString(inlineData.get("mime_type")));
+    extractTextFromBase64Payload((String) rawData, mime, sb, totalPromptLen);
+  }
+
+  private static void extractPromptFromStructuredControls(
+      Map<String, Object> body, StringBuilder sb, long[] totalPromptLen) {
+    if (body == null) {
+      return;
+    }
+    Object rfObj = body.get("response_format");
+    if (rfObj instanceof Map) {
+      Map<?, ?> rfMap = (Map<?, ?>) rfObj;
+      boolean isPlainModeOnly =
+          rfMap.size() == 1
+              && ("text".equals(rfMap.get("type")) || "json_object".equals(rfMap.get("type")));
+      if (!isPlainModeOnly) {
+        appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(rfMap));
+      }
+    } else if (rfObj != null) {
+      appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(rfObj));
+    }
+    for (String gcKey : new String[] {"generationConfig", "generation_config"}) {
+      Map<String, Object> gc = GlobMatcher.asMap(body.get(gcKey));
+      if (gc != null) {
+        for (String schemaKey :
+            new String[] {
+              "responseSchema", "response_schema", "responseJsonSchema", "response_json_schema"
+            }) {
+          Object schemaObj = gc.get(schemaKey);
+          if (schemaObj != null) {
+            appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(schemaObj));
+          }
+        }
+      }
+    }
+    for (String toolsKey : new String[] {"tools", "functions"}) {
+      List<Object> tList = GlobMatcher.asList(body.get(toolsKey));
+      if (tList != null && !tList.isEmpty()) {
+        for (Object tItem : tList) {
+          if (tItem != null) {
+            appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(tItem));
+          }
+        }
+      }
+    }
   }
 
   // =========================================================================
@@ -1447,144 +2235,154 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
   // =========================================================================
   private void executeProcessJudgeResponse(VarCache vars) {
     String judgeRespStr =
-        vars.firstNonEmptyKey("llmJudgeResponse.content", "judgeResponse.content");
+        vars.firstNonEmptyKey(
+            "sc_judge_response_content", "llmJudgeResponse.content", "judgeResponse.content");
+    vars.remove("sc_judge_response_content");
+    vars.remove("sc_judge_response_status");
     String judgeTier = "medium";
 
-    if (judgeRespStr != null) {
-      Map<String, Object> judgeResp = StrictJson.parseObject(judgeRespStr, false);
-      Map<String, Object> uMeta = GlobMatcher.asMap(judgeResp.get("usageMetadata"));
-      if (uMeta != null) {
-        long jPrompt = Math.max(0L, GlobMatcher.asLong(uMeta.get("promptTokenCount"), 0L));
-        long jCached = Math.max(0L, GlobMatcher.asLong(uMeta.get("cachedContentTokenCount"), 0L));
-        long jUncached = Math.max(0L, jPrompt - jCached);
-        long jCand = Math.max(0L, GlobMatcher.asLong(uMeta.get("candidatesTokenCount"), 0L));
-        long jThoughts = Math.max(0L, GlobMatcher.asLong(uMeta.get("thoughtsTokenCount"), 0L));
-        long jOut = jCand + jThoughts;
-        long jTotal = jPrompt + jOut;
-        vars.set("judge_prompt_tokens", String.valueOf(jPrompt));
-        vars.set("judge_uncached_prompt_tokens", String.valueOf(jUncached));
-        vars.set("judge_cache_read_tokens", String.valueOf(jCached));
-        vars.set("judge_completion_tokens", String.valueOf(jOut));
-        vars.set("judge_total_tokens", String.valueOf(jTotal));
-        vars.set("response.header.X-Gateway-Judge-Tokens", String.valueOf(jTotal));
-      }
+    try {
+      if (judgeRespStr != null) {
+        Map<String, Object> judgeResp = StrictJson.parseObject(judgeRespStr, false);
+        Map<String, Object> uMeta = GlobMatcher.asMap(judgeResp.get("usageMetadata"));
+        if (uMeta != null) {
+          long jPrompt = Math.max(0L, GlobMatcher.asLong(uMeta.get("promptTokenCount"), 0L));
+          long jCached = Math.max(0L, GlobMatcher.asLong(uMeta.get("cachedContentTokenCount"), 0L));
+          long jUncached = Math.max(0L, jPrompt - jCached);
+          long jCand = Math.max(0L, GlobMatcher.asLong(uMeta.get("candidatesTokenCount"), 0L));
+          long jThoughts = Math.max(0L, GlobMatcher.asLong(uMeta.get("thoughtsTokenCount"), 0L));
+          long jOut = jCand + jThoughts;
+          long jTotal = jPrompt + jOut;
+          vars.set("judge_prompt_tokens", String.valueOf(jPrompt));
+          vars.set("judge_uncached_prompt_tokens", String.valueOf(jUncached));
+          vars.set("judge_cache_read_tokens", String.valueOf(jCached));
+          vars.set("judge_completion_tokens", String.valueOf(jOut));
+          vars.set("judge_total_tokens", String.valueOf(jTotal));
+          vars.set("response.header.X-Gateway-Judge-Tokens", String.valueOf(jTotal));
+        }
 
-      List<Object> candidates = GlobMatcher.asList(judgeResp.get("candidates"));
-      Map<String, Object> cand = (candidates != null && !candidates.isEmpty())
-          ? GlobMatcher.asMap(candidates.get(0))
-          : null;
-      Map<String, Object> content = cand != null ? GlobMatcher.asMap(cand.get("content")) : null;
-      List<Object> parts = content != null ? GlobMatcher.asList(content.get("parts")) : null;
-      String rawText = "";
-      if (parts != null) {
-        for (Object pObj : parts) {
-          Map<String, Object> p = GlobMatcher.asMap(pObj);
-          if (p != null && p.get("text") != null) {
-            rawText += String.valueOf(p.get("text"));
+        List<Object> candidates = GlobMatcher.asList(judgeResp.get("candidates"));
+        Map<String, Object> cand = (candidates != null && !candidates.isEmpty())
+            ? GlobMatcher.asMap(candidates.get(0))
+            : null;
+        Map<String, Object> content = cand != null ? GlobMatcher.asMap(cand.get("content")) : null;
+        List<Object> parts = content != null ? GlobMatcher.asList(content.get("parts")) : null;
+        String rawText = "";
+        if (parts != null) {
+          for (Object pObj : parts) {
+            Map<String, Object> p = GlobMatcher.asMap(pObj);
+            if (p != null && p.get("text") != null) {
+              rawText += String.valueOf(p.get("text"));
+            }
           }
         }
-      }
-      rawText = rawText.replaceFirst("(?i)^```json\\s*", "")
-          .replaceFirst("(?i)^```\\s*", "")
-          .replaceFirst("(?i)\\s*```$", "")
-          .trim();
+        rawText = rawText.replaceFirst("(?i)^```json\\s*", "")
+            .replaceFirst("(?i)^```\\s*", "")
+            .replaceFirst("(?i)\\s*```$", "")
+            .trim();
 
-      String rawTask = null;
-      String rawComplexity = null;
-      String recTier = "";
-      String rawReasoning = null;
-      try {
-        Map<String, Object> parsed = StrictJson.parseObject(rawText, false);
-        if (parsed.get("task") != null) {
-          rawTask = String.valueOf(parsed.get("task"));
+        String rawTask = null;
+        String rawComplexity = null;
+        String recTier = "";
+        String rawReasoning = null;
+        try {
+          Map<String, Object> parsed = StrictJson.parseObject(rawText, false);
+          if (parsed.get("task") != null) {
+            rawTask = String.valueOf(parsed.get("task"));
+          }
+          if (parsed.get("complexity") != null) {
+            rawComplexity = String.valueOf(parsed.get("complexity"));
+          }
+          if (parsed.get("recommended_tier") != null) {
+            recTier =
+                GlobMatcher.stripControlChars(String.valueOf(parsed.get("recommended_tier")))
+                    .toLowerCase(Locale.ROOT)
+                    .trim();
+          }
+          if (parsed.get("reasoning") != null) {
+            rawReasoning = String.valueOf(parsed.get("reasoning"));
+          }
+        } catch (Exception e) {
+          Matcher m = JUDGE_COMPLEXITY_REGEX.matcher(rawText);
+          if (m.find()) {
+            rawComplexity = m.group(1).toUpperCase(Locale.ROOT);
+          } else if (rawText.toUpperCase(Locale.ROOT).contains("LOW")) {
+            rawComplexity = "LOW";
+          } else if (rawText.toUpperCase(Locale.ROOT).contains("HIGH")) {
+            rawComplexity = "HIGH";
+          }
         }
-        if (parsed.get("complexity") != null) {
-          rawComplexity = String.valueOf(parsed.get("complexity"));
-        }
-        if (parsed.get("recommended_tier") != null) {
-          recTier =
-              GlobMatcher.stripControlChars(String.valueOf(parsed.get("recommended_tier")))
-                  .toLowerCase(Locale.ROOT)
-                  .trim();
-        }
-        if (parsed.get("reasoning") != null) {
-          rawReasoning = String.valueOf(parsed.get("reasoning"));
-        }
-      } catch (Exception e) {
-        Matcher m = JUDGE_COMPLEXITY_REGEX.matcher(rawText);
-        if (m.find()) {
-          rawComplexity = m.group(1).toUpperCase(Locale.ROOT);
-        } else if (rawText.toUpperCase(Locale.ROOT).contains("LOW")) {
-          rawComplexity = "LOW";
-        } else if (rawText.toUpperCase(Locale.ROOT).contains("HIGH")) {
-          rawComplexity = "HIGH";
-        }
-      }
 
-      String task = sanitizeJudgeTask(rawTask);
-      String complexityStr = sanitizeJudgeComplexity(rawComplexity);
-      String cleanReasoning =
-          rawReasoning != null ? GlobMatcher.stripControlChars(rawReasoning).trim() : "";
-      if (cleanReasoning.length() > 100) {
-        cleanReasoning = cleanReasoning.substring(0, 100);
-      }
+        String task = sanitizeJudgeTask(rawTask);
+        String complexityStr = sanitizeJudgeComplexity(rawComplexity);
+        String cleanReasoning =
+            rawReasoning != null ? GlobMatcher.stripControlChars(rawReasoning).trim() : "";
+        if (cleanReasoning.length() > 100) {
+          cleanReasoning = cleanReasoning.substring(0, 100);
+        }
 
-      if (!recTier.isEmpty()) {
-        if (recTier.contains("low")) {
-          judgeTier = "low";
-        } else if (recTier.contains("high")) {
-          judgeTier = "high";
-        } else if (recTier.contains("max")) {
-          judgeTier = "max";
+        if (!recTier.isEmpty()) {
+          if (recTier.contains("low")) {
+            judgeTier = "low";
+          } else if (recTier.contains("high")) {
+            judgeTier = "high";
+          } else if (recTier.contains("max")) {
+            judgeTier = "max";
+          } else {
+            judgeTier = "medium";
+          }
         } else {
-          judgeTier = "medium";
+          String upperComp = complexityStr.toUpperCase(Locale.ROOT);
+          if ("LOW".equals(upperComp) || "1".equals(upperComp) || "2".equals(upperComp) || "3".equals(upperComp)) {
+            judgeTier = "low";
+          } else if ("HIGH".equals(upperComp) || "7".equals(upperComp) || "8".equals(upperComp)) {
+            judgeTier = "high";
+          } else if ("MAX".equals(upperComp) || "9".equals(upperComp) || "10".equals(upperComp)) {
+            judgeTier = "max";
+          } else {
+            judgeTier = "medium";
+          }
+        }
+
+        String safeCompHeader = !complexityStr.isEmpty() ? complexityStr : "5";
+        String verdictStr = !complexityStr.isEmpty() ? complexityStr.toUpperCase(Locale.ROOT) : judgeTier.toUpperCase(Locale.ROOT);
+        vars.set("judge_task", task);
+        vars.set("judge_complexity", safeCompHeader);
+        vars.set("judge_tier", judgeTier);
+        vars.set("judge_reasoning", cleanReasoning);
+        vars.set("judge_verdict", verdictStr);
+
+        vars.set("response.header.X-Gateway-Judge-Task", task);
+        vars.set("response.header.X-Gateway-Judge-Complexity", safeCompHeader);
+        vars.set("response.header.X-Gateway-Judge-Tier", judgeTier);
+        vars.set("response.header.X-Gateway-Judge-Verdict", verdictStr);
+        if (!cleanReasoning.isEmpty()) {
+          vars.set("response.header.X-Gateway-Judge-Reasoning", cleanReasoning);
+        }
+
+        String currentReqModel =
+            vars.firstNonEmptyKeyOrDefault(
+                "", "judge_initial_extracted_model", "requested_model");
+        if ("auto".equals(currentReqModel)
+            || "gateway/auto".equals(currentReqModel)
+            || "gateway/judge".equals(currentReqModel)
+            || currentReqModel.startsWith("auto:judge")) {
+          vars.set("cost_tier", judgeTier);
         }
       } else {
-        String upperComp = complexityStr.toUpperCase(Locale.ROOT);
-        if ("LOW".equals(upperComp) || "1".equals(upperComp) || "2".equals(upperComp) || "3".equals(upperComp)) {
-          judgeTier = "low";
-        } else if ("HIGH".equals(upperComp) || "7".equals(upperComp) || "8".equals(upperComp)) {
-          judgeTier = "high";
-        } else if ("MAX".equals(upperComp) || "9".equals(upperComp) || "10".equals(upperComp)) {
-          judgeTier = "max";
-        } else {
-          judgeTier = "medium";
-        }
+        vars.set("judge_verdict", "FALLBACK_MEDIUM");
+        vars.set("response.header.X-Gateway-Judge-Verdict", "FALLBACK_MEDIUM");
+        vars.set("response.header.X-Gateway-Judge-Tier", judgeTier);
       }
-
-      String safeCompHeader = !complexityStr.isEmpty() ? complexityStr : "5";
-      String verdictStr = !complexityStr.isEmpty() ? complexityStr.toUpperCase(Locale.ROOT) : judgeTier.toUpperCase(Locale.ROOT);
-      vars.set("judge_task", task);
-      vars.set("judge_complexity", safeCompHeader);
-      vars.set("judge_tier", judgeTier);
-      vars.set("judge_reasoning", cleanReasoning);
-      vars.set("judge_verdict", verdictStr);
-
-      vars.set("response.header.X-Gateway-Judge-Task", task);
-      vars.set("response.header.X-Gateway-Judge-Complexity", safeCompHeader);
-      vars.set("response.header.X-Gateway-Judge-Tier", judgeTier);
-      vars.set("response.header.X-Gateway-Judge-Verdict", verdictStr);
-      if (!cleanReasoning.isEmpty()) {
-        vars.set("response.header.X-Gateway-Judge-Reasoning", cleanReasoning);
-      }
-
-      String currentReqModel =
-          vars.firstNonEmptyKeyOrDefault(
-              "", "judge_initial_extracted_model", "requested_model");
-      if ("auto".equals(currentReqModel)
-          || "gateway/auto".equals(currentReqModel)
-          || "gateway/judge".equals(currentReqModel)
-          || currentReqModel.startsWith("auto:judge")) {
-        vars.set("cost_tier", judgeTier);
-      }
-    } else {
+    } catch (Exception e) {
+      judgeTier = "medium";
       vars.set("judge_verdict", "FALLBACK_MEDIUM");
       vars.set("response.header.X-Gateway-Judge-Verdict", "FALLBACK_MEDIUM");
       vars.set("response.header.X-Gateway-Judge-Tier", judgeTier);
+    } finally {
+      vars.set("judge_tier", judgeTier);
+      vars.set("judge_re_resolve_pending", "true");
     }
-
-    vars.set("judge_tier", judgeTier);
-    vars.set("judge_re_resolve_pending", "true");
   }
 
   // =========================================================================
@@ -1792,6 +2590,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     if (isJudgeReResolve) {
       vars.set("circuit_breaker_checked", "false");
       vars.remove("model_custom_url");
+      vars.remove("gateway_target_url");
       vars.remove("target.url");
       vars.remove("target.copy.pathsuffix");
       vars.remove("target.copy.queryparams");
@@ -1874,10 +2673,27 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     Boolean[] hasClientOpenAiKeyCached = new Boolean[] { null };
     boolean isCircuitBreakerSecondPass = "true".equals(vars.getString("circuit_breaker_checked"));
     boolean alreadyStrictValidated = "true".equals(vars.getString("payload_strict_validated"));
+    boolean rawHeaderJudge =
+        !isCircuitBreakerSecondPass
+            && !isJudgeReResolve
+            && "true"
+                .equalsIgnoreCase(
+                    vars.firstNonEmptyKey(
+                        "request.header.X-Gateway-Judge", "request.header.x-enable-judge"));
+    boolean headerJudgeActive =
+        rawHeaderJudge
+            && !"true".equals(vars.getString("is_embeddings"))
+            && !vars.getOrDefault("proxy.basepath", "").contains("/embeddings")
+            && !vars.getOrDefault("proxy.pathsuffix", "").contains("/embeddings")
+            && !"false"
+                .equalsIgnoreCase(
+                    vars.getOrDefault("propertyset.config.llm_judge_enabled", "true"));
     boolean baseModelNeedsRouting =
         bareExtractedModel == null
             || bareExtractedModel.isEmpty()
             || "unknown".equals(bareExtractedModel)
+            || isJudgeReResolve
+            || headerJudgeActive
             || (extractedModel != null
                 && (extractedModel.startsWith("auto") || extractedModel.startsWith("gateway/")));
     String precomputedRoutingFeatures = vars.getString("has_routing_features");
@@ -1958,7 +2774,12 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           ? String.valueOf(savedPrefixes.get(1))
           : null;
 
+      String prevOutboundAuthHdr = vars.getNonEmpty("private.outbound_auth_header");
+      if (GlobMatcher.isSafeHeaderName(prevOutboundAuthHdr)) {
+        vars.remove("request.header." + prevOutboundAuthHdr.trim());
+      }
       vars.remove("model_custom_url");
+      vars.remove("gateway_target_url");
       vars.remove("target.url");
       vars.remove("upstream_auth_source");
       vars.remove("openai_org_id");
@@ -2035,6 +2856,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         String judgeTier = vars.getNonEmpty("judge_tier");
         boolean isJudgeRequest = judgePlugin != null
             || judgeTier != null
+            || headerJudgeActive
             || "auto:judge".equals(primaryCandidate)
             || "gateway/judge".equals(primaryCandidate);
         boolean isAutoRouter = autoRouterPlugin != null
@@ -2044,8 +2866,12 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         if (!isJudgeReResolve
             && judgeTier == null
             && (judgePlugin != null
+                || headerJudgeActive
                 || "auto:judge".equals(primaryCandidate)
                 || "gateway/judge".equals(primaryCandidate))
+            && !"true".equals(vars.getString("is_embeddings"))
+            && !vars.getOrDefault("proxy.basepath", "").contains("/embeddings")
+            && !vars.getOrDefault("proxy.pathsuffix", "").contains("/embeddings")
             && !"false"
                 .equalsIgnoreCase(
                     vars.getOrDefault("propertyset.config.llm_judge_enabled", "true"))) {
@@ -2155,10 +2981,26 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         }
 
         if (resolvedEntries.size() > 1) {
+          String preCleanTokAllow = vars.getCleanedTokenAttr("accesstoken.allowed_models");
           String allowedByPolicy =
               isJudgeReResolve
-                  ? vars.firstNonEmptyKey("allowed_models_list", "apiproduct.allowed_models")
-                  : vars.getNonEmpty("apiproduct.allowed_models");
+                  ? resolveExplicitAllowedModels(
+                      vars,
+                      "allowed_models_list",
+                      "verifyapikey.VA-ApiKey.allowed_models",
+                      "verifyapikey.VA-ApiKey.developer.allowed_models",
+                      "verifyapikey.VA-ApiKey.apiproduct.allowed_models",
+                      "apiproduct.allowed_models")
+                  : (preCleanTokAllow != null
+                      ? preCleanTokAllow
+                      : resolveExplicitAllowedModels(
+                          vars,
+                          "verifyapikey.VA-ApiKey.allowed_models",
+                          "verifyapikey.VA-ApiKey.developer.allowed_models",
+                          "verifyapikey.VA-ApiKey.apiproduct.allowed_models",
+                          "apiproduct.allowed_models",
+                          "apiproduct.allowed-models",
+                          "apiproduct.custom.allowed_models"));
           if (allowedByPolicy != null && !"*".equals(allowedByPolicy.trim())) {
             String[] rawProdParts = allowedByPolicy.split(",");
             List<String[]> filteredEntries = new ArrayList<>();
@@ -2220,6 +3062,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     }
     if (!GlobMatcher.isSafeQuotaId(primaryModel)) {
       primaryModel = defaultModel;
+      explicitPublisher = null;
     }
     if (fallbackModel != null && !GlobMatcher.isSafeQuotaId(fallbackModel)) {
       fallbackModel = defaultFallback;
@@ -2235,6 +3078,10 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         || "true".equalsIgnoreCase(vars.getString("stream"))
         || (preParsedBody != null && Boolean.TRUE.equals(preParsedBody.get("stream")));
     if (isEmbeddings) {
+      if ("claude".equals(vars.getNonEmpty("request_format"))) {
+        throw new InvalidRequestViolationException(
+            "Embedding models are not supported on the Claude /v1/messages endpoint; use /v1/embeddings.");
+      }
       vars.set("is_embeddings", "true");
       if (isStreamReq) {
         isStreamReq = false;
@@ -2269,14 +3116,19 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         explicitPublisher,
         GlobMatcher.isOpenAiModelName(primaryModel) ? "openai" : defaultPublisher);
 
-    String clientModelUrl = vars.getNonEmpty("verifyapikey.VA-ApiKey." + primaryModel + "_url");
+    String clientModelUrlKey = GlobMatcher.safeClientAppVarKey(primaryModel + "_url");
+    String clientModelUrl = clientModelUrlKey != null ? vars.getNonEmpty(clientModelUrlKey) : null;
     String clientUpstreamUrl =
         clientModelUrl != null ? null : vars.getNonEmpty("verifyapikey.VA-ApiKey.upstream_custom_url");
     boolean urlFromClientApp = (clientModelUrl != null || clientUpstreamUrl != null);
+    String catalogCustomUrl =
+        urlFromClientApp ? null : vars.getNonEmpty("propertyset.model_locations." + primaryModel + ".url");
     String customUrl =
         urlFromClientApp
             ? (clientModelUrl != null ? clientModelUrl : clientUpstreamUrl)
-            : vars.getNonEmpty("propertyset.model_locations." + primaryModel + ".url");
+            : catalogCustomUrl;
+    boolean isNonOpenAiCatalogCustomUrl =
+        catalogCustomUrl != null && !GlobMatcher.isOfficialOpenAiUrl(catalogCustomUrl);
 
     if ("openai".equals(publisher) && customUrl == null) {
       String clientOaiBaseUrl = vars.getNonEmpty("verifyapikey.VA-ApiKey.openai_base_url");
@@ -2300,7 +3152,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       if (!GlobMatcher.isSafeUpstreamHttpsUrl(customUrl, null)) {
         throw new InvalidRequestViolationException("Invalid or disallowed upstream URL.");
       }
-      if (GlobMatcher.isGoogleCloudUrl(customUrl)) {
+      if (!urlFromClientApp && GlobMatcher.isGoogleCloudUrl(customUrl)) {
         if (!GlobMatcher.isGoogleCloudVertexUrl(customUrl, expectedGcpProject, null)) {
           needsGoogleCustomUrlProjectCheck = true;
         }
@@ -2323,6 +3175,24 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         : ("anthropic".equals(publisher)
             ? "anthropic"
             : ((!"google".equals(publisher) || customUrl != null) ? "openai" : defaultFormat));
+
+    if (isEmbeddings) {
+      String embProxyBase = vars.getOrDefault("proxy.basepath", "");
+      String embProxySuffix = vars.getOrDefault("proxy.pathsuffix", "");
+      boolean isEmbeddingsEndpointPath =
+          embProxyBase.contains("/embeddings") || embProxySuffix.contains("/embeddings");
+      if (isEmbeddingsEndpointPath) {
+        if ("anthropic".equals(modelFormat)
+            || (customUrl != null
+                && !customUrl.contains("/embeddings")
+                && !customUrl.contains(":predict")
+                && !customUrl.contains(":embedContent")
+                && !customUrl.contains(":batchEmbedContents"))) {
+          throw new InvalidRequestViolationException(
+              "Model '" + primaryModel + "' is not compatible with the /v1/embeddings endpoint.");
+        }
+      }
+    }
 
     String fallbackEndpointLoc = defaultLoc;
     String fallbackModelLoc = defaultLoc;
@@ -2348,7 +3218,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     // Never allow client Developer App attributes to request Apigee's Service Account GoogleAccessToken
     String clientAuthType =
         vars.firstNonEmptyKey(
-            "verifyapikey.VA-ApiKey." + primaryModel + "_auth_type",
+            GlobMatcher.safeClientAppVarKey(primaryModel + "_auth_type"),
             "verifyapikey.VA-ApiKey.upstream_auth_type");
     if (clientAuthType != null && "google_iam".equalsIgnoreCase(clientAuthType.trim())) {
       clientAuthType = null;
@@ -2359,14 +3229,68 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
             : vars.getNonEmpty("propertyset.model_locations." + primaryModel + ".auth_type");
 
     String normAuthType = authType != null ? authType.trim().toLowerCase(Locale.ROOT) : "";
-    // CRITICAL: Any non-Google customUrl MUST route to openai-custom regardless of auth_type so
-    // Apigee never attaches its cloud-platform GoogleAccessToken to an external host.
+    // CRITICAL: Tenant Developer App custom URLs (urlFromClientApp) and non-Google custom URLs
+    // MUST NEVER use Google IAM and MUST route to openai-custom so Apigee never attaches its
+    // cloud-platform GoogleAccessToken to a tenant-controlled or external host.
+    boolean useGoogleIam = !urlFromClientApp
+        && isGoogleUrl
+        && ((!"openai".equals(publisher)
+                && !"bearer".equals(normAuthType)
+                && !"header".equals(normAuthType)
+                && !"apikey".equals(normAuthType)
+                && !"api_key".equals(normAuthType))
+            || "google_iam".equals(normAuthType));
     boolean useExternalTarget =
-        ("openai".equals(publisher) && "openai".equals(modelFormat) && (customUrl == null || !isGoogleUrl))
+        urlFromClientApp
+            || !useGoogleIam
+            || ("openai".equals(publisher) && "openai".equals(modelFormat) && (customUrl == null || !isGoogleUrl))
             || (customUrl != null && !isGoogleUrl);
 
     if (!useExternalTarget && !GlobMatcher.isSafeSegment(primaryModel)) {
+      if (isCircuitBreakerSecondPass) {
+        throw new InvalidRequestViolationException(
+            "Invalid Vertex AI model segment '" + primaryModel + "' on circuit-breaker fallback promotion.");
+      }
       primaryModel = defaultModel;
+      configuredPublisher =
+          vars.getNonEmpty("propertyset.model_locations." + primaryModel + ".publisher");
+      publisher =
+          firstNonEmpty(
+              configuredPublisher,
+              GlobMatcher.isOpenAiModelName(primaryModel) ? "openai" : defaultPublisher);
+      configuredFormat =
+          vars.getNonEmpty("propertyset.model_locations." + primaryModel + ".format");
+      modelFormat =
+          configuredFormat != null
+              ? configuredFormat
+              : ("anthropic".equals(publisher)
+                  ? "anthropic"
+                  : (!"google".equals(publisher) ? "openai" : defaultFormat));
+      fallbackEndpointLoc = defaultLoc;
+      fallbackModelLoc = defaultLoc;
+      if ("anthropic".equals(publisher)) {
+        fallbackEndpointLoc =
+            vars.getOrDefault("propertyset.model_locations.default_claude.endpoint", "us-east5");
+        fallbackModelLoc =
+            vars.getOrDefault("propertyset.model_locations.default_claude.model", "us-east5");
+      } else if ("openai".equals(modelFormat) && !"google".equals(publisher)) {
+        fallbackEndpointLoc =
+            vars.getOrDefault("propertyset.model_locations.default_openai.endpoint", defaultLoc);
+        fallbackModelLoc =
+            vars.getOrDefault("propertyset.model_locations.default_openai.model", defaultLoc);
+      }
+      endpointLocation =
+          vars.getOrDefault(
+              "propertyset.model_locations." + primaryModel + ".endpoint", fallbackEndpointLoc);
+      modelLocation =
+          vars.getOrDefault(
+              "propertyset.model_locations." + primaryModel + ".model", fallbackModelLoc);
+      if (!GlobMatcher.isSafeLocation(endpointLocation)) {
+        endpointLocation = defaultLoc;
+      }
+      if (!GlobMatcher.isSafeLocation(modelLocation)) {
+        modelLocation = defaultLoc;
+      }
     }
 
     String configuredTarget = vars.getNonEmpty("propertyset.model_locations." + primaryModel + ".target");
@@ -2418,26 +3342,33 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     vars.remove("gemini_native_target_url");
     if (customUrl != null) {
       vars.set("model_custom_url", customUrl);
+      vars.set("gateway_target_url", customUrl);
       vars.set("target.url", customUrl);
     } else {
       vars.remove("model_custom_url");
+      vars.remove("gateway_target_url");
     }
 
     // 5. Per-Client Provider Account Isolation & Upstream Auth Resolution
-    boolean useGoogleIam = isGoogleUrl
-        && ((!"openai".equals(publisher)
-                && !"bearer".equals(normAuthType)
-                && !"header".equals(normAuthType)
-                && !"apikey".equals(normAuthType)
-                && !"api_key".equals(normAuthType))
-            || "google_iam".equals(normAuthType));
-    boolean isExternalEndpoint = useExternalTarget || (customUrl != null && !isGoogleUrl);
+    boolean isExternalEndpoint = useExternalTarget || urlFromClientApp || (customUrl != null && !isGoogleUrl);
 
     String upstreamAuthSource = null;
-    if (!useGoogleIam) {
+    vars.remove("private.outbound_auth_header");
+    vars.remove("private.outbound_auth_value");
+    if (useGoogleIam) {
+      // Defense-in-depth: clear inbound caller credentials even if features.auth is disabled.
+      vars.remove("request.header.x-apikey");
+      vars.remove("request.header.x-api-key");
+      vars.remove("request.header.anthropic-api-key");
+      vars.remove("request.header.api-key");
+      vars.remove("request.header.Cookie");
+      vars.remove("request.header.cookie");
+    } else {
+      boolean suppressSharedOpenAiCreds =
+          isNonOpenAiCatalogCustomUrl && "openai".equals(publisher);
       String authHeader =
           vars.firstNonEmptyKey(
-              "verifyapikey.VA-ApiKey." + primaryModel + "_auth_header",
+              GlobMatcher.safeClientAppVarKey(primaryModel + "_auth_header"),
               "verifyapikey.VA-ApiKey.upstream_auth_header",
               "propertyset.model_locations." + primaryModel + ".auth_header");
 
@@ -2446,14 +3377,18 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
 
       String clientKeyRef =
           vars.firstNonEmptyKey(
-              "verifyapikey.VA-ApiKey." + primaryModel + "_api_key_ref",
-              "verifyapikey.VA-ApiKey." + publisher + "_api_key_ref",
+              GlobMatcher.safeClientAppVarKey(primaryModel + "_api_key_ref"),
+              !suppressSharedOpenAiCreds
+                  ? GlobMatcher.safeClientAppVarKey(publisher + "_api_key_ref")
+                  : null,
               "verifyapikey.VA-ApiKey.upstream_api_key_ref");
       String clientKeyDirect =
           vars.firstNonEmptyKey(
-              GlobMatcher.isSafeTokenRef(clientKeyRef) ? clientKeyRef.trim() : null,
-              "verifyapikey.VA-ApiKey." + primaryModel + "_api_key",
-              "verifyapikey.VA-ApiKey." + publisher + "_api_key",
+              GlobMatcher.isSafeClientAppTokenRef(clientKeyRef) ? clientKeyRef.trim() : null,
+              GlobMatcher.safeClientAppVarKey(primaryModel + "_api_key"),
+              !suppressSharedOpenAiCreds
+                  ? GlobMatcher.safeClientAppVarKey(publisher + "_api_key")
+                  : null,
               "verifyapikey.VA-ApiKey.upstream_api_key");
 
       if (clientKeyDirect != null) {
@@ -2461,18 +3396,19 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         authSource = "client_app";
       } else if (!urlFromClientApp) {
         // Confused-deputy defense: never attach product/model/global platform secrets when the
-        // target URL was overridden by a client Developer App custom attribute.
+        // target URL was overridden by a client Developer App custom attribute, and never attach
+        // shared OpenAI keys to non-OpenAI catalog custom_url endpoints.
         String productKeyRef =
             vars.firstNonEmptyKey(
                 "apiproduct." + primaryModel + "_api_key_ref",
-                "apiproduct." + publisher + "_api_key_ref",
-                "apiproduct.upstream_api_key_ref");
+                !suppressSharedOpenAiCreds ? ("apiproduct." + publisher + "_api_key_ref") : null,
+                !suppressSharedOpenAiCreds ? "apiproduct.upstream_api_key_ref" : null);
         String productKeyDirect =
             vars.firstNonEmptyKey(
                 GlobMatcher.isSafeTokenRef(productKeyRef) ? productKeyRef.trim() : null,
                 "apiproduct." + primaryModel + "_api_key",
-                "apiproduct." + publisher + "_api_key",
-                "apiproduct.upstream_api_key");
+                !suppressSharedOpenAiCreds ? ("apiproduct." + publisher + "_api_key") : null,
+                !suppressSharedOpenAiCreds ? "apiproduct.upstream_api_key" : null);
         if (productKeyDirect != null) {
           tokenVal = productKeyDirect;
           authSource = "api_product";
@@ -2485,7 +3421,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           if (modelKeyVal != null) {
             tokenVal = modelKeyVal;
             authSource = "model_config";
-          } else {
+          } else if (!suppressSharedOpenAiCreds) {
             String globalKeyVal = vars.getNonEmpty("propertyset.config." + publisher + "_api_key");
             if (globalKeyVal != null) {
               tokenVal = globalKeyVal;
@@ -2496,28 +3432,41 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       }
 
       if (isExternalEndpoint) {
-        // Unconditionally clear inbound caller Authorization & API-key headers before setting any
-        // resolved outbound provider credential so caller tokens never leak to external hosts.
+        // Unconditionally clear inbound caller Authorization, Cookie & API-key headers before
+        // setting any resolved outbound provider credential so caller tokens never leak.
         vars.set("request.header.Authorization", "");
         vars.set("request.header.x-apikey", "");
+        vars.remove("request.header.x-api-key");
+        vars.remove("request.header.anthropic-api-key");
+        vars.remove("request.header.api-key");
+        vars.remove("request.header.Cookie");
+        vars.remove("request.header.cookie");
       }
 
       boolean isCustomHeader = GlobMatcher.isSafeHeaderName(authHeader)
           && !"authorization".equalsIgnoreCase(authHeader.trim());
       if (tokenVal != null && !"none".equals(normAuthType)) {
         String appliedHdr = null;
+        String appliedVal = null;
         if (isCustomHeader) {
           appliedHdr = authHeader.trim();
-          vars.set("request.header." + appliedHdr, tokenVal);
+          appliedVal = tokenVal;
+          vars.set("request.header." + appliedHdr, appliedVal);
         } else if ("header".equals(normAuthType) && GlobMatcher.isSafeHeaderName(authHeader)) {
           appliedHdr = authHeader.trim();
-          vars.set("request.header." + appliedHdr, tokenVal);
+          appliedVal = tokenVal;
+          vars.set("request.header." + appliedHdr, appliedVal);
         } else if (normAuthType.isEmpty()
             || "bearer".equals(normAuthType)
             || "api_key".equals(normAuthType)
             || "apikey".equals(normAuthType)) {
           appliedHdr = "Authorization";
-          vars.set("request.header.Authorization", "Bearer " + tokenVal);
+          appliedVal = "Bearer " + tokenVal;
+          vars.set("request.header.Authorization", appliedVal);
+        }
+        if (appliedHdr != null && appliedVal != null) {
+          vars.set("private.outbound_auth_header", appliedHdr);
+          vars.set("private.outbound_auth_value", appliedVal);
         }
         if (pendingJudgeFirstPass && appliedHdr != null) {
           vars.set("judge_pass1_auth_header", appliedHdr);
@@ -2530,13 +3479,21 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       }
     }
 
+    vars.remove("request.header.OpenAI-Organization");
+    vars.remove("request.header.openai-organization");
+    vars.remove("request.header.OpenAI-Project");
+    vars.remove("request.header.openai-project");
+
     if ("openai".equals(publisher) || useExternalTarget) {
+      boolean allowSharedOpenAiHeaders =
+          "openai".equals(publisher) && !isNonOpenAiCatalogCustomUrl;
+      boolean allowPlatformOpenAiHeaders = allowSharedOpenAiHeaders && !urlFromClientApp;
       String openaiOrgId =
           vars.firstNonEmptyKey(
-              "verifyapikey.VA-ApiKey.openai_org_id",
-              "apiproduct.openai_org_id",
+              allowSharedOpenAiHeaders ? "verifyapikey.VA-ApiKey.openai_org_id" : null,
+              allowPlatformOpenAiHeaders ? "apiproduct.openai_org_id" : null,
               "propertyset.model_locations." + primaryModel + ".openai_org_id",
-              "propertyset.config.openai_org_id");
+              allowPlatformOpenAiHeaders ? "propertyset.config.openai_org_id" : null);
       if (openaiOrgId != null) {
         vars.set("openai_org_id", openaiOrgId);
         vars.set("request.header.OpenAI-Organization", openaiOrgId);
@@ -2545,10 +3502,10 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
 
       String openaiProjectId =
           vars.firstNonEmptyKey(
-              "verifyapikey.VA-ApiKey.openai_project_id",
-              "apiproduct.openai_project_id",
+              allowSharedOpenAiHeaders ? "verifyapikey.VA-ApiKey.openai_project_id" : null,
+              allowPlatformOpenAiHeaders ? "apiproduct.openai_project_id" : null,
               "propertyset.model_locations." + primaryModel + ".openai_project_id",
-              "propertyset.config.openai_project_id");
+              allowPlatformOpenAiHeaders ? "propertyset.config.openai_project_id" : null);
       if (openaiProjectId != null) {
         vars.set("request.header.OpenAI-Project", openaiProjectId);
       }
@@ -2563,13 +3520,20 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     boolean isTenantByoUpstream = "client_app".equals(upstreamAuthSource) || urlFromClientApp;
 
     String oauthUserId = vars.firstCleanedKey("accesstoken.user_id", "auth_user_id");
-    String identityUserId = oauthUserId;
-    if (identityUserId == null) {
-      identityUserId =
+    String rawIdentityUserId = oauthUserId;
+    if (rawIdentityUserId == null) {
+      rawIdentityUserId =
           vars.firstNonEmptyKey("verifyapikey.VA-ApiKey.developer.email", "developer.email");
-      if (identityUserId == null) {
-        identityUserId = firstNonEmpty(vaClientId, oauthClientId, "anonymous");
+      if (rawIdentityUserId == null) {
+        rawIdentityUserId = firstNonEmpty(vaClientId, oauthClientId, "anonymous");
       }
+    }
+    String identityUserId = GlobMatcher.stripControlChars(rawIdentityUserId);
+    if (identityUserId.length() > 256) {
+      identityUserId = identityUserId.substring(0, 256);
+    }
+    if (identityUserId.isEmpty()) {
+      identityUserId = "anonymous";
     }
 
     String identityPersona = resolveAnchoredIdentityPersona(vars, apiProductName);
@@ -2594,7 +3558,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
             : (vaClientId != null ? "apikey" : (oauthClientId != null ? "oauth" : "none"));
 
     vars.set("identity_user_id", identityUserId);
-    vars.set("identity_persona", identityPersona);
+    vars.set("identity_persona", safePersona);
     vars.set("identity_team", identityTeam);
     vars.set("identity_auth_type", identityAuthType);
     vars.set("response.header.X-Gateway-Identity-Persona", safePersona);
@@ -2647,13 +3611,16 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           continue;
         }
 
+        String rExpiresAt = vars.getOrDefault(rulePrefix + "expires_at", "");
+        if (GlobMatcher.isTimestampExpired(rExpiresAt)) {
+          continue;
+        }
         String rQuota = vars.getOrDefault(rulePrefix + "quota_limit", "");
         String rQuotaUsd = vars.getOrDefault(rulePrefix + "quota_limit_usd", "");
         if (rQuota.isEmpty() && !rQuotaUsd.isEmpty()) {
           rQuota = GlobMatcher.usdToMicroStr(rQuotaUsd);
         }
         String rQuotaMode = vars.getOrDefault(rulePrefix + "quota_mode", !rQuotaUsd.isEmpty() ? "usd" : "");
-        String rExpiresAt = vars.getOrDefault(rulePrefix + "expires_at", "");
         String rBypassTeam = vars.getOrDefault(rulePrefix + "bypass_team_budget", "");
         String rTeamBudget = vars.getOrDefault(rulePrefix + "team_budget_limit", "");
         String rTeamBudgetUsd = vars.getOrDefault(rulePrefix + "team_budget_limit_usd", "");
@@ -2670,10 +3637,9 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         String rShared = vars.getOrDefault(rulePrefix + "template", "");
         String rReq = vars.getOrDefault(rulePrefix + "request_template", rShared);
         String rResp = vars.getOrDefault(rulePrefix + "response_template", rShared);
-        boolean rNotExpired = !GlobMatcher.isTimestampExpired(rExpiresAt);
-        boolean rQuotaValid = !rQuota.isEmpty() && rNotExpired;
-        boolean rTeamBudgetValid = !rTeamBudget.isEmpty() && rNotExpired;
-        boolean rProjectValid = !rProject.isEmpty() && rNotExpired;
+        boolean rQuotaValid = !rQuota.isEmpty();
+        boolean rTeamBudgetValid = !rTeamBudget.isEmpty();
+        boolean rProjectValid = !rProject.isEmpty();
 
         for (String idCand : identityCandidates) {
           if (idCand == null || idCand.isEmpty()) {
@@ -2743,22 +3709,55 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           "Cross-project or invalid Vertex AI upstream URL is not permitted.");
     }
 
-    if (customUrl == null && "gemini".equals(requestFormat)) {
+    // Always re-validate extracted cachedContent and batchEmbedContents projects against the final
+    // RBAC-resolved vertexProjectId on Gemini native requests.
+    if ("gemini".equals(requestFormat)) {
+      String extractedCcProj = vars.getNonEmpty("extracted_cached_content_proj");
+      if (extractedCcProj != null
+          && !isAllowedCallerBodyGcpProject(
+              extractedCcProj, expectedGcpProject, vertexProjectId, vars)) {
+        throw new SecurityAccessDeniedException(
+            "Cross-project cachedContent access ('" + extractedCcProj + "') is not permitted.");
+      }
+      String extractedBatchProjs = vars.getNonEmpty("extracted_batch_projects");
+      if (extractedBatchProjs != null) {
+        for (String bp : extractedBatchProjs.split(",")) {
+          String cleanBp = bp.trim();
+          if (!cleanBp.isEmpty()
+              && !isAllowedCallerBodyGcpProject(
+                  cleanBp, expectedGcpProject, vertexProjectId, vars)) {
+            throw new SecurityAccessDeniedException(
+                "Cross-project Vertex AI resource access ('" + cleanBp + "') is not permitted.");
+          }
+        }
+      }
+    }
+
+    if (customUrl == null
+        && ("gemini".equals(requestFormat)
+            || ("claude".equals(requestFormat)
+                && vars.getNonEmpty("path_extracted_model") != null))) {
       String pathSuffix = vars.getOrDefault("proxy.pathsuffix", "");
       if (!pathSuffix.isEmpty()) {
+        if (GlobMatcher.containsUnsafeVertexPathChars(pathSuffix)
+            || GlobMatcher.hasMultipleProjectSegments(pathSuffix)) {
+          throw new InvalidRequestViolationException(
+              "Unsafe or percent-encoded characters in Vertex AI resource path are not permitted.");
+        }
         String reqPathProj = GlobMatcher.extractPathProject(pathSuffix);
-        if (!"true".equals(vars.getString("gemini_path_project_verified"))) {
-          String lowerPath = pathSuffix.toLowerCase(Locale.ROOT);
-          if (lowerPath.contains("..") || lowerPath.contains("%2e") || lowerPath.contains("%2f")) {
-            throw new InvalidRequestViolationException(
-                "Path traversal in Vertex AI resource path is not permitted.");
-          }
-          if (reqPathProj != null
-              && !isAllowedCallerGcpProject(
-                  reqPathProj, expectedGcpProject, vertexProjectId, vars)) {
-            throw new SecurityAccessDeniedException(
-                "Cross-project Vertex AI resource access ('" + reqPathProj + "') is not permitted.");
-          }
+        if (reqPathProj != null
+            && !isAllowedCallerGcpProject(
+                reqPathProj, expectedGcpProject, vertexProjectId, vars)) {
+          throw new SecurityAccessDeniedException(
+              "Cross-project Vertex AI resource access ('" + reqPathProj + "') is not permitted.");
+        }
+        if (pathSuffix.contains("/publishers/anthropic/") && !"anthropic".equals(publisher)) {
+          throw new SecurityAccessDeniedException(
+              "Cross-publisher routing from native Anthropic publisher path to non-Anthropic model is not permitted.");
+        }
+        if (pathSuffix.contains("/publishers/google/") && !"google".equals(publisher)) {
+          throw new SecurityAccessDeniedException(
+              "Cross-publisher routing from native Google publisher path to non-Google model is not permitted.");
         }
         String pathLoc = GlobMatcher.extractPathLocation(pathSuffix, endpointLocation);
         if (!GlobMatcher.isSafeLocation(pathLoc)) {
@@ -2776,9 +3775,14 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         if (!GlobMatcher.isSafeSegment(effectivePathModel)) {
           effectivePathModel = primaryModel;
         }
+        String actualPathModel = vars.getNonEmpty("path_extracted_model");
+        if (actualPathModel == null) {
+          Matcher pathModelMatcher = GEMINI_PATH_MODEL_PATTERN.matcher(pathSuffix);
+          actualPathModel = pathModelMatcher.find() ? pathModelMatcher.group(1) : bareExtractedModel;
+        }
         boolean modelChanged =
             isEmbeddings
-                || !effectivePathModel.equals(bareExtractedModel)
+                || !effectivePathModel.equals(actualPathModel)
                 || isCircuitBreakerSecondPass;
         boolean projectChanged =
             reqPathProj != null
@@ -2799,6 +3803,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           String fullRewrittenUrl =
               "https://" + embHost + rewrittenPath + (appendAltSse ? "?alt=sse" : "");
           vars.set("gemini_native_target_url", fullRewrittenUrl);
+          vars.set("gateway_target_url", fullRewrittenUrl);
           vars.set("target.copy.pathsuffix", "false");
           vars.set("target.copy.queryparams", "false");
           vars.set("target.url", fullRewrittenUrl);
@@ -2820,19 +3825,17 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       cbIdentifier = primaryModel + ":proj:" + vertexProjectId;
     }
     vars.set("cb_identifier", cbIdentifier);
-    if (!isCircuitBreakerSecondPass) {
-      vars.set("tried_primary_model", cbIdentifier);
-    }
+    vars.set("tried_primary_model", cbIdentifier);
 
     String personaPrefix = "propertyset.config.persona." + safePersona + ".";
     String cleanAllowedModels = vars.getCleanedTokenAttr("accesstoken.allowed_models");
-    String effectiveAllowedModels =
+    String explicitAllowedModels =
         cleanAllowedModels != null
             ? cleanAllowedModels
             : (!ruleAllowedModels.isEmpty()
                 ? ruleAllowedModels
-                : vars.firstNonEmptyKeyOrDefault(
-                    "",
+                : resolveExplicitAllowedModels(
+                    vars,
                     "verifyapikey.VA-ApiKey.allowed_models",
                     "verifyapikey.VA-ApiKey.developer.allowed_models",
                     personaPrefix + "models",
@@ -2841,8 +3844,8 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
                     "apiproduct.allowed-models",
                     "apiproduct.custom.allowed_models"));
 
-    String trimmedAllowedModels = effectiveAllowedModels.trim();
-    if (!trimmedAllowedModels.isEmpty()) {
+    if (explicitAllowedModels != null) {
+      String trimmedAllowedModels = explicitAllowedModels.trim();
       vars.set("allowed_models_list", trimmedAllowedModels);
       if ("*".equals(trimmedAllowedModels)) {
         vars.set("model_access_denied", "false");
@@ -2861,9 +3864,23 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           }
           normAllowPatterns.add(aPat);
         }
+        boolean isSyntheticModelsArray =
+            requestedModel != null && requestedModel.startsWith("models:[");
+        boolean isExactConfiguredAlias =
+            requestedModel != null
+                && !isSyntheticModelsArray
+                && requestedModel.indexOf('/') == -1
+                && primaryModel.equals(
+                    vars.getNonEmpty("propertyset.model_locations.alias." + requestedModel));
+        boolean canonicalPrefixedAllowed =
+            publisher != null
+                && !publisher.isEmpty()
+                && checkModelAllowed(publisher + "/" + primaryModel, hasWildcardAll, normAllowPatterns);
         boolean primaryOrReqAllowed =
             checkModelAllowed(primaryModel, hasWildcardAll, normAllowPatterns)
-                || checkModelAllowed(requestedModel, hasWildcardAll, normAllowPatterns);
+                || canonicalPrefixedAllowed
+                || (isExactConfiguredAlias
+                    && checkModelAllowed(requestedModel, hasWildcardAll, normAllowPatterns));
         if (!primaryOrReqAllowed
             && pendingDynamicJudge
             && hasAnyAllowedJudgeCandidate(
@@ -2883,8 +3900,47 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           errInner.put("code", 403L);
           errOuter.put("error", errInner);
           vars.set("auth_error_payload", StrictJson.stringify(errOuter));
+          if (isCircuitBreakerSecondPass) {
+            throw new SecurityAccessDeniedException(
+                "Model '" + primaryModel + "' is not authorized for persona '" + safePersona + "'.");
+          }
         } else {
           vars.set("model_access_denied", "false");
+          String savedCandsJson = vars.getNonEmpty("resolved_candidates_json");
+          if (savedCandsJson != null && !hasWildcardAll) {
+            try {
+              Object parsedCandsObj = StrictJson.parse(savedCandsJson, false);
+              Object parsedPrefsObj = StrictJson.parse(vars.getOrDefault("resolved_prefixes_json", "[]"), false);
+              if (parsedCandsObj instanceof List) {
+                List<?> rawCands = (List<?>) parsedCandsObj;
+                List<?> rawPrefs = (parsedPrefsObj instanceof List) ? (List<?>) parsedPrefsObj : Collections.emptyList();
+                List<Object> allowedCands = new ArrayList<>();
+                List<Object> allowedPrefs = new ArrayList<>();
+                for (int ci = 0; ci < rawCands.size(); ci++) {
+                  Object cVal = rawCands.get(ci);
+                  String cStr = cVal != null ? String.valueOf(cVal) : "";
+                  if (ci == 0 || checkModelAllowed(cStr, false, normAllowPatterns)) {
+                    allowedCands.add(cVal);
+                    allowedPrefs.add(ci < rawPrefs.size() ? rawPrefs.get(ci) : null);
+                  }
+                }
+                if (allowedCands.size() > 1) {
+                  fallbackModel = String.valueOf(allowedCands.get(1));
+                  vars.set("fallback_model", fallbackModel);
+                  vars.set("resolved_candidates_json", StrictJson.stringify(allowedCands));
+                  vars.set("resolved_prefixes_json", StrictJson.stringify(allowedPrefs));
+                } else {
+                  fallbackModel = "";
+                  vars.set("fallback_model", "");
+                  vars.set("allow_fallbacks", "false");
+                  vars.remove("resolved_candidates_json");
+                  vars.remove("resolved_prefixes_json");
+                }
+              }
+            } catch (Exception ignored) {
+              // Fall through to single fallback check below
+            }
+          }
           if (fallbackModel != null
               && !fallbackModel.isEmpty()
               && !checkModelAllowed(fallbackModel, hasWildcardAll, normAllowPatterns)) {
@@ -3033,6 +4089,29 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     String vaLlmQuotaLimit = vars.getNonEmpty("verifyapikey.VA-ApiKey.apiproduct.developer.llmQuota.limit");
     String oauthProductQuotaLimit = vars.getNonEmpty("apiproduct.developer.quota.limit");
     String oauthLlmQuotaLimit = vars.getNonEmpty("apiproduct.developer.llmQuota.limit");
+    boolean pass2MissingBaseProdQuota = false;
+    if (!isJudgeReResolve && !isCircuitBreakerSecondPass) {
+      if (personaModelQuotaLimit != null
+          || !primaryQuotaOverride.isEmpty()
+          || personaQuotaLimit != null
+          || prodQuotaLimitUsd != null) {
+        String origProdLim =
+            firstNonEmpty(vaLlmQuotaLimit, oauthLlmQuotaLimit, vaProdQuotaLimit, oauthProductQuotaLimit);
+        vars.set("base_product_quota_limit", origProdLim != null ? origProdLim : "__NONE__");
+      }
+    } else {
+      String savedBaseProdLim = vars.getNonEmpty("base_product_quota_limit");
+      if ("__NONE__".equals(savedBaseProdLim)) {
+        vaProdQuotaLimit = null;
+        vaLlmQuotaLimit = null;
+        oauthProductQuotaLimit = null;
+        oauthLlmQuotaLimit = null;
+        pass2MissingBaseProdQuota = true;
+      } else if (savedBaseProdLim != null) {
+        vaLlmQuotaLimit = savedBaseProdLim;
+        vaProdQuotaLimit = savedBaseProdLim;
+      }
+    }
     String resolvedPrimaryLimit = "";
     boolean explicitZeroPrimary = false;
     if (!primaryQuotaOverride.isEmpty()) {
@@ -3058,11 +4137,22 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           vaLlmQuotaLimit, oauthLlmQuotaLimit, vaProdQuotaLimit, oauthProductQuotaLimit);
       if (fallbackProdLimit != null) {
         resolvedPrimaryLimit = fallbackProdLimit;
+        if (isJudgeReResolve || isCircuitBreakerSecondPass) {
+          vars.set("verifyapikey.VA-ApiKey.apiproduct.developer.quota.limit", fallbackProdLimit);
+          vars.set("verifyapikey.VA-ApiKey.apiproduct.developer.llmQuota.limit", fallbackProdLimit);
+        }
       } else {
         String cfgDefaultQuota = vars.getNonEmpty("propertyset.config.default_quota");
         if (cfgDefaultQuota != null && GlobMatcher.isStrictZeroLimit(cfgDefaultQuota)) {
           resolvedPrimaryLimit = "0";
           explicitZeroPrimary = true;
+        } else if (cfgDefaultQuota != null && pass2MissingBaseProdQuota) {
+          resolvedPrimaryLimit = cfgDefaultQuota;
+          vars.set("verifyapikey.VA-ApiKey.apiproduct.developer.quota.limit", cfgDefaultQuota);
+          vars.set("verifyapikey.VA-ApiKey.apiproduct.developer.llmQuota.limit", cfgDefaultQuota);
+        } else if (pass2MissingBaseProdQuota) {
+          vars.remove("verifyapikey.VA-ApiKey.apiproduct.developer.quota.limit");
+          vars.remove("verifyapikey.VA-ApiKey.apiproduct.developer.llmQuota.limit");
         }
       }
       if (oauthProductQuotaLimit != null && vaProdQuotaLimit == null) {
@@ -3093,14 +4183,18 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       vars.set("judge_initial_extracted_model", extractedModel != null ? extractedModel : "");
       vars.set("judge_initial_quota_bucket", quotaModelBucket);
       vars.set("judge_quota_recheck_needed", "false");
-    } else if (isJudgeReResolve || "true".equals(vars.getString("judge_first_pass_completed"))) {
+    } else if (isJudgeReResolve
+        || "true".equals(vars.getString("judge_first_pass_completed"))
+        || (isCircuitBreakerSecondPass && "true".equals(vars.getString("trigger_judge")))) {
       String initQuotaBucket = vars.getString("judge_initial_quota_bucket");
       vars.set(
           "judge_quota_recheck_needed",
-          ((initQuotaBucket != null && !initQuotaBucket.equals(quotaModelBucket))
+          ((initQuotaBucket == null || !initQuotaBucket.equals(quotaModelBucket))
                   || explicitZeroPrimary)
               ? "true"
               : "false");
+    } else if (!isCircuitBreakerSecondPass) {
+      vars.set("judge_initial_quota_bucket", quotaModelBucket);
     }
 
     String vaProdQuotaInterval = vars.getNonEmpty("verifyapikey.VA-ApiKey.apiproduct.developer.quota.interval");
@@ -3398,11 +4492,6 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
 
     boolean hasClaimReq = claimReqTemplate != null && !claimReqTemplate.trim().isEmpty();
     boolean hasClaimResp = claimRespTemplate != null && !claimRespTemplate.trim().isEmpty();
-    boolean allowClaimBypass =
-        (!hasClaimReq && !hasClaimResp)
-            || !"false"
-                .equalsIgnoreCase(
-                    vars.getOrDefault("propertyset.config.model_armor_allow_claim_bypass", "true"));
 
     String rawReqTemplate = globalArmorReqTemplate;
     String reqArmorSource = "global_default";
@@ -3412,7 +4501,6 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
             defaultArmorProj,
             defaultArmorLoc,
             vars,
-            allowClaimBypass,
             !ruleReqTemplate.trim().isEmpty())) {
       rawReqTemplate = claimReqTemplate;
       reqArmorSource = "identity_claim";
@@ -3426,17 +4514,24 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
               "verifyapikey.VA-ApiKey.developer.model_armor_request_template",
               "verifyapikey.VA-ApiKey.model_armor_template",
               "verifyapikey.VA-ApiKey.developer.model_armor_template");
-      if (appReqTemplate != null && !appReqTemplate.trim().isEmpty()) {
+      if (appReqTemplate != null
+          && !appReqTemplate.trim().isEmpty()
+          && isValidIdentityClaimArmorTemplate(
+              appReqTemplate,
+              defaultArmorProj,
+              defaultArmorLoc,
+              vars,
+              !ruleReqTemplate.trim().isEmpty())) {
         rawReqTemplate = appReqTemplate;
         reqArmorSource = "app_attribute";
       } else {
         String personaReqTemplate =
             vars.firstNonEmptyKey(
-                "propertyset.config.model_armor.persona." + identityPersona + ".request_template",
-                "propertyset.config.model_armor.persona." + identityPersona + ".template");
+                "propertyset.config.model_armor.persona." + safePersona + ".request_template",
+                "propertyset.config.model_armor.persona." + safePersona + ".template");
         if (personaReqTemplate != null && !personaReqTemplate.trim().isEmpty()) {
           rawReqTemplate = personaReqTemplate;
-          reqArmorSource = "persona:" + identityPersona;
+          reqArmorSource = "persona:" + safePersona;
         } else {
           String productReqTemplate =
               vars.firstNonEmptyKey(
@@ -3469,7 +4564,6 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
             defaultArmorProj,
             defaultArmorLoc,
             vars,
-            allowClaimBypass,
             !ruleRespTemplate.trim().isEmpty())) {
       rawRespTemplate = claimRespTemplate;
       respArmorSource = "identity_claim";
@@ -3483,17 +4577,24 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
               "verifyapikey.VA-ApiKey.developer.model_armor_response_template",
               "verifyapikey.VA-ApiKey.model_armor_template",
               "verifyapikey.VA-ApiKey.developer.model_armor_template");
-      if (appRespTemplate != null && !appRespTemplate.trim().isEmpty()) {
+      if (appRespTemplate != null
+          && !appRespTemplate.trim().isEmpty()
+          && isValidIdentityClaimArmorTemplate(
+              appRespTemplate,
+              defaultArmorProj,
+              defaultArmorLoc,
+              vars,
+              !ruleRespTemplate.trim().isEmpty())) {
         rawRespTemplate = appRespTemplate;
         respArmorSource = "app_attribute";
       } else {
         String personaRespTemplate =
             vars.firstNonEmptyKey(
-                "propertyset.config.model_armor.persona." + identityPersona + ".response_template",
-                "propertyset.config.model_armor.persona." + identityPersona + ".template");
+                "propertyset.config.model_armor.persona." + safePersona + ".response_template",
+                "propertyset.config.model_armor.persona." + safePersona + ".template");
         if (personaRespTemplate != null && !personaRespTemplate.trim().isEmpty()) {
           rawRespTemplate = personaRespTemplate;
-          respArmorSource = "persona:" + identityPersona;
+          respArmorSource = "persona:" + safePersona;
         } else {
           String productRespTemplate =
               vars.firstNonEmptyKey(
@@ -3520,10 +4621,38 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
 
     GlobMatcher.ArmorTemplateSpec reqSpec =
         GlobMatcher.parseArmorTemplateSpec(rawReqTemplate, defaultArmorProj, defaultArmorLoc);
+    if (!reqSpec.valid) {
+      reqSpec = GlobMatcher.parseArmorTemplateSpec(globalArmorReqTemplate, defaultArmorProj, defaultArmorLoc);
+      reqArmorSource = "global_default";
+    }
     GlobMatcher.ArmorTemplateSpec respSpec =
         GlobMatcher.parseArmorTemplateSpec(rawRespTemplate, defaultArmorProj, defaultArmorLoc);
+    if (!respSpec.valid) {
+      respSpec = GlobMatcher.parseArmorTemplateSpec(globalArmorRespTemplate, defaultArmorProj, defaultArmorLoc);
+      respArmorSource = "global_default";
+    }
     boolean reqEnabled = globalArmorEnabled && reqSpec.enabled;
     boolean respEnabled = globalArmorEnabled && respSpec.enabled;
+
+    String currentReqArmorKey =
+        reqEnabled
+            ? (reqSpec.projectId + "/" + reqSpec.location + "/" + reqSpec.template)
+            : "none";
+    if (!isJudgeReResolve && !isCircuitBreakerSecondPass) {
+      vars.set("model_armor_pass1_req_key", currentReqArmorKey);
+      vars.set("judge_armor_recheck_needed", "false");
+    } else if (!isJudgeReResolve && !"true".equals(vars.getString("trigger_judge"))) {
+      // Pre-SUP non-judge circuit breaker promotion: SUP-SanitizeUserPrompt has not run yet
+      // and will scan currentReqArmorKey immediately afterward.
+      vars.set("model_armor_pass1_req_key", currentReqArmorKey);
+      vars.set("judge_armor_recheck_needed", "false");
+    } else {
+      // Post-SUP judge re-resolution or post-judge circuit breaker promotion: always compare
+      // against the actually scanned Pass 1 key without overwriting it before SUP re-scan runs.
+      String pass1ReqArmorKey = vars.getOrDefault("model_armor_pass1_req_key", "none");
+      boolean armorRecheckNeeded = reqEnabled && !currentReqArmorKey.equals(pass1ReqArmorKey);
+      vars.set("judge_armor_recheck_needed", armorRecheckNeeded ? "true" : "false");
+    }
 
     vars.set("model_armor_request_enabled", reqEnabled ? "true" : "false");
     vars.set("model_armor_request_project_id", reqSpec.projectId);
@@ -3540,8 +4669,12 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     String combinedArmorSource =
         reqArmorSource.equals(respArmorSource) ? reqArmorSource : (reqArmorSource + "/" + respArmorSource);
     vars.set("model_armor_source", combinedArmorSource);
-    vars.set("response.header.X-Gateway-Model-Armor-Request-Template", reqEnabled ? reqSpec.template : "none");
-    vars.set("response.header.X-Gateway-Model-Armor-Response-Template", respEnabled ? respSpec.template : "none");
+    String safeReqHdr =
+        reqEnabled && GlobMatcher.isSafeSegment(reqSpec.template) ? reqSpec.template : "none";
+    String safeRespHdr =
+        respEnabled && GlobMatcher.isSafeSegment(respSpec.template) ? respSpec.template : "none";
+    vars.set("response.header.X-Gateway-Model-Armor-Request-Template", safeReqHdr);
+    vars.set("response.header.X-Gateway-Model-Armor-Response-Template", safeRespHdr);
     vars.set("response.header.X-Gateway-Model-Armor-Source", combinedArmorSource);
 
     vars.set("response.header.X-Gateway-Requested-Model", requestedModel);
@@ -3554,8 +4687,9 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
 
   private boolean hasClientOpenAiKey(VarCache vars, Boolean[] cached) {
     if (cached[0] == null) {
+      String clientRef = vars.getNonEmpty("verifyapikey.VA-ApiKey.openai_api_key_ref");
       boolean has = vars.getNonEmpty("verifyapikey.VA-ApiKey.openai_api_key") != null
-          || vars.getNonEmpty("verifyapikey.VA-ApiKey.openai_api_key_ref") != null
+          || GlobMatcher.isSafeClientAppTokenRef(clientRef)
           || vars.getNonEmpty("apiproduct.openai_api_key") != null
           || vars.getNonEmpty("apiproduct.openai_api_key_ref") != null;
       cached[0] = Boolean.valueOf(has);
@@ -3571,8 +4705,9 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         || vars.getNonEmpty("propertyset.model_locations." + m + ".url") != null) {
       return true;
     }
+    String modelClientRef = vars.getNonEmpty("verifyapikey.VA-ApiKey." + m + "_api_key_ref");
     if (vars.getNonEmpty("verifyapikey.VA-ApiKey." + m + "_api_key") != null
-        || vars.getNonEmpty("verifyapikey.VA-ApiKey." + m + "_api_key_ref") != null) {
+        || GlobMatcher.isSafeClientAppTokenRef(modelClientRef)) {
       return true;
     }
     if ("openai".equals(pubPrefix)) {
@@ -3624,9 +4759,28 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     return shouldBypassAlias(vars, m, pubPrefix, hasClientOpenAiKeyCached) ? null : candidateAlias;
   }
 
+  private static String resolveExplicitAllowedModels(VarCache vars, String... keys) {
+    for (String k : keys) {
+      if (k == null || k.isEmpty()) {
+        continue;
+      }
+      Object raw = vars.get(k);
+      if (raw != null) {
+        String s = String.valueOf(raw);
+        if (!"unset".equalsIgnoreCase(s.trim())) {
+          return s;
+        }
+      }
+    }
+    return null;
+  }
+
   private static boolean checkModelAllowed(String modelId, boolean hasWildcardAll, List<String> normAllowPatterns) {
-    if (hasWildcardAll || normAllowPatterns.isEmpty()) {
+    if (hasWildcardAll) {
       return true;
+    }
+    if (normAllowPatterns == null || normAllowPatterns.isEmpty()) {
+      return false;
     }
     String lowerModel = (modelId != null ? modelId : "").trim().toLowerCase(Locale.ROOT);
     for (String pat : normAllowPatterns) {
@@ -3637,10 +4791,33 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     return false;
   }
 
+  private static boolean resolveCanonicalStreamFlag(
+      VarCache vars, Map<String, Object> body, boolean ignoreBodyStream) {
+    Object rawVar = vars.get("stream");
+    if (rawVar != null) {
+      return Boolean.TRUE.equals(rawVar) || "true".equalsIgnoreCase(String.valueOf(rawVar));
+    }
+    if (ignoreBodyStream || body == null) {
+      return false;
+    }
+    return Boolean.TRUE.equals(body.get("stream"));
+  }
+
   // =========================================================================
   // 7. inject_anthropic_version
   // =========================================================================
+  private static void reapplyExternalOutboundAuthHeader(VarCache vars) {
+    if ("openai-custom".equals(vars.getString("route_target"))) {
+      String hdr = vars.getNonEmpty("private.outbound_auth_header");
+      String val = vars.getNonEmpty("private.outbound_auth_value");
+      if (hdr != null && val != null && GlobMatcher.isSafeHeaderName(hdr)) {
+        vars.set("request.header." + hdr.trim(), val);
+      }
+    }
+  }
+
   private void executeInjectAnthropicVersion(VarCache vars) {
+    reapplyExternalOutboundAuthHeader(vars);
     String customUrl = vars.getNonEmpty("model_custom_url");
     String activeModel = vars.getOrDefault("model", "claude-haiku-4-5");
     if (customUrl != null) {
@@ -3655,6 +4832,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         throw new SecurityAccessDeniedException(
             "Cross-project or non-Google custom_url is not permitted with Vertex IAM authentication.");
       }
+      vars.set("gateway_target_url", customUrl);
       vars.set("target.url", customUrl);
     }
     String reqContent = vars.getNonEmpty("request.content");
@@ -3688,12 +4866,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     String upstreamModel = vars.getNonEmpty("propertyset.model_locations." + activeModel + ".upstream_model");
 
     boolean isGeminiContents = "gemini".equals(requestFormat) && body.get("contents") instanceof List;
-    boolean isStream =
-        (!isGeminiContents
-                && (Boolean.TRUE.equals(body.get("stream"))
-                    || "true".equals(String.valueOf(body.get("stream")))))
-            || Boolean.TRUE.equals(vars.get("stream"))
-            || "true".equals(vars.getString("stream"));
+    boolean isStream = resolveCanonicalStreamFlag(vars, body, isGeminiContents);
 
     body =
         transcodeRequestToAnthropicAst(
@@ -3726,6 +4899,8 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       String configuredAnthropicVersion,
       boolean includeStreamFlag,
       VarCache vars) {
+    String[] lazyGcsBuckets = new String[] {null};
+    String[] lazyMediaHosts = new String[] {null};
     if ("gemini".equals(requestFormat) && body.get("contents") instanceof List) {
       List<Map<String, Object>> anthropicMessages = new ArrayList<>();
       Map<String, String> fnNameToLastCallId = new LinkedHashMap<>();
@@ -3773,6 +4948,10 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
               String mime = firstNonEmpty(GlobMatcher.asString(fd.get("mimeType")), "");
               String uri = firstNonEmpty(GlobMatcher.asString(fd.get("fileUri")), "");
               if (!uri.isEmpty()) {
+                validateMediaUriForGemini(
+                    uri,
+                    resolveAllowedGcsBuckets(vars, lazyGcsBuckets),
+                    resolveAllowedMediaHosts(vars, lazyMediaHosts));
                 Map<String, Object> src = new LinkedHashMap<>();
                 src.put("type", "url");
                 src.put("url", uri);
@@ -4031,7 +5210,8 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
                     blocks.add(tb);
                   } else if ("image_url".equals(iType)) {
                     Map<String, Object> convertedImg =
-                        convertOpenAiImageUrlToAnthropicBlock(item.get("image_url"));
+                        convertOpenAiImageUrlToAnthropicBlock(
+                            item.get("image_url"), vars, lazyGcsBuckets, lazyMediaHosts);
                     if (convertedImg != null) {
                       blocks.add(convertedImg);
                     }
@@ -4039,7 +5219,13 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
                     Map<String, Object> fMap = GlobMatcher.asMap(item.get("file"));
                     String fileData = firstNonEmpty(GlobMatcher.asString(fMap.get("file_data")), "");
                     Map<String, Object> convertedDoc =
-                        convertDataUriOrUrlToAnthropicBlock(fileData, "application/pdf", "document");
+                        convertDataUriOrUrlToAnthropicBlock(
+                            fileData,
+                            "application/pdf",
+                            "document",
+                            vars,
+                            lazyGcsBuckets,
+                            lazyMediaHosts);
                     if (convertedDoc != null) {
                       blocks.add(convertedDoc);
                     }
@@ -4052,8 +5238,12 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
                     blocks.add(cleanTu);
                   } else if ("tool_result".equals(iType)) {
                     hasHistoricalToolBlocks = true;
+                    validateMediaContentBlocks(
+                        Collections.singletonList(item), vars, lazyGcsBuckets, lazyMediaHosts, 0);
                     blocks.add(item);
                   } else if ("image".equals(iType) || "document".equals(iType)) {
+                    validateMediaContentBlocks(
+                        Collections.singletonList(item), vars, lazyGcsBuckets, lazyMediaHosts, 0);
                     blocks.add(item);
                   }
                 }
@@ -4174,11 +5364,20 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       }
       return claudeBody;
     } else {
+      if (requestFormat != null
+          && !"claude".equals(requestFormat)
+          && !"anthropic".equals(requestFormat)) {
+        throw new InvalidRequestViolationException(
+            "Incompatible payload format '" + requestFormat + "' for Anthropic target without 'contents' or 'messages'.");
+      }
+      validateMessageMediaBlocks(GlobMatcher.asList(body.get("messages")), vars);
       body.remove("models");
       body.remove("plugins");
       body.remove("provider");
       body.remove("stream_options");
-      if (!includeStreamFlag) {
+      if (includeStreamFlag) {
+        body.put("stream", Boolean.TRUE);
+      } else {
         body.remove("stream");
       }
       if (body.get("response_format") != null) {
@@ -4210,6 +5409,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       String rpcAction = isStream ? "streamRawPredict" : "rawPredict";
       String targetUrl = "https://" + endpointHost + "/v1/projects/" + project + "/locations/"
           + modelLocation + "/publishers/anthropic/models/" + targetModel + ":" + rpcAction;
+      vars.set("gateway_target_url", targetUrl);
       vars.set("target.url", targetUrl);
     }
   }
@@ -4218,8 +5418,19 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
   // 8. anthropic_to_gemini
   // =========================================================================
   private void executeAnthropicToGemini(VarCache vars) {
+    reapplyExternalOutboundAuthHeader(vars);
     String nativeRewrittenUrl = vars.getNonEmpty("gemini_native_target_url");
-    if (nativeRewrittenUrl != null && "gemini".equals(vars.getString("request_format"))) {
+    String reqFmt = vars.getString("request_format");
+    if (nativeRewrittenUrl == null
+        && "claude".equals(reqFmt)
+        && vars.getOrDefault("proxy.pathsuffix", "").contains("/publishers/anthropic/")) {
+      throw new SecurityAccessDeniedException(
+          "Unrewritten Anthropic publisher path cannot be forwarded to Gemini native target.");
+    }
+    if (nativeRewrittenUrl != null
+        && ("gemini".equals(reqFmt)
+            || vars.getOrDefault("proxy.pathsuffix", "").contains("/publishers/"))) {
+      vars.set("gateway_target_url", nativeRewrittenUrl);
       vars.set("target.copy.pathsuffix", "false");
       vars.set("target.copy.queryparams", "false");
       vars.set("target.url", nativeRewrittenUrl);
@@ -4269,10 +5480,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
 
     Map<String, Object> geminiReq = transcodeRequestToGeminiAst(anthropicReq, model, vars);
 
-    boolean stream = Boolean.TRUE.equals(anthropicReq.get("stream"))
-        || "true".equals(String.valueOf(anthropicReq.get("stream")))
-        || Boolean.TRUE.equals(vars.get("stream"))
-        || "true".equals(vars.getString("stream"));
+    boolean stream = resolveCanonicalStreamFlag(vars, anthropicReq, false);
     String actionName = stream ? "streamGenerateContent" : "generateContent";
 
     String gatewayProj = resolveGcpProjectId(vars, false);
@@ -4294,6 +5502,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         throw new SecurityAccessDeniedException(
             "Non-Google or cross-project custom URL cannot be routed through a Google IAM Vertex target.");
       }
+      vars.set("gateway_target_url", customUrl);
       vars.set("target.url", customUrl);
     } else {
       String upstreamModel = vars.getNonEmpty("propertyset.model_locations." + model + ".upstream_model");
@@ -4309,50 +5518,83 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       }
       String targetUrl = "https://" + endpointHost + "/v1/projects/" + project + "/locations/"
           + modelLocation + "/publishers/google/models/" + targetGeminiModel + ":" + actionName + (stream ? "?alt=sse" : "");
+      vars.set("gateway_target_url", targetUrl);
       vars.set("target.url", targetUrl);
     }
   }
 
   static Map<String, Object> transcodeRequestToGeminiAst(
       Map<String, Object> anthropicReq, String model, VarCache vars) {
-    if (anthropicReq.get("cachedContent") instanceof String) {
-      String cc = ((String) anthropicReq.get("cachedContent")).trim();
-      String lowerCc = cc.toLowerCase(Locale.ROOT);
-      if (lowerCc.contains("..") || lowerCc.contains("%2e")) {
+    boolean hasCamelCc =
+        anthropicReq.containsKey("cachedContent") && anthropicReq.get("cachedContent") != null;
+    boolean hasSnakeCc =
+        anthropicReq.containsKey("cached_content") && anthropicReq.get("cached_content") != null;
+    if (hasCamelCc && hasSnakeCc) {
+      throw new InvalidRequestViolationException(
+          "Duplicate camelCase 'cachedContent' and snake_case 'cached_content' fields are not permitted.");
+    }
+    Object rawCcObj =
+        hasCamelCc ? anthropicReq.get("cachedContent") : anthropicReq.get("cached_content");
+    String validatedCachedContent = null;
+    if (rawCcObj != null) {
+      if (!(rawCcObj instanceof String)) {
         throw new InvalidRequestViolationException("Invalid cachedContent resource identifier.");
       }
-      String ccProj = GlobMatcher.extractPathProject(cc);
-      if (ccProj != null
-          && vars != null
-          && !isAllowedCallerGcpProject(
-              ccProj,
-              resolveGcpProjectId(vars, false),
-              resolveActiveVertexProjectId(vars, model),
-              vars)) {
-        throw new SecurityAccessDeniedException(
-            "Cross-project cachedContent access ('" + ccProj + "') is not permitted.");
+      String cc = ((String) rawCcObj).trim();
+      if (!cc.isEmpty()) {
+        if (GlobMatcher.containsUnsafeVertexResourceChars(cc)
+            || GlobMatcher.hasMultipleProjectSegments(cc)) {
+          throw new InvalidRequestViolationException("Invalid cachedContent resource identifier.");
+        }
+        String ccProj = GlobMatcher.extractPathProject(cc);
+        if (ccProj == null || ccProj.isEmpty()) {
+          throw new InvalidRequestViolationException("Invalid cachedContent resource identifier.");
+        }
+        if (vars != null
+            && !isAllowedCallerBodyGcpProject(
+                ccProj,
+                resolveGcpProjectId(vars, false),
+                resolveActiveVertexProjectId(vars, model),
+                vars)) {
+          throw new SecurityAccessDeniedException(
+              "Cross-project cachedContent access ('" + ccProj + "') is not permitted.");
+        }
+        validatedCachedContent = cc;
       }
     }
 
+    if (anthropicReq.get("modelArmorConfig") != null
+        || anthropicReq.get("model_armor_config") != null) {
+      throw new SecurityAccessDeniedException(
+          "Caller-supplied 'modelArmorConfig' is not permitted; Model Armor is enforced by the gateway.");
+    }
+    anthropicReq.remove("modelArmorConfig");
+    anthropicReq.remove("model_armor_config");
+
+    if (anthropicReq.get("tools") != null) {
+      validateVertexToolsForIam(
+          anthropicReq.get("tools"),
+          vars,
+          model,
+          vars != null ? resolveActiveVertexProjectId(vars, model) : null,
+          null);
+    }
+
     String[] lazyGcsBuckets = new String[] {null};
+    String[] lazyMediaHosts = new String[] {null};
     if (anthropicReq.get("contents") instanceof List) {
       if (vars != null) {
+        String allowedMediaHosts = vars.getNonEmpty("propertyset.config.allowed_media_hosts");
+        for (String sysKey : GEMINI_SYSTEM_KEYS) {
+          Object rawSys = anthropicReq.get(sysKey);
+          if (rawSys instanceof Map) {
+            validateGeminiPartsMediaForTranscode(
+                GlobMatcher.asMap(rawSys), vars, lazyGcsBuckets, allowedMediaHosts);
+          }
+        }
         for (Object cObj : (List<?>) anthropicReq.get("contents")) {
-          Map<String, Object> c = GlobMatcher.asMap(cObj);
-          List<Object> cParts = c != null ? GlobMatcher.asList(c.get("parts")) : null;
-          if (cParts == null) {
-            continue;
-          }
-          for (Object pObj : cParts) {
-            Map<String, Object> pt = GlobMatcher.asMap(pObj);
-            if (pt != null && pt.get("fileData") instanceof Map) {
-              Map<String, Object> fd = GlobMatcher.asMap(pt.get("fileData"));
-              String fUri = fd != null ? GlobMatcher.asString(fd.get("fileUri")) : null;
-              if (fUri != null && !fUri.isEmpty()) {
-                validateMediaUriForGemini(fUri, resolveAllowedGcsBuckets(vars, lazyGcsBuckets));
-              }
-            }
-          }
+          validateGeminiPartsMediaForTranscode(
+              GlobMatcher.asMap(cObj), vars, lazyGcsBuckets, allowedMediaHosts);
         }
       }
       anthropicReq.remove("models");
@@ -4365,8 +5607,8 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     }
 
     Map<String, Object> geminiReq = new LinkedHashMap<>();
-    if (anthropicReq.get("cachedContent") instanceof String) {
-      geminiReq.put("cachedContent", anthropicReq.get("cachedContent"));
+    if (validatedCachedContent != null) {
+      geminiReq.put("cachedContent", validatedCachedContent);
     }
 
     Object sysObj = anthropicReq.get("system");
@@ -4520,7 +5762,8 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
             } else if ("image".equals(bType) && block.get("source") instanceof Map) {
               Map<String, Object> src = GlobMatcher.asMap(block.get("source"));
               Map<String, Object> mediaPart =
-                  convertAnthropicMediaSourceToGeminiPart(src, "image/jpeg", vars, lazyGcsBuckets);
+                  convertAnthropicMediaSourceToGeminiPart(
+                      src, "image/jpeg", vars, lazyGcsBuckets, lazyMediaHosts);
               if (mediaPart != null) {
                 parts.add(mediaPart);
               }
@@ -4533,14 +5776,15 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
               } else if (src != null) {
                 Map<String, Object> docPart =
                     convertAnthropicMediaSourceToGeminiPart(
-                        src, "application/pdf", vars, lazyGcsBuckets);
+                        src, "application/pdf", vars, lazyGcsBuckets, lazyMediaHosts);
                 if (docPart != null) {
                   parts.add(docPart);
                 }
               }
             } else if ("image_url".equals(bType)) {
               Map<String, Object> imgPart =
-                  convertOpenAiImageUrlToGeminiPart(block.get("image_url"), vars, lazyGcsBuckets);
+                  convertOpenAiImageUrlToGeminiPart(
+                      block.get("image_url"), vars, lazyGcsBuckets, lazyMediaHosts);
               if (imgPart != null) {
                 parts.add(imgPart);
               }
@@ -4549,7 +5793,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
               String fileData = firstNonEmpty(GlobMatcher.asString(fMap.get("file_data")), "");
               Map<String, Object> docPart =
                   convertDataUriOrUrlToGeminiPart(
-                      fileData, "application/pdf", vars, lazyGcsBuckets);
+                      fileData, "application/pdf", vars, lazyGcsBuckets, lazyMediaHosts);
               if (docPart != null) {
                 parts.add(docPart);
               }
@@ -4837,11 +6081,20 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         defs.putAll(d2);
       }
     }
-    return sanitizeGeminiSchemaNode(schemaObj, defs, new LinkedHashSet<String>(), 0);
+    return sanitizeGeminiSchemaNode(
+        schemaObj, defs, new LinkedHashSet<String>(), 0, new int[] {2048});
   }
 
   private static Object sanitizeGeminiSchemaNode(
-      Object schemaObj, Map<String, Object> defs, Set<String> activeRefs, int depth) {
+      Object schemaObj,
+      Map<String, Object> defs,
+      Set<String> activeRefs,
+      int depth,
+      int[] remainingNodes) {
+    if (--remainingNodes[0] < 0) {
+      throw new InvalidRequestViolationException(
+          "Tool JSON schema exceeds maximum allowed expansion complexity.");
+    }
     if (depth > 32) {
       Map<String, Object> fallback = new LinkedHashMap<>();
       fallback.put("type", "object");
@@ -4850,7 +6103,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     if (schemaObj instanceof List) {
       List<Object> res = new ArrayList<>();
       for (Object item : (List<?>) schemaObj) {
-        res.add(sanitizeGeminiSchemaNode(item, defs, activeRefs, depth + 1));
+        res.add(sanitizeGeminiSchemaNode(item, defs, activeRefs, depth + 1, remainingNodes));
       }
       return res;
     }
@@ -4883,7 +6136,9 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       if (defName != null && localDefs.containsKey(defName) && !activeRefs.contains(defName)) {
         Set<String> nextRefs = new LinkedHashSet<>(activeRefs);
         nextRefs.add(defName);
-        Object resolved = sanitizeGeminiSchemaNode(localDefs.get(defName), localDefs, nextRefs, depth + 1);
+        Object resolved =
+            sanitizeGeminiSchemaNode(
+                localDefs.get(defName), localDefs, nextRefs, depth + 1, remainingNodes);
         if (resolved instanceof Map) {
           Map<String, Object> merged = new LinkedHashMap<>((Map<String, Object>) resolved);
           if (src.get("description") instanceof String && !merged.containsKey("description")) {
@@ -4917,7 +6172,8 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           String propName = String.valueOf(propEntry.getKey());
           cleanProps.put(
               propName,
-              sanitizeGeminiSchemaNode(propEntry.getValue(), localDefs, activeRefs, depth + 1));
+              sanitizeGeminiSchemaNode(
+                  propEntry.getValue(), localDefs, activeRefs, depth + 1, remainingNodes));
         }
         clean.put("properties", cleanProps);
         continue;
@@ -4968,9 +6224,12 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           clean.put("nullable", Boolean.TRUE);
         }
       } else if ("oneOf".equals(k) && val instanceof List) {
-        clean.put("anyOf", sanitizeGeminiSchemaNode(val, localDefs, activeRefs, depth + 1));
+        clean.put(
+            "anyOf",
+            sanitizeGeminiSchemaNode(val, localDefs, activeRefs, depth + 1, remainingNodes));
       } else if ("allOf".equals(k) && val instanceof List) {
-        Object sanitizedBranchesObj = sanitizeGeminiSchemaNode(val, localDefs, activeRefs, depth + 1);
+        Object sanitizedBranchesObj =
+            sanitizeGeminiSchemaNode(val, localDefs, activeRefs, depth + 1, remainingNodes);
         if (sanitizedBranchesObj instanceof List) {
           List<?> branches = (List<?>) sanitizedBranchesObj;
           if (!branches.isEmpty()) {
@@ -5028,7 +6287,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
           }
         }
       } else {
-        clean.put(k, sanitizeGeminiSchemaNode(val, localDefs, activeRefs, depth + 1));
+        clean.put(k, sanitizeGeminiSchemaNode(val, localDefs, activeRefs, depth + 1, remainingNodes));
       }
     }
     if (clean.get("properties") instanceof Map && clean.get("required") instanceof List) {
@@ -5052,6 +6311,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
   // 9. restore_model_openai
   // =========================================================================
   private void executeRestoreModelOpenAi(VarCache vars) {
+    reapplyExternalOutboundAuthHeader(vars);
     String reqContent = vars.getNonEmpty("request.content");
     boolean checkDuplicateKeys = !"true".equals(vars.getString("payload_strict_validated"));
     Map<String, Object> body =
@@ -5073,15 +6333,12 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     String transcodedReasoningEffort = null;
     if (!isEmbeddings && !"openai".equals(requestFormat) && reqContent != null) {
       transcodedReasoningEffort = extractTranscodedOpenAiReasoningEffort(body);
-      boolean wantStream =
-          Boolean.TRUE.equals(body.get("stream"))
-              || "true".equals(String.valueOf(body.get("stream")))
-              || Boolean.TRUE.equals(vars.get("stream"))
-              || "true".equals(vars.getString("stream"));
+      boolean wantStream = resolveCanonicalStreamFlag(vars, body, false);
       body = transcodeRequestToOpenAiAst(body, requestFormat);
       if (wantStream) {
         body.put("stream", Boolean.TRUE);
-        vars.set("stream", Boolean.TRUE);
+      } else {
+        body.remove("stream");
       }
     }
 
@@ -5101,13 +6358,20 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       throw new SecurityAccessDeniedException(
           "Cross-project or non-Google custom_url is not permitted with Vertex IAM authentication.");
     }
-    if (isVertexIamOpenAiTarget && !isEmbeddings) {
+    if (!isEmbeddings) {
+      if (isVertexIamOpenAiTarget) {
+        validateAndRejectVertexOpenAiExtensions(body);
+        if (body.get("tools") != null) {
+          validateVertexToolsForIam(body.get("tools"), vars, routedModel, projectId, null);
+        }
+      }
       validateOpenAiMessagesMediaForVertexIam(body, vars);
     }
 
     if (isEmbeddings) {
       if (customUrl != null) {
         String embedUrl = customUrl.replaceAll("/chat/completions/?$", "/embeddings");
+        vars.set("gateway_target_url", embedUrl);
         vars.set("target.url", embedUrl);
         body.put("model", firstNonEmpty(upstreamModel, routedModel));
         if (reqContent != null) {
@@ -5128,6 +6392,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         }
         String predictUrl = "https://" + predictHost + "/v1/projects/" + projectId + "/locations/"
             + loc + "/publishers/google/models/" + effectiveEmbModel + ":predict";
+        vars.set("gateway_target_url", predictUrl);
         vars.set("target.copy.pathsuffix", "false");
         vars.set("target.url", predictUrl);
         vars.set("vertex_predict_embeddings", "true");
@@ -5175,6 +6440,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       } else {
         String maasEmbedUrl = "https://" + endpointHost + "/v1/projects/" + projectId + "/locations/"
             + modelLocation + "/endpoints/openapi/embeddings";
+        vars.set("gateway_target_url", maasEmbedUrl);
         vars.set("target.url", maasEmbedUrl);
         String rawEmbedModel = firstNonEmpty(upstreamModel, routedModel);
         body.put(
@@ -5187,6 +6453,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     } else {
       String finalOpenAiModel;
       if (customUrl != null) {
+        vars.set("gateway_target_url", customUrl);
         vars.set("target.url", customUrl);
         boolean isVertexOpenApiUrl =
             customUrl.contains("googleapis.com") && customUrl.contains("/endpoints/openapi/");
@@ -5200,6 +6467,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       } else {
         String vertexOpenAiUrl = "https://" + endpointHost + "/v1/projects/" + projectId + "/locations/"
             + modelLocation + "/endpoints/openapi/chat/completions";
+        vars.set("gateway_target_url", vertexOpenAiUrl);
         vars.set("target.url", vertexOpenAiUrl);
         String rawOpenAiModel =
             (upstreamModel != null && !upstreamModel.isEmpty())
@@ -5219,8 +6487,12 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         body.remove("presence_penalty");
       }
 
-      if (Boolean.TRUE.equals(body.get("stream")) || "true".equals(String.valueOf(body.get("stream")))) {
-        vars.set("stream", Boolean.TRUE);
+      boolean canonicalStream = resolveCanonicalStreamFlag(vars, body, false);
+      if (canonicalStream) {
+        body.put("stream", Boolean.TRUE);
+        if (vars.get("stream") == null) {
+          vars.set("stream", Boolean.TRUE);
+        }
         Map<String, Object> streamOpts = GlobMatcher.asMap(body.get("stream_options"));
         if ("openai".equals(requestFormat)
             && streamOpts != null
@@ -5243,6 +6515,8 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         } else if (streamOpts != null && isMistralApi) {
           body.remove("stream_options");
         }
+      } else {
+        body.remove("stream");
       }
 
       if (reqContent != null) {
@@ -5792,37 +7066,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     if (body == null || vars == null || !(body.get("messages") instanceof List)) {
       return;
     }
-    String[] lazyGcsBuckets = null;
-    for (Object mObj : (List<?>) body.get("messages")) {
-      Map<String, Object> m = GlobMatcher.asMap(mObj);
-      if (m == null || !(m.get("content") instanceof List)) {
-        continue;
-      }
-      for (Object pObj : (List<?>) m.get("content")) {
-        Map<String, Object> p = GlobMatcher.asMap(pObj);
-        if (p == null) {
-          continue;
-        }
-        String pType = GlobMatcher.asString(p.get("type"));
-        String mUri = null;
-        if ("image_url".equals(pType)) {
-          Object iu = p.get("image_url");
-          if (iu instanceof String) {
-            mUri = (String) iu;
-          } else if (iu instanceof Map) {
-            mUri = GlobMatcher.asString(((Map<?, ?>) iu).get("url"));
-          }
-        } else if ("file".equals(pType) && p.get("file") instanceof Map) {
-          mUri = GlobMatcher.asString(((Map<?, ?>) p.get("file")).get("file_data"));
-        }
-        if (mUri != null && !mUri.isEmpty() && !mUri.startsWith("data:")) {
-          if (lazyGcsBuckets == null) {
-            lazyGcsBuckets = new String[] {null};
-          }
-          validateMediaUriForGemini(mUri, resolveAllowedGcsBuckets(vars, lazyGcsBuckets));
-        }
-      }
-    }
+    validateMessageMediaBlocks(GlobMatcher.asList(body.get("messages")), vars);
   }
 
   static boolean isOpenAiReasoningModel(String modelId) {
@@ -6094,18 +7338,24 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     if (geminiReq == null || modelId == null || modelId.isEmpty()) {
       return false;
     }
+    boolean mutated = false;
+    if (geminiReq.remove("modelArmorConfig") != null) {
+      mutated = true;
+    }
+    if (geminiReq.remove("model_armor_config") != null) {
+      mutated = true;
+    }
     String genConfigKey = "generationConfig";
     Map<String, Object> genConfig = GlobMatcher.asMap(geminiReq.get("generationConfig"));
     if (genConfig == null) {
       genConfig = GlobMatcher.asMap(geminiReq.get("generation_config"));
       if (genConfig == null) {
-        return false;
+        return mutated;
       }
       genConfigKey = "generation_config";
     }
     int slashIdx = modelId.indexOf('/');
     String bare = (slashIdx != -1 ? modelId.substring(slashIdx + 1) : modelId).toLowerCase(Locale.ROOT);
-    boolean mutated = false;
 
     if (bare.startsWith("gemini-3.5-flash-lite")) {
       if (genConfig.remove("frequencyPenalty") != null) {
@@ -6410,31 +7660,48 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     return new LinkedHashMap<>();
   }
 
-  private static Map<String, Object> convertOpenAiImageUrlToAnthropicBlock(Object imageUrlField) {
+  private static Map<String, Object> convertOpenAiImageUrlToAnthropicBlock(
+      Object imageUrlField,
+      VarCache vars,
+      String[] lazyGcsBuckets,
+      String[] lazyMediaHosts) {
     String url = null;
     if (imageUrlField instanceof String) {
       url = (String) imageUrlField;
     } else if (imageUrlField instanceof Map) {
       url = GlobMatcher.asString(((Map<?, ?>) imageUrlField).get("url"));
     }
-    return convertDataUriOrUrlToAnthropicBlock(url, "image/jpeg", "image");
+    return convertDataUriOrUrlToAnthropicBlock(
+        url, "image/jpeg", "image", vars, lazyGcsBuckets, lazyMediaHosts);
   }
 
   private static Map<String, Object> convertDataUriOrUrlToAnthropicBlock(
-      String rawUrl, String defaultMime, String defaultBlockType) {
+      String rawUrl,
+      String defaultMime,
+      String defaultBlockType,
+      VarCache vars,
+      String[] lazyGcsBuckets,
+      String[] lazyMediaHosts) {
     if (rawUrl == null || rawUrl.trim().isEmpty()) {
       return null;
     }
     String url = rawUrl.trim();
-    if (url.startsWith("data:")) {
+    if (url.regionMatches(true, 0, "data:", 0, 5)) {
       int commaIdx = url.indexOf(',');
       if (commaIdx != -1) {
         String header = url.substring(5, commaIdx);
+        if (!isCanonicalBase64DataUriHeader(header)) {
+          throw new InvalidRequestViolationException(
+              "Data URI media blocks must use canonical ';base64' encoding.");
+        }
         String b64 = url.substring(commaIdx + 1);
-        int semiIdx = header.indexOf(';');
-        String mime = semiIdx != -1 ? header.substring(0, semiIdx) : header;
+        String mime = normalizeMimeType(header);
         if (mime.isEmpty()) {
           mime = defaultMime;
+        }
+        if ("image".equals(defaultBlockType) && !mime.startsWith("image/")) {
+          throw new InvalidRequestViolationException(
+              "Media block 'image' requires an image/* MIME type.");
         }
         Map<String, Object> src = new LinkedHashMap<>();
         src.put("type", "base64");
@@ -6445,7 +7712,12 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         blk.put("source", src);
         return blk;
       }
+      throw new InvalidRequestViolationException("Malformed data URI in media block.");
     }
+    validateMediaUriForGemini(
+        url,
+        resolveAllowedGcsBuckets(vars, lazyGcsBuckets),
+        resolveAllowedMediaHosts(vars, lazyMediaHosts));
     Map<String, Object> src = new LinkedHashMap<>();
     src.put("type", "url");
     src.put("url", url);
@@ -6458,6 +7730,9 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
   }
 
   private static String resolveAllowedGcsBuckets(VarCache vars, String[] lazyCache) {
+    if (vars == null) {
+      return null;
+    }
     if (lazyCache[0] == null) {
       String cfg =
           vars.firstNonEmptyKey(
@@ -6469,15 +7744,909 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     return lazyCache[0].isEmpty() ? null : lazyCache[0];
   }
 
+  private static String resolveAllowedMediaHosts(VarCache vars, String[] lazyCache) {
+    if (vars == null) {
+      return null;
+    }
+    if (lazyCache[0] == null) {
+      String cfg = vars.getNonEmpty("propertyset.config.allowed_media_hosts");
+      lazyCache[0] = cfg != null ? cfg : "";
+    }
+    return lazyCache[0].isEmpty() ? null : lazyCache[0];
+  }
+
+  private static void validateMessageMediaBlocks(List<Object> messages, VarCache vars) {
+    if (messages == null || messages.isEmpty()) {
+      return;
+    }
+    String[] lazyGcsBuckets = new String[] {null};
+    String[] lazyMediaHosts = new String[] {null};
+    for (Object mObj : messages) {
+      Map<String, Object> m = GlobMatcher.asMap(mObj);
+      if (m == null) {
+        continue;
+      }
+      List<Object> blocks = GlobMatcher.asList(m.get("content"));
+      if (blocks != null && !blocks.isEmpty()) {
+        validateMediaContentBlocks(blocks, vars, lazyGcsBuckets, lazyMediaHosts, 0);
+      }
+    }
+  }
+
+  private static void extractPromptFromContentBlocks(
+      List<?> blocks, StringBuilder sb, long[] totalPromptLen, int depth) {
+    if (blocks == null) {
+      return;
+    }
+    if (depth > 3) {
+      throw new InvalidRequestViolationException(
+          "Content block nesting depth exceeds maximum allowed limit.");
+    }
+    for (Object bObj : blocks) {
+      Map<String, Object> b = GlobMatcher.asMap(bObj);
+      if (b == null) {
+        if (bObj != null) {
+          appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(bObj));
+        }
+        continue;
+      }
+      boolean extracted = false;
+      String bType = GlobMatcher.asString(b.get("type"));
+      if (b.get("text") != null) {
+        appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(b.get("text")));
+        extracted = true;
+      }
+      if (b.get("refusal") != null) {
+        Object blkRef = b.get("refusal");
+        appendBoundedPromptLine(
+            sb,
+            totalPromptLen,
+            blkRef instanceof String ? (String) blkRef : StrictJson.stringify(blkRef));
+        extracted = true;
+      }
+      if ("thinking".equals(bType) && b.get("thinking") != null) {
+        appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(b.get("thinking")));
+        extracted = true;
+      } else if ("tool_result".equals(bType)) {
+        Object trContent = b.get("content");
+        if (trContent instanceof String) {
+          appendBoundedPromptLine(sb, totalPromptLen, (String) trContent);
+          extracted = true;
+        } else if (trContent instanceof List) {
+          extractPromptFromContentBlocks((List<?>) trContent, sb, totalPromptLen, depth + 1);
+          extracted = true;
+        } else if (trContent != null) {
+          appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(trContent));
+          extracted = true;
+        }
+      } else if ("tool_use".equals(bType) && b.get("input") != null) {
+        if (sb != null && sb.length() < MAX_ARMOR_SCAN_CHARS) {
+          appendBoundedPromptLine(
+              sb, totalPromptLen, String.valueOf(b.get("name")) + ": " + StrictJson.stringify(b.get("input")));
+        } else {
+          long est = estimateJsonCharLength(b.get("input"), 0, 10_000_000L) + 16L;
+          totalPromptLen[0] = (totalPromptLen[0] < 0L ? est : totalPromptLen[0] + est);
+        }
+        extracted = true;
+      } else if ("document".equals(bType)) {
+        if (b.get("title") != null) {
+          appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(b.get("title")));
+          extracted = true;
+        }
+        if (b.get("context") != null) {
+          appendBoundedPromptLine(sb, totalPromptLen, String.valueOf(b.get("context")));
+          extracted = true;
+        }
+        Map<String, Object> docSrc = GlobMatcher.asMap(b.get("source"));
+        if (docSrc != null) {
+          String srcType = GlobMatcher.asString(docSrc.get("type"));
+          if ("text".equals(srcType) && docSrc.get("data") != null) {
+            Object docData = docSrc.get("data");
+            appendBoundedPromptLine(
+                sb,
+                totalPromptLen,
+                docData instanceof String ? (String) docData : StrictJson.stringify(docData));
+            extracted = true;
+          } else if ("content".equals(srcType) || docSrc.get("content") != null) {
+            Object docContent = docSrc.get("content");
+            if (docContent instanceof String) {
+              appendBoundedPromptLine(sb, totalPromptLen, (String) docContent);
+              extracted = true;
+            } else if (docContent instanceof List) {
+              extractPromptFromContentBlocks((List<?>) docContent, sb, totalPromptLen, depth + 1);
+              extracted = true;
+            } else if (docContent != null) {
+              appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(docContent));
+              extracted = true;
+            }
+          } else if (docSrc.get("data") instanceof String) {
+            String docMime =
+                firstNonEmpty(
+                    GlobMatcher.asString(docSrc.get("media_type")),
+                    GlobMatcher.asString(docSrc.get("mime_type")));
+            extractTextFromBase64Payload((String) docSrc.get("data"), docMime, sb, totalPromptLen);
+            extracted = true;
+          }
+        }
+      } else if ("image".equals(bType)) {
+        Map<String, Object> imgSrc = GlobMatcher.asMap(b.get("source"));
+        if (imgSrc != null && imgSrc.get("data") instanceof String) {
+          String imgMime =
+              firstNonEmpty(
+                  GlobMatcher.asString(imgSrc.get("media_type")),
+                  GlobMatcher.asString(imgSrc.get("mime_type")));
+          extractTextFromBase64Payload((String) imgSrc.get("data"), imgMime, sb, totalPromptLen);
+        }
+        extracted = true;
+      } else if ("image_url".equals(bType)) {
+        Object iuObj = b.get("image_url");
+        String iuStr =
+            iuObj instanceof String
+                ? (String) iuObj
+                : (iuObj instanceof Map ? GlobMatcher.asString(((Map<?, ?>) iuObj).get("url")) : null);
+        if (iuStr != null) {
+          extractTextFromDataUri(iuStr, "image/jpeg", sb, totalPromptLen);
+        }
+        extracted = true;
+      } else if ("file".equals(bType) && b.get("file") instanceof Map) {
+        Map<?, ?> fMap = (Map<?, ?>) b.get("file");
+        String fData =
+            firstNonEmpty(
+                GlobMatcher.asString(fMap.get("file_data")),
+                GlobMatcher.asString(fMap.get("data")),
+                GlobMatcher.asString(fMap.get("url")));
+        String fMime =
+            firstNonEmpty(
+                GlobMatcher.asString(fMap.get("mime_type")),
+                GlobMatcher.asString(fMap.get("media_type")));
+        if (fData != null) {
+          if (fData.trim().regionMatches(true, 0, "data:", 0, 5)) {
+            extractTextFromDataUri(fData, fMime != null ? fMime : "application/pdf", sb, totalPromptLen);
+          } else if (fMime != null && isTextInlineDataMime(fMime)) {
+            extractTextFromBase64Payload(fData, fMime, sb, totalPromptLen);
+          }
+        }
+        extracted = true;
+      }
+      if (!extracted
+          && !"image".equals(bType)
+          && !"image_url".equals(bType)
+          && !"file".equals(bType)
+          && !"document".equals(bType)
+          && !"video_url".equals(bType)
+          && !"audio_url".equals(bType)
+          && !"input_audio".equals(bType)) {
+        appendBoundedPromptLine(sb, totalPromptLen, StrictJson.stringify(bObj));
+      }
+    }
+  }
+
+  private static void validateMediaContentBlocks(
+      List<?> blocks,
+      VarCache vars,
+      String[] lazyGcsBuckets,
+      String[] lazyMediaHosts,
+      int depth) {
+    if (blocks == null) {
+      return;
+    }
+    if (depth > 3) {
+      throw new InvalidRequestViolationException(
+          "Content block nesting depth exceeds maximum allowed limit.");
+    }
+    for (Object bObj : blocks) {
+      Map<String, Object> b = GlobMatcher.asMap(bObj);
+      if (b == null) {
+        continue;
+      }
+      String bType = GlobMatcher.asString(b.get("type"));
+      if ("image_url".equals(bType)
+          || "video_url".equals(bType)
+          || "audio_url".equals(bType)
+          || "file_url".equals(bType)
+          || "media_url".equals(bType)) {
+        validateMediaUrlField(b.get(bType), vars, lazyGcsBuckets, lazyMediaHosts);
+        if ("image_url".equals(bType)) {
+          Object iuVal = b.get("image_url");
+          String iuStr =
+              iuVal instanceof String
+                  ? (String) iuVal
+                  : (iuVal instanceof Map ? GlobMatcher.asString(((Map<?, ?>) iuVal).get("url")) : null);
+          validateDataUriMimePrefix(iuStr, "image/", "image_url");
+        }
+      } else if ("file".equals(bType) && b.get("file") instanceof Map) {
+        validateMediaUrlField(b.get("file"), vars, lazyGcsBuckets, lazyMediaHosts);
+      } else if ("input_audio".equals(bType) && b.get("input_audio") instanceof Map) {
+        Map<?, ?> audioMap = (Map<?, ?>) b.get("input_audio");
+        validateOptionalMediaUri(
+            GlobMatcher.asString(audioMap.get("url")), vars, lazyGcsBuckets, lazyMediaHosts);
+        validateOptionalMediaUri(
+            GlobMatcher.asString(audioMap.get("file_uri")), vars, lazyGcsBuckets, lazyMediaHosts);
+        validateOptionalMediaUri(
+            GlobMatcher.asString(audioMap.get("uri")), vars, lazyGcsBuckets, lazyMediaHosts);
+        String audioData = GlobMatcher.asString(audioMap.get("data"));
+        if (audioData != null && looksLikeExternalMediaUri(audioData)) {
+          validateOptionalMediaUri(audioData, vars, lazyGcsBuckets, lazyMediaHosts);
+        }
+      } else if ("image".equals(bType) || "document".equals(bType)) {
+        Object rawSrc = b.get("source");
+        if (rawSrc != null && !(rawSrc instanceof Map)) {
+          throw new InvalidRequestViolationException(
+              "Media block 'source' must be a JSON object.");
+        }
+        Map<String, Object> src = GlobMatcher.asMap(rawSrc);
+        if (src != null) {
+          String sType = GlobMatcher.asString(src.get("type"));
+          if ("image".equals(bType)) {
+            String rawImgMime =
+                firstNonEmpty(
+                    GlobMatcher.asString(src.get("media_type")),
+                    GlobMatcher.asString(src.get("mime_type")));
+            if (rawImgMime != null && !normalizeMimeType(rawImgMime).startsWith("image/")) {
+              throw new InvalidRequestViolationException(
+                  "Media block 'image' requires an image/* media_type.");
+            }
+          }
+          // Always validate url/file_uri/uri independently so one field can never mask another
+          validateOptionalMediaUri(
+              GlobMatcher.asString(src.get("url")), vars, lazyGcsBuckets, lazyMediaHosts);
+          validateOptionalMediaUri(
+              GlobMatcher.asString(src.get("file_uri")), vars, lazyGcsBuckets, lazyMediaHosts);
+          validateOptionalMediaUri(
+              GlobMatcher.asString(src.get("uri")), vars, lazyGcsBuckets, lazyMediaHosts);
+          validateOptionalMediaUri(
+              GlobMatcher.asString(src.get("file_data")), vars, lazyGcsBuckets, lazyMediaHosts);
+          validateOptionalMediaUri(
+              GlobMatcher.asString(src.get("gcs_uri")), vars, lazyGcsBuckets, lazyMediaHosts);
+          if ("base64".equals(sType)
+              || "text".equals(sType)
+              || "url".equals(sType)
+              || "file".equals(sType)) {
+            // URL and file_uri already validated above
+          } else if ("document".equals(bType) && "content".equals(sType)) {
+            Object nestedDocContent = src.get("content");
+            if (nestedDocContent instanceof List) {
+              validateMediaContentBlocks(
+                  (List<?>) nestedDocContent, vars, lazyGcsBuckets, lazyMediaHosts, depth + 1);
+            } else if (nestedDocContent != null && !(nestedDocContent instanceof String)) {
+              throw new InvalidRequestViolationException(
+                  "Document source 'content' must be a JSON string or array of content blocks.");
+            }
+          } else if (sType != null && !sType.isEmpty()) {
+            throw new InvalidRequestViolationException(
+                "Unsupported media source type '" + sType + "' is not permitted.");
+          } else {
+            if ("document".equals(bType) && src.get("content") instanceof List) {
+              validateMediaContentBlocks(
+                  (List<?>) src.get("content"), vars, lazyGcsBuckets, lazyMediaHosts, depth + 1);
+            }
+          }
+        }
+      } else if ("tool_result".equals(bType) && b.get("content") instanceof List) {
+        validateMediaContentBlocks(
+            (List<?>) b.get("content"), vars, lazyGcsBuckets, lazyMediaHosts, depth + 1);
+      }
+
+      // Defense-in-depth: validate any sibling media-wrapper keys on known block types,
+      // and recursively scan all unlisted/custom multimodal content block types for URIs.
+      if ("text".equals(bType)
+          || "thinking".equals(bType)
+          || "redacted_thinking".equals(bType)
+          || "tool_use".equals(bType)
+          || "image".equals(bType)
+          || "document".equals(bType)
+          || "tool_result".equals(bType)) {
+        for (String mediaKey :
+            new String[] {
+              "image_url",
+              "video_url",
+              "audio_url",
+              "file_url",
+              "media_url",
+              "file",
+              "input_audio",
+              "file_data",
+              "fileData",
+              "media",
+              "video",
+              "audio"
+            }) {
+          Object extraMedia = b.get(mediaKey);
+          if (extraMedia != null) {
+            validateNestedMediaUrisInObject(
+                extraMedia, mediaKey, vars, lazyGcsBuckets, lazyMediaHosts, depth + 1);
+          }
+        }
+      } else {
+        validateNestedMediaUrisInObject(b, null, vars, lazyGcsBuckets, lazyMediaHosts, depth);
+      }
+    }
+  }
+
+  private static void validateMediaUrlField(
+      Object field, VarCache vars, String[] lazyGcsBuckets, String[] lazyMediaHosts) {
+    if (field instanceof String) {
+      validateOptionalMediaUri((String) field, vars, lazyGcsBuckets, lazyMediaHosts);
+    } else if (field instanceof Map) {
+      Map<?, ?> m = (Map<?, ?>) field;
+      validateOptionalMediaUri(GlobMatcher.asString(m.get("url")), vars, lazyGcsBuckets, lazyMediaHosts);
+      validateOptionalMediaUri(GlobMatcher.asString(m.get("uri")), vars, lazyGcsBuckets, lazyMediaHosts);
+      validateOptionalMediaUri(
+          GlobMatcher.asString(m.get("file_uri")), vars, lazyGcsBuckets, lazyMediaHosts);
+      validateOptionalMediaUri(
+          GlobMatcher.asString(m.get("fileUri")), vars, lazyGcsBuckets, lazyMediaHosts);
+      validateOptionalMediaUri(
+          GlobMatcher.asString(m.get("file_data")), vars, lazyGcsBuckets, lazyMediaHosts);
+      validateOptionalMediaUri(
+          GlobMatcher.asString(m.get("fileData")), vars, lazyGcsBuckets, lazyMediaHosts);
+      validateOptionalMediaUri(
+          GlobMatcher.asString(m.get("gcs_uri")), vars, lazyGcsBuckets, lazyMediaHosts);
+      validateOptionalMediaUri(
+          GlobMatcher.asString(m.get("gcsUri")), vars, lazyGcsBuckets, lazyMediaHosts);
+    }
+  }
+
+  private static boolean isExplicitMediaUriKey(String lowerKey) {
+    return "url".equals(lowerKey)
+        || "uri".equals(lowerKey)
+        || "file_uri".equals(lowerKey)
+        || "fileuri".equals(lowerKey)
+        || "file_data".equals(lowerKey)
+        || "filedata".equals(lowerKey)
+        || "gcs_uri".equals(lowerKey)
+        || "gcsuri".equals(lowerKey)
+        || "image_url".equals(lowerKey)
+        || "imageurl".equals(lowerKey)
+        || "video_url".equals(lowerKey)
+        || "videourl".equals(lowerKey)
+        || "audio_url".equals(lowerKey)
+        || "audiourl".equals(lowerKey)
+        || "file_url".equals(lowerKey)
+        || "fileurl".equals(lowerKey)
+        || "media_url".equals(lowerKey)
+        || "mediaurl".equals(lowerKey)
+        || "href".equals(lowerKey)
+        || "src".equals(lowerKey);
+  }
+
+  private static void validateNestedMediaUrisInObject(
+      Object node,
+      String parentKey,
+      VarCache vars,
+      String[] lazyGcsBuckets,
+      String[] lazyMediaHosts,
+      int depth) {
+    if (node == null) {
+      return;
+    }
+    if (depth > 6) {
+      throw new InvalidRequestViolationException(
+          "Media content nesting depth exceeds maximum allowed limit.");
+    }
+    if (node instanceof String) {
+      String s = ((String) node).trim();
+      if (s.isEmpty() || s.regionMatches(true, 0, "data:", 0, 5)) {
+        return;
+      }
+      String lk = parentKey != null ? parentKey.toLowerCase(Locale.ROOT) : "";
+      if (isExplicitMediaUriKey(lk) || looksLikeExternalMediaUri(s)) {
+        validateOptionalMediaUri(s, vars, lazyGcsBuckets, lazyMediaHosts);
+      }
+      return;
+    }
+    if (node instanceof Map) {
+      Map<?, ?> map = (Map<?, ?>) node;
+      for (Map.Entry<?, ?> entry : map.entrySet()) {
+        if (entry.getKey() == null || entry.getValue() == null) {
+          continue;
+        }
+        String k = String.valueOf(entry.getKey());
+        Object v = entry.getValue();
+        if (v instanceof String) {
+          String s = ((String) v).trim();
+          if (s.isEmpty() || s.regionMatches(true, 0, "data:", 0, 5)) {
+            continue;
+          }
+          String lk = k.toLowerCase(Locale.ROOT);
+          if (isExplicitMediaUriKey(lk) || looksLikeExternalMediaUri(s)) {
+            validateOptionalMediaUri(s, vars, lazyGcsBuckets, lazyMediaHosts);
+          }
+        } else if (v instanceof Map || v instanceof List) {
+          validateNestedMediaUrisInObject(
+              v, k, vars, lazyGcsBuckets, lazyMediaHosts, depth + 1);
+        }
+      }
+    } else if (node instanceof List) {
+      for (Object item : (List<?>) node) {
+        if (item != null) {
+          validateNestedMediaUrisInObject(
+              item, parentKey, vars, lazyGcsBuckets, lazyMediaHosts, depth + 1);
+        }
+      }
+    }
+  }
+
+  static void validateVertexToolsForIam(
+      Object toolsObj,
+      VarCache vars,
+      String model,
+      String resolvedVertexProj,
+      List<String> collectedProjectsOut) {
+    if (toolsObj == null) {
+      return;
+    }
+    if (!(toolsObj instanceof List)) {
+      throw new InvalidRequestViolationException("Field 'tools' must be a JSON array.");
+    }
+    String[] expectedProjHolder = new String[1];
+    String[] cachedCallerProj = new String[1];
+    String[] lazyGcsBuckets = new String[] {null};
+    String[] lazyMediaHosts = new String[] {null};
+    for (Object tObj : (List<?>) toolsObj) {
+      if (tObj == null) {
+        continue;
+      }
+      if (!(tObj instanceof Map)) {
+        throw new InvalidRequestViolationException("Each entry in 'tools' must be a JSON object.");
+      }
+      validateVertexToolNode(
+          tObj,
+          null,
+          vars,
+          model,
+          resolvedVertexProj,
+          collectedProjectsOut,
+          expectedProjHolder,
+          cachedCallerProj,
+          lazyGcsBuckets,
+          lazyMediaHosts,
+          0);
+    }
+  }
+
+  private static boolean isForbiddenVertexToolKey(String key) {
+    return "extensions".equals(key)
+        || "extension".equals(key)
+        || "vertexExtension".equals(key)
+        || "vertex_extension".equals(key)
+        || "vertexExtensions".equals(key)
+        || "vertex_extensions".equals(key)
+        || "externalApi".equals(key)
+        || "external_api".equals(key)
+        || "serviceDirectoryConfig".equals(key)
+        || "service_directory_config".equals(key)
+        || "extra_body".equals(key);
+  }
+
+  private static boolean isVertexToolResourceKey(String key) {
+    return "ragCorpus".equals(key)
+        || "rag_corpus".equals(key)
+        || "ragCorpora".equals(key)
+        || "rag_corpora".equals(key)
+        || "datastore".equals(key)
+        || "dataStore".equals(key)
+        || "data_store".equals(key)
+        || "engine".equals(key)
+        || "corpus".equals(key)
+        || "resourceName".equals(key)
+        || "resource_name".equals(key);
+  }
+
+  private static void validateVertexToolNode(
+      Object node,
+      String parentKey,
+      VarCache vars,
+      String model,
+      String resolvedVertexProj,
+      List<String> collectedProjectsOut,
+      String[] expectedProjHolder,
+      String[] cachedCallerProj,
+      String[] lazyGcsBuckets,
+      String[] lazyMediaHosts,
+      int depth) {
+    if (node == null) {
+      return;
+    }
+    if (depth > 6) {
+      throw new InvalidRequestViolationException(
+          "Tool configuration nesting depth exceeds maximum allowed limit.");
+    }
+    if (node instanceof String) {
+      String rawStr = (String) node;
+      String lower = rawStr.trim().toLowerCase(Locale.ROOT);
+      if (parentKey != null && isVertexToolResourceKey(parentKey)) {
+        validateVertexToolResourcePath(
+            rawStr,
+            parentKey,
+            true,
+            vars,
+            model,
+            resolvedVertexProj,
+            collectedProjectsOut,
+            expectedProjHolder,
+            cachedCallerProj);
+      } else if (lower.contains("projects/")
+          || lower.contains("//aiplatform.googleapis.com/")
+          || lower.contains("//discoveryengine.googleapis.com/")) {
+        validateVertexToolResourcePath(
+            rawStr,
+            parentKey != null ? parentKey : "tools",
+            true,
+            vars,
+            model,
+            resolvedVertexProj,
+            collectedProjectsOut,
+            expectedProjHolder,
+            cachedCallerProj);
+      } else if (vars != null
+          && (lower.startsWith("gs://")
+              || (parentKey != null && isExplicitMediaUriKey(parentKey.toLowerCase(Locale.ROOT))))) {
+        validateOptionalMediaUri(rawStr, vars, lazyGcsBuckets, lazyMediaHosts);
+      }
+      return;
+    }
+    if (node instanceof List) {
+      for (Object item : (List<?>) node) {
+        if (item == null) {
+          continue;
+        }
+        if (parentKey != null
+            && ("ragCorpora".equals(parentKey) || "rag_corpora".equals(parentKey))
+            && !(item instanceof String)) {
+          throw new InvalidRequestViolationException(
+              "Each entry in '" + parentKey + "' must be a Vertex AI RAG corpus resource path string.");
+        }
+        validateVertexToolNode(
+            item,
+            parentKey,
+            vars,
+            model,
+            resolvedVertexProj,
+            collectedProjectsOut,
+            expectedProjHolder,
+            cachedCallerProj,
+            lazyGcsBuckets,
+            lazyMediaHosts,
+            depth + 1);
+      }
+      return;
+    }
+    if (node instanceof Map) {
+      Map<?, ?> map = (Map<?, ?>) node;
+      for (Map.Entry<?, ?> entry : map.entrySet()) {
+        if (entry.getKey() == null) {
+          continue;
+        }
+        String key = String.valueOf(entry.getKey());
+        Object val = entry.getValue();
+        if (isForbiddenVertexToolKey(key)) {
+          throw new InvalidRequestViolationException(
+              "Vertex AI tool extension or external API configuration ('"
+                  + key
+                  + "') is not permitted.");
+        }
+        if ("functionDeclarations".equals(key)
+            || "function_declarations".equals(key)
+            || "function".equals(key)
+            || "input_schema".equals(key)
+            || "parameters".equals(key)
+            || "description".equals(key)) {
+          continue;
+        }
+        if (val == null) {
+          continue;
+        }
+        if (("retrieval".equals(key)
+                || "vertexRagStore".equals(key)
+                || "vertex_rag_store".equals(key)
+                || "vertexAiSearch".equals(key)
+                || "vertex_ai_search".equals(key))
+            && !(val instanceof Map)) {
+          throw new InvalidRequestViolationException(
+              "Field '" + key + "' in tools must be a JSON object.");
+        }
+        if ("vertexRagStore".equals(key) || "vertex_rag_store".equals(key)) {
+          validateVertexRagStoreMap(
+              GlobMatcher.asMap(val),
+              vars,
+              model,
+              resolvedVertexProj,
+              collectedProjectsOut,
+              expectedProjHolder,
+              cachedCallerProj);
+        } else if ("vertexAiSearch".equals(key) || "vertex_ai_search".equals(key)) {
+          validateVertexAiSearchMap(
+              GlobMatcher.asMap(val),
+              vars,
+              model,
+              resolvedVertexProj,
+              collectedProjectsOut,
+              expectedProjHolder,
+              cachedCallerProj);
+        }
+        validateVertexToolNode(
+            val,
+            key,
+            vars,
+            model,
+            resolvedVertexProj,
+            collectedProjectsOut,
+            expectedProjHolder,
+            cachedCallerProj,
+            lazyGcsBuckets,
+            lazyMediaHosts,
+            depth + 1);
+      }
+    }
+  }
+
+  private static void validateVertexRagStoreMap(
+      Map<String, Object> ragStore,
+      VarCache vars,
+      String model,
+      String resolvedVertexProj,
+      List<String> collectedProjectsOut,
+      String[] expectedProjHolder,
+      String[] cachedCallerProj) {
+    if (ragStore == null) {
+      return;
+    }
+    for (String corporaKey : new String[] {"ragCorpora", "rag_corpora"}) {
+      Object corporaObj = ragStore.get(corporaKey);
+      if (corporaObj != null) {
+        if (!(corporaObj instanceof List)) {
+          throw new InvalidRequestViolationException("Field '" + corporaKey + "' must be a JSON array.");
+        }
+        for (Object item : (List<?>) corporaObj) {
+          if (!(item instanceof String)) {
+            throw new InvalidRequestViolationException(
+                "Invalid Vertex AI RAG corpus resource identifier in '" + corporaKey + "'.");
+          }
+          validateVertexToolResourcePath(
+              (String) item,
+              corporaKey,
+              true,
+              vars,
+              model,
+              resolvedVertexProj,
+              collectedProjectsOut,
+              expectedProjHolder,
+              cachedCallerProj);
+        }
+      }
+    }
+    for (String resKey : new String[] {"ragResources", "rag_resources"}) {
+      Object resObj = ragStore.get(resKey);
+      if (resObj != null) {
+        if (!(resObj instanceof List)) {
+          throw new InvalidRequestViolationException("Field '" + resKey + "' must be a JSON array.");
+        }
+        for (Object item : (List<?>) resObj) {
+          Map<String, Object> resMap = GlobMatcher.asMap(item);
+          if (resMap == null) {
+            throw new InvalidRequestViolationException(
+                "Each entry in '" + resKey + "' must be a JSON object.");
+          }
+          boolean hasCamel = resMap.get("ragCorpus") != null;
+          boolean hasSnake = resMap.get("rag_corpus") != null;
+          if (!hasCamel && !hasSnake) {
+            throw new InvalidRequestViolationException(
+                "Each entry in '" + resKey + "' must specify a valid 'ragCorpus' resource identifier.");
+          }
+          if (hasCamel) {
+            if (!(resMap.get("ragCorpus") instanceof String)) {
+              throw new InvalidRequestViolationException("Invalid 'ragCorpus' resource identifier.");
+            }
+            validateVertexToolResourcePath(
+                (String) resMap.get("ragCorpus"),
+                "ragCorpus",
+                true,
+                vars,
+                model,
+                resolvedVertexProj,
+                collectedProjectsOut,
+                expectedProjHolder,
+                cachedCallerProj);
+          }
+          if (hasSnake) {
+            if (!(resMap.get("rag_corpus") instanceof String)) {
+              throw new InvalidRequestViolationException("Invalid 'rag_corpus' resource identifier.");
+            }
+            validateVertexToolResourcePath(
+                (String) resMap.get("rag_corpus"),
+                "rag_corpus",
+                true,
+                vars,
+                model,
+                resolvedVertexProj,
+                collectedProjectsOut,
+                expectedProjHolder,
+                cachedCallerProj);
+          }
+        }
+      }
+    }
+    for (String directKey : new String[] {"ragCorpus", "rag_corpus"}) {
+      Object directObj = ragStore.get(directKey);
+      if (directObj != null) {
+        if (!(directObj instanceof String)) {
+          throw new InvalidRequestViolationException("Invalid '" + directKey + "' resource identifier.");
+        }
+        validateVertexToolResourcePath(
+            (String) directObj,
+            directKey,
+            true,
+            vars,
+            model,
+            resolvedVertexProj,
+            collectedProjectsOut,
+            expectedProjHolder,
+            cachedCallerProj);
+      }
+    }
+  }
+
+  private static void validateVertexAiSearchMap(
+      Map<String, Object> searchMap,
+      VarCache vars,
+      String model,
+      String resolvedVertexProj,
+      List<String> collectedProjectsOut,
+      String[] expectedProjHolder,
+      String[] cachedCallerProj) {
+    if (searchMap == null) {
+      return;
+    }
+    for (String key : new String[] {"datastore", "dataStore", "data_store", "engine"}) {
+      Object val = searchMap.get(key);
+      if (val != null) {
+        if (!(val instanceof String)) {
+          throw new InvalidRequestViolationException(
+              "Invalid Vertex AI Search '" + key + "' resource identifier.");
+        }
+        validateVertexToolResourcePath(
+            (String) val,
+            key,
+            true,
+            vars,
+            model,
+            resolvedVertexProj,
+            collectedProjectsOut,
+            expectedProjHolder,
+            cachedCallerProj);
+      }
+    }
+    for (String specsKey : new String[] {"dataStoreSpecs", "data_store_specs"}) {
+      Object specsObj = searchMap.get(specsKey);
+      if (specsObj != null) {
+        if (!(specsObj instanceof List)) {
+          throw new InvalidRequestViolationException("Field '" + specsKey + "' must be a JSON array.");
+        }
+        for (Object item : (List<?>) specsObj) {
+          Map<String, Object> specMap = GlobMatcher.asMap(item);
+          if (specMap == null) {
+            throw new InvalidRequestViolationException(
+                "Each entry in '" + specsKey + "' must be a JSON object.");
+          }
+          for (String dsKey : new String[] {"dataStore", "data_store", "datastore"}) {
+            Object dsVal = specMap.get(dsKey);
+            if (dsVal != null) {
+              if (!(dsVal instanceof String)) {
+                throw new InvalidRequestViolationException(
+                    "Invalid Vertex AI Search '" + dsKey + "' resource identifier.");
+              }
+              validateVertexToolResourcePath(
+                  (String) dsVal,
+                  dsKey,
+                  true,
+                  vars,
+                  model,
+                  resolvedVertexProj,
+                  collectedProjectsOut,
+                  expectedProjHolder,
+                  cachedCallerProj);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private static void validateVertexToolResourcePath(
+      String rawPath,
+      String fieldName,
+      boolean requireProject,
+      VarCache vars,
+      String model,
+      String resolvedVertexProj,
+      List<String> collectedProjectsOut,
+      String[] expectedProjHolder,
+      String[] cachedCallerProj) {
+    String path = rawPath != null ? rawPath.trim() : "";
+    if (path.isEmpty()
+        || GlobMatcher.containsUnsafeVertexResourceChars(path)
+        || GlobMatcher.hasMultipleProjectSegments(path)) {
+      throw new InvalidRequestViolationException(
+          "Invalid Vertex AI tool resource identifier for '" + fieldName + "'.");
+    }
+    String proj = GlobMatcher.extractPathProject(path);
+    if (requireProject && (proj == null || proj.isEmpty())) {
+      throw new InvalidRequestViolationException(
+          "Vertex AI tool resource '" + fieldName + "' must include an explicit GCP project path.");
+    }
+    if (proj != null && !proj.isEmpty()) {
+      if (collectedProjectsOut != null && !collectedProjectsOut.contains(proj)) {
+        collectedProjectsOut.add(proj);
+      }
+      if (vars != null) {
+        if (expectedProjHolder[0] == null) {
+          expectedProjHolder[0] = resolveGcpProjectId(vars, false);
+        }
+        boolean allowed =
+            resolvedVertexProj != null
+                ? isAllowedCallerBodyGcpProject(
+                    proj, expectedProjHolder[0], resolvedVertexProj, vars)
+                : isAllowedPreResolveGeminiBodyProject(
+                    proj, expectedProjHolder[0], model, vars, cachedCallerProj);
+        if (!allowed) {
+          throw new SecurityAccessDeniedException(
+              "Cross-project Vertex AI tool resource access ('" + proj + "') is not permitted.");
+        }
+      }
+    }
+  }
+
+  private static void validateOptionalMediaUri(
+      String mediaUri, VarCache vars, String[] lazyGcsBuckets, String[] lazyMediaHosts) {
+    if (mediaUri != null
+        && !mediaUri.trim().isEmpty()
+        && !mediaUri.trim().regionMatches(true, 0, "data:", 0, 5)) {
+      validateMediaUriForGemini(
+          mediaUri,
+          resolveAllowedGcsBuckets(vars, lazyGcsBuckets),
+          resolveAllowedMediaHosts(vars, lazyMediaHosts));
+    }
+  }
+
+  private static void validateDataUriMimePrefix(
+      String rawUrl, String requiredPrefix, String blockLabel) {
+    if (rawUrl == null) {
+      return;
+    }
+    String trimmed = rawUrl.trim();
+    if (!trimmed.regionMatches(true, 0, "data:", 0, 5)) {
+      return;
+    }
+    int commaIdx = trimmed.indexOf(',');
+    String header = commaIdx != -1 ? trimmed.substring(5, commaIdx) : trimmed.substring(5);
+    String normMime = normalizeMimeType(header);
+    if (!normMime.isEmpty() && !normMime.startsWith(requiredPrefix)) {
+      throw new InvalidRequestViolationException(
+          "Media block '" + blockLabel + "' requires a " + requiredPrefix + "* MIME type.");
+    }
+  }
+
   private static Map<String, Object> convertAnthropicMediaSourceToGeminiPart(
-      Map<String, Object> src, String defaultMime, VarCache vars, String[] lazyGcsBuckets) {
+      Map<String, Object> src,
+      String defaultMime,
+      VarCache vars,
+      String[] lazyGcsBuckets,
+      String[] lazyMediaHosts) {
     if (src == null) {
       return null;
     }
     String sType = GlobMatcher.asString(src.get("type"));
     if ("base64".equals(sType) && src.get("data") != null) {
+      String resolvedMime =
+          src.get("media_type") != null ? String.valueOf(src.get("media_type")) : defaultMime;
+      if (defaultMime != null
+          && defaultMime.startsWith("image/")
+          && !normalizeMimeType(resolvedMime).startsWith("image/")) {
+        throw new InvalidRequestViolationException(
+            "Media block 'image' requires an image/* media_type.");
+      }
       Map<String, Object> inlineData = new LinkedHashMap<>();
-      inlineData.put("mimeType", src.get("media_type") != null ? src.get("media_type") : defaultMime);
+      inlineData.put("mimeType", resolvedMime);
       inlineData.put("data", src.get("data"));
       Map<String, Object> part = new LinkedHashMap<>();
       part.put("inlineData", inlineData);
@@ -6486,7 +8655,10 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     if ("url".equals(sType) || "file".equals(sType)) {
       String uri = firstNonEmpty(GlobMatcher.asString(src.get("url")), GlobMatcher.asString(src.get("file_uri")), "");
       if (!uri.isEmpty()) {
-        validateMediaUriForGemini(uri, resolveAllowedGcsBuckets(vars, lazyGcsBuckets));
+        validateMediaUriForGemini(
+            uri,
+            resolveAllowedGcsBuckets(vars, lazyGcsBuckets),
+            resolveAllowedMediaHosts(vars, lazyMediaHosts));
         Map<String, Object> fileData = new LinkedHashMap<>();
         fileData.put("mimeType", src.get("media_type") != null ? src.get("media_type") : inferMimeFromUri(uri, defaultMime));
         fileData.put("fileUri", uri);
@@ -6499,31 +8671,44 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
   }
 
   private static Map<String, Object> convertOpenAiImageUrlToGeminiPart(
-      Object imageUrlField, VarCache vars, String[] lazyGcsBuckets) {
+      Object imageUrlField, VarCache vars, String[] lazyGcsBuckets, String[] lazyMediaHosts) {
     String url = null;
     if (imageUrlField instanceof String) {
       url = (String) imageUrlField;
     } else if (imageUrlField instanceof Map) {
       url = GlobMatcher.asString(((Map<?, ?>) imageUrlField).get("url"));
     }
-    return convertDataUriOrUrlToGeminiPart(url, "image/jpeg", vars, lazyGcsBuckets);
+    return convertDataUriOrUrlToGeminiPart(url, "image/jpeg", vars, lazyGcsBuckets, lazyMediaHosts);
   }
 
   private static Map<String, Object> convertDataUriOrUrlToGeminiPart(
-      String rawUrl, String defaultMime, VarCache vars, String[] lazyGcsBuckets) {
+      String rawUrl,
+      String defaultMime,
+      VarCache vars,
+      String[] lazyGcsBuckets,
+      String[] lazyMediaHosts) {
     if (rawUrl == null || rawUrl.trim().isEmpty()) {
       return null;
     }
     String url = rawUrl.trim();
-    if (url.startsWith("data:")) {
+    if (url.regionMatches(true, 0, "data:", 0, 5)) {
       int commaIdx = url.indexOf(',');
       if (commaIdx != -1) {
         String header = url.substring(5, commaIdx);
+        if (!isCanonicalBase64DataUriHeader(header)) {
+          throw new InvalidRequestViolationException(
+              "Data URI media blocks must use canonical ';base64' encoding.");
+        }
         String b64 = url.substring(commaIdx + 1);
-        int semiIdx = header.indexOf(';');
-        String mime = semiIdx != -1 ? header.substring(0, semiIdx) : header;
+        String mime = normalizeMimeType(header);
         if (mime.isEmpty()) {
           mime = defaultMime;
+        }
+        if (defaultMime != null
+            && defaultMime.startsWith("image/")
+            && !mime.startsWith("image/")) {
+          throw new InvalidRequestViolationException(
+              "Media block 'image_url' requires an image/* MIME type.");
         }
         Map<String, Object> inlineData = new LinkedHashMap<>();
         inlineData.put("mimeType", mime);
@@ -6532,8 +8717,12 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         part.put("inlineData", inlineData);
         return part;
       }
+      throw new InvalidRequestViolationException("Malformed data URI in media block.");
     }
-    validateMediaUriForGemini(url, resolveAllowedGcsBuckets(vars, lazyGcsBuckets));
+    validateMediaUriForGemini(
+        url,
+        resolveAllowedGcsBuckets(vars, lazyGcsBuckets),
+        resolveAllowedMediaHosts(vars, lazyMediaHosts));
     Map<String, Object> fileData = new LinkedHashMap<>();
     fileData.put("mimeType", inferMimeFromUri(url, defaultMime));
     fileData.put("fileUri", url);
@@ -6724,7 +8913,50 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
   // =========================================================================
   // 10. models_endpoint
   // =========================================================================
+  private static void clearLoopbackModelsHeaders(VarCache vars) {
+    Object rawNames = vars.get("response.headers.names");
+    if (rawNames instanceof Iterable) {
+      for (Object nObj : (Iterable<?>) rawNames) {
+        if (nObj != null) {
+          String hName = String.valueOf(nObj).trim();
+          if (!hName.isEmpty()) {
+            vars.remove("response.header." + hName);
+          }
+        }
+      }
+    } else if (rawNames != null) {
+      String rawStr = String.valueOf(rawNames).trim();
+      if (rawStr.startsWith("[") && rawStr.endsWith("]")) {
+        rawStr = rawStr.substring(1, rawStr.length() - 1);
+      }
+      if (!rawStr.isEmpty()) {
+        for (String part : rawStr.split(",")) {
+          String hName = part.trim();
+          if (!hName.isEmpty()) {
+            vars.remove("response.header." + hName);
+          }
+        }
+      }
+    }
+    vars.remove("request.header.Authorization");
+    vars.remove("request.header.authorization");
+    vars.remove("response.header.Authorization");
+    vars.remove("response.header.authorization");
+    vars.remove("response.header.Cookie");
+    vars.remove("response.header.cookie");
+    vars.remove("response.header.x-apikey");
+    vars.remove("response.header.x-api-key");
+    vars.remove("response.header.anthropic-api-key");
+    vars.remove("response.header.x-goog-api-key");
+    vars.remove("response.header.api-key");
+    vars.remove("response.header.OpenAI-Organization");
+    vars.remove("response.header.openai-organization");
+    vars.remove("response.header.OpenAI-Project");
+    vars.remove("response.header.openai-project");
+  }
+
   private void executeModelsEndpoint(VarCache vars) {
+    clearLoopbackModelsHeaders(vars);
     String verb = vars.getNonEmpty("request.verb");
     if (verb != null && !"GET".equalsIgnoreCase(verb)) {
       throw new MethodNotAllowedViolationException(
@@ -6749,7 +8981,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     String oauthUser =
         vars.firstCleanedKey(
             "accesstoken.user_id", "auth_user_id", "accesstoken.user_email", "auth_user_email");
-    String identityUserId =
+    String rawModelsUserId =
         oauthUser != null
             ? oauthUser
             : vars.firstNonEmptyKeyOrDefault(
@@ -6758,6 +8990,13 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
                 "developer.email",
                 "verifyapikey.VA-ApiKey.client_id",
                 "client_id");
+    String identityUserId = GlobMatcher.stripControlChars(rawModelsUserId);
+    if (identityUserId.length() > 256) {
+      identityUserId = identityUserId.substring(0, 256);
+    }
+    if (identityUserId.isEmpty()) {
+      identityUserId = "anonymous";
+    }
     String identityPersona =
         resolveAnchoredIdentityPersona(vars, vars.getNonEmpty("apiproduct.name"));
 
@@ -6775,7 +9014,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     String rawTeam = (!explicitTeam.isEmpty() && !"default".equals(explicitTeam)) ? explicitTeam : safePersona;
     String identityTeam = GlobMatcher.isSafeQuotaId(rawTeam) ? rawTeam : safePersona;
     vars.set("identity_user_id", identityUserId);
-    vars.set("identity_persona", identityPersona);
+    vars.set("identity_persona", safePersona);
     vars.set("identity_team", identityTeam);
 
     String ruleAllowedModels = "";
@@ -6803,6 +9042,10 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
       int bestModelsScore = -1;
       for (int r = 0; r < rulesCount; r++) {
         String rulePrefix = "propertyset.config.model_armor.rule." + r + ".";
+        String rExpiresAt = vars.getOrDefault(rulePrefix + "expires_at", "");
+        if (GlobMatcher.isTimestampExpired(rExpiresAt)) {
+          continue;
+        }
         String ruleMatchCsv = vars.getOrDefault(rulePrefix + "match", "");
         String rModels = vars.getOrDefault(rulePrefix + "models", "");
         if (ruleMatchCsv.isEmpty() || rModels.isEmpty()) {
@@ -6829,13 +9072,13 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
 
     String tokenAllowedModels =
         vars.firstCleanedKey("accesstoken.allowed_models", "auth_allowed_models");
-    String effectiveAllowedModels =
+    String explicitAllowedModels =
         tokenAllowedModels != null
             ? tokenAllowedModels
             : (!ruleAllowedModels.isEmpty()
                 ? ruleAllowedModels
-                : vars.firstNonEmptyKeyOrDefault(
-                    "",
+                : resolveExplicitAllowedModels(
+                    vars,
                     "verifyapikey.VA-ApiKey.allowed_models",
                     "verifyapikey.VA-ApiKey.developer.allowed_models",
                     "propertyset.config.persona." + safePersona + ".models",
@@ -6846,9 +9089,9 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
 
     List<String> normAllowPatterns = new ArrayList<>();
     boolean hasWildcardAll = true;
-    if (!effectiveAllowedModels.trim().isEmpty()) {
+    if (explicitAllowedModels != null) {
       hasWildcardAll = false;
-      String[] rawParts = effectiveAllowedModels.split(",");
+      String[] rawParts = explicitAllowedModels.trim().split(",");
       for (String rp : rawParts) {
         String aPat = GlobMatcher.cleanPatternToken(rp);
         if (aPat.isEmpty()) {
@@ -6888,6 +9131,7 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
 
     vars.set("response.header.Content-Type", "application/json");
     vars.set("response.header.X-Content-Type-Options", "nosniff");
+    vars.set("response.header.Cache-Control", "no-store");
     vars.set("response.header.X-Gateway-Identity-Persona", safePersona);
 
     if (requestedId != null) {
@@ -7076,9 +9320,75 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     return GlobMatcher.isGoogleCloudVertexUrl(customUrl, gatewayProj, allowedProjs);
   }
 
+  private static void validateGeminiPartsMediaForTranscode(
+      Map<String, Object> c, VarCache vars, String[] lazyGcsBuckets, String allowedMediaHosts) {
+    if (c == null) {
+      return;
+    }
+    Object rawPartsObj = c.get("parts");
+    if (rawPartsObj != null && !(rawPartsObj instanceof List)) {
+      throw new InvalidRequestViolationException("Field 'parts' must be a JSON array.");
+    }
+    List<Object> cParts = GlobMatcher.asList(rawPartsObj);
+    if (cParts == null) {
+      return;
+    }
+    validateGeminiPartsListMediaForTranscode(cParts, vars, lazyGcsBuckets, allowedMediaHosts, 0);
+  }
+
+  private static void validateGeminiPartsListMediaForTranscode(
+      List<?> cParts,
+      VarCache vars,
+      String[] lazyGcsBuckets,
+      String allowedMediaHosts,
+      int depth) {
+    if (cParts == null) {
+      return;
+    }
+    if (depth > 3) {
+      throw new InvalidRequestViolationException(
+          "Gemini content part nesting depth exceeds maximum allowed limit.");
+    }
+    for (Object pObj : cParts) {
+      Map<String, Object> pt = GlobMatcher.asMap(pObj);
+      if (pt == null) {
+        continue;
+      }
+      for (String fdKey : new String[] {"fileData", "file_data"}) {
+        if (pt.get(fdKey) instanceof Map) {
+          Map<String, Object> fd = GlobMatcher.asMap(pt.get(fdKey));
+          if (fd != null) {
+            for (String uriKey : new String[] {"fileUri", "file_uri"}) {
+              String fUri = GlobMatcher.asString(fd.get(uriKey));
+              if (fUri != null && !fUri.isEmpty()) {
+                validateMediaUriForGemini(
+                    fUri, resolveAllowedGcsBuckets(vars, lazyGcsBuckets), allowedMediaHosts);
+              }
+            }
+          }
+        }
+      }
+      for (String frKey : new String[] {"functionResponse", "function_response"}) {
+        if (pt.get(frKey) instanceof Map) {
+          Map<String, Object> frMap = GlobMatcher.asMap(pt.get(frKey));
+          if (frMap != null && frMap.get("parts") != null) {
+            if (!(frMap.get("parts") instanceof List)) {
+              throw new InvalidRequestViolationException(
+                  "Field '" + frKey + ".parts' must be a JSON array.");
+            }
+            validateGeminiPartsListMediaForTranscode(
+                (List<?>) frMap.get("parts"), vars, lazyGcsBuckets, allowedMediaHosts, depth + 1);
+          }
+        }
+      }
+    }
+  }
+
   static boolean isAllowedCallerGcpProject(
       String candidateProj, String gatewayProj, String vertexProj, VarCache vars) {
-    if (GlobMatcher.isAllowedGcpProject(candidateProj, gatewayProj, null)) {
+    if (gatewayProj != null
+        && !gatewayProj.isEmpty()
+        && GlobMatcher.isAllowedGcpProject(candidateProj, gatewayProj, null)) {
       return true;
     }
     if (vertexProj != null
@@ -7090,44 +9400,79 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     return GlobMatcher.isAllowedGcpProject(candidateProj, gatewayProj, allowedProjs);
   }
 
+  static boolean isAllowedCallerBodyGcpProject(
+      String candidateProj, String gatewayProj, String vertexProj, VarCache vars) {
+    String effectiveProj =
+        (vertexProj != null && !vertexProj.isEmpty()) ? vertexProj : gatewayProj;
+    if (effectiveProj != null
+        && !effectiveProj.isEmpty()
+        && GlobMatcher.isAllowedGcpProject(candidateProj, effectiveProj, null)) {
+      return true;
+    }
+    String allowedProjs = vars.getNonEmpty("propertyset.config.allowed_gcp_projects");
+    return allowedProjs != null
+        && GlobMatcher.isAllowedGcpProject(candidateProj, "", allowedProjs);
+  }
+
+  private static String resolvePreResolveCallerVertexProject(
+      String gatewayProj, String rawModel, VarCache vars, String[] cachedCallerProj) {
+    if (!isProjectOverridesActive(vars)) {
+      return gatewayProj != null ? gatewayProj : "";
+    }
+    String callerVertexProj = cachedCallerProj[0];
+    if (callerVertexProj == null) {
+      String bareModel = rawModel;
+      if (bareModel != null) {
+        int slashIdx = bareModel.indexOf('/');
+        if (slashIdx != -1) {
+          bareModel = bareModel.substring(slashIdx + 1);
+        }
+        String aliased = vars.getNonEmpty("propertyset.model_locations.alias." + bareModel);
+        if (aliased != null) {
+          bareModel = aliased;
+        }
+      }
+      String persona = resolveAnchoredIdentityPersona(vars, vars.getNonEmpty("apiproduct.name"));
+      String safePersona = GlobMatcher.isSafeSegment(persona) ? persona : "default";
+      String ruleProj = resolveMatchingRuleProjectId(vars, safePersona);
+      String resolved =
+          resolveModelVertexProjectId(vars, bareModel, safePersona, ruleProj, gatewayProj);
+      callerVertexProj = resolved != null ? resolved : "";
+      cachedCallerProj[0] = callerVertexProj;
+    }
+    return callerVertexProj;
+  }
+
   private static boolean isAllowedPreResolveGeminiProject(
       String candidateProj,
       String gatewayProj,
       String rawModel,
       VarCache vars,
       String[] cachedCallerProj) {
-    if (GlobMatcher.isAllowedGcpProject(candidateProj, gatewayProj, null)) {
+    if (gatewayProj != null
+        && !gatewayProj.isEmpty()
+        && GlobMatcher.isAllowedGcpProject(candidateProj, gatewayProj, null)) {
       return true;
     }
-    if (isProjectOverridesActive(vars)) {
-      String callerVertexProj = cachedCallerProj[0];
-      if (callerVertexProj == null) {
-        String bareModel = rawModel;
-        if (bareModel != null) {
-          int slashIdx = bareModel.indexOf('/');
-          if (slashIdx != -1) {
-            bareModel = bareModel.substring(slashIdx + 1);
-          }
-          String aliased = vars.getNonEmpty("propertyset.model_locations.alias." + bareModel);
-          if (aliased != null) {
-            bareModel = aliased;
-          }
-        }
-        String persona = resolveAnchoredIdentityPersona(vars, vars.getNonEmpty("apiproduct.name"));
-        String safePersona = GlobMatcher.isSafeSegment(persona) ? persona : "default";
-        String ruleProj = resolveMatchingRuleProjectId(vars, safePersona);
-        String resolved =
-            resolveModelVertexProjectId(vars, bareModel, safePersona, ruleProj, gatewayProj);
-        callerVertexProj = resolved != null ? resolved : "";
-        cachedCallerProj[0] = callerVertexProj;
-      }
-      if (!callerVertexProj.isEmpty()
-          && GlobMatcher.isAllowedGcpProject(candidateProj, callerVertexProj, null)) {
-        return true;
-      }
+    String callerVertexProj =
+        resolvePreResolveCallerVertexProject(gatewayProj, rawModel, vars, cachedCallerProj);
+    if (!callerVertexProj.isEmpty()
+        && GlobMatcher.isAllowedGcpProject(candidateProj, callerVertexProj, null)) {
+      return true;
     }
     String allowedProjs = vars.getNonEmpty("propertyset.config.allowed_gcp_projects");
     return GlobMatcher.isAllowedGcpProject(candidateProj, gatewayProj, allowedProjs);
+  }
+
+  private static boolean isAllowedPreResolveGeminiBodyProject(
+      String candidateProj,
+      String gatewayProj,
+      String rawModel,
+      VarCache vars,
+      String[] cachedCallerProj) {
+    String callerVertexProj =
+        resolvePreResolveCallerVertexProject(gatewayProj, rawModel, vars, cachedCallerProj);
+    return isAllowedCallerBodyGcpProject(candidateProj, gatewayProj, callerVertexProj, vars);
   }
 
   static List<String> buildIdentityRuleCandidates(
@@ -7219,19 +9564,27 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
     return bestProj;
   }
 
+  private static boolean isClaimBypassAllowed(VarCache vars) {
+    return "true"
+        .equalsIgnoreCase(
+            vars.getOrDefault("propertyset.config.model_armor_allow_claim_bypass", "false"));
+  }
+
   private static boolean isValidIdentityClaimArmorTemplate(
       String rawClaimSpec,
       String defaultArmorProj,
       String defaultArmorLoc,
       VarCache vars,
-      boolean allowClaimBypass,
       boolean hasAdminRule) {
     GlobMatcher.ArmorTemplateSpec candSpec =
         GlobMatcher.parseArmorTemplateSpec(rawClaimSpec, defaultArmorProj, defaultArmorLoc);
-    if (!candSpec.enabled) {
-      return allowClaimBypass;
+    if (!candSpec.valid) {
+      return false;
     }
-    if (!allowClaimBypass && hasAdminRule) {
+    if (!candSpec.enabled) {
+      return isClaimBypassAllowed(vars);
+    }
+    if (hasAdminRule && !isClaimBypassAllowed(vars)) {
       return false;
     }
     if (!GlobMatcher.isSafeSegment(candSpec.template)
@@ -7239,9 +9592,11 @@ public final class RequestRouterAndTranscoderCallout extends BaseCallout {
         || (!candSpec.projectId.isEmpty() && !GlobMatcher.isSafeSegment(candSpec.projectId))) {
       return false;
     }
-    if (!candSpec.projectId.equals(defaultArmorProj)) {
+    if (defaultArmorProj == null || defaultArmorProj.isEmpty() || !candSpec.projectId.equals(defaultArmorProj)) {
       String allowedProjs = vars.getNonEmpty("propertyset.config.allowed_gcp_projects");
-      if (GlobMatcher.isAllowedGcpProject(candSpec.projectId, defaultArmorProj, allowedProjs)) {
+      if (defaultArmorProj != null
+          && !defaultArmorProj.isEmpty()
+          && GlobMatcher.isAllowedGcpProject(candSpec.projectId, defaultArmorProj, allowedProjs)) {
         return true;
       }
       String gwProj = resolveGcpProjectId(vars, false);

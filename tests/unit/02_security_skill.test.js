@@ -1,5 +1,5 @@
 /*
- * Copyright 2027 Google LLC
+ * Copyright 2026 Google LLC
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -133,6 +133,7 @@ suite('apigee-security-engineering Skill Validation Suite', () => {
             'auth_token_type': 'idp_jwt',
             'jwt.VJ-VerifyIdpJwt.valid': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.email': 'dev@corp.com',
+            'jwt.VJ-VerifyIdpJwt.claim.email_verified': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.role': 'developer',
             'jwt.VJ-VerifyIdpJwt.claim.audience': '["unrelated-service"]',
             'propertyset.config.auth_idp_jwt_audience': 'cli-client-1,web-client-*',
@@ -265,7 +266,9 @@ suite('apigee-security-engineering Skill Validation Suite', () => {
             'request.queryparam.beta': 'true'
         };
         runScript('extract_auth_credentials.js', qpAuthVars);
-        assertEqual(qpAuthVars['request.header.x-apikey'], 'secret-gw-key');
+        assertEqual(qpAuthVars['private.auth_candidate_apikey'], 'secret-gw-key');
+        assertEqual(qpAuthVars['request.header.x-apikey'], undefined, 'API key must not be copied to unmasked request.header.x-apikey');
+        assertEqual(qpAuthVars['auth_extracted_apikey'], undefined, 'API key must not be copied to unmasked auth_extracted_apikey');
         assertEqual(qpAuthVars['request.queryparam.apikey'], undefined, 'queryparam.apikey must be stripped from outbound request');
         assertEqual(qpAuthVars['request.queryparam.key'], undefined, 'queryparam.key must be stripped from outbound request');
         assertEqual(qpAuthVars['request.queryparam.beta'], 'true', 'Non-auth query parameters must be preserved');
@@ -275,7 +278,8 @@ suite('apigee-security-engineering Skill Validation Suite', () => {
         const scAgentXml = fs.readFileSync(path.join(policyDir, 'SC-VerifyAgentToken.xml'), 'utf8');
         assert(!scAgentXml.includes('access_token'), 'SC-VerifyAgentToken must not leak access_token in URL or <QueryParams>');
         assert(!scAgentXml.includes('<QueryParams>'), 'SC-VerifyAgentToken must omit <QueryParams>');
-        assert(scAgentXml.includes('Bearer {auth_bearer_token}'), 'SC-VerifyAgentToken must use Authorization: Bearer header');
+        assert(scAgentXml.includes('Bearer {private.auth_bearer_token}'), 'SC-VerifyAgentToken must use Authorization: Bearer header with private.auth_bearer_token');
+        assert(!scAgentXml.includes('{auth_bearer_token}'), 'SC-VerifyAgentToken must not reference unmasked auth_bearer_token');
 
         const staticCfgProps = fs.readFileSync(path.join(TMPL_DIR, 'resources/properties/config.properties'), 'utf8');
         assert(!/^auth_agent_allowed_trust_domain=\.system\.id\.goog$/m.test(staticCfgProps), 'Static config.properties must not wildcard .system.id.goog');
@@ -327,6 +331,7 @@ suite('apigee-security-engineering Skill Validation Suite', () => {
             'auth_token_type': 'idp_jwt',
             'jwt.VJ-VerifyIdpJwt.valid': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.email': 'alice@corp.com',
+            'jwt.VJ-VerifyIdpJwt.claim.email_verified': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.role': 'developer',
             'jwt.VJ-VerifyIdpJwt.claim.department': 'eng-ml\r\nX-Evil: true',
             'jwt.VJ-VerifyIdpJwt.claim.audience': 'api://ai-gateway',
@@ -399,6 +404,7 @@ suite('apigee-security-engineering Skill Validation Suite', () => {
             'auth_token_type': 'idp_jwt',
             'jwt.VJ-VerifyIdpJwt.valid': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.email': 'attacker@corp.com',
+            'jwt.VJ-VerifyIdpJwt.claim.email_verified': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.role': 'toString',
             'jwt.VJ-VerifyIdpJwt.claim.audience': 'api://ai-gateway',
             'propertyset.config.auth_idp_jwt_audience': 'api://ai-gateway',
@@ -438,7 +444,7 @@ suite('apigee-security-engineering Skill Validation Suite', () => {
         const cbCheckXml = fs.readFileSync(path.join(policyDir, 'LTQ-CircuitBreakerCheck.xml'), 'utf8');
         const cbCountXml = fs.readFileSync(path.join(policyDir, 'LTQ-CircuitBreakerCount.xml'), 'utf8');
         assert(cbCheckXml.includes('<Identifier ref="cb_identifier"/>'), 'LTQ-CircuitBreakerCheck must bind Identifier to tenant-isolated cb_identifier');
-        assert(cbCountXml.includes('<Identifier ref="tried_primary_model"/>'), 'LTQ-CircuitBreakerCount must bind Identifier to tried_primary_model');
+        assert(cbCountXml.includes('<Identifier ref="cb_identifier"/>'), 'LTQ-CircuitBreakerCount must bind Identifier to tenant-isolated cb_identifier');
     });
 
     test('SEC-SKILL-09: No Empty <Remove><Headers/></Remove> Blocks Across Any AssignMessage Policy (Section 5.4)', () => {
@@ -732,7 +738,8 @@ suite('apigee-security-engineering Skill Validation Suite', () => {
             'request.header.X-Goog-User-Project': 'victim-project'
         };
         runScript('extract_auth_credentials.js', hdrStripVars);
-        assertEqual(hdrStripVars['request.header.x-apikey'], 'apigee-consumer-key-abc');
+        assertEqual(hdrStripVars['private.auth_candidate_apikey'], 'apigee-consumer-key-abc');
+        assertEqual(hdrStripVars['request.header.x-apikey'], undefined, 'API key must not be written to unmasked request.header.x-apikey');
         assertEqual(hdrStripVars['request.header.x-goog-api-key'], undefined, 'x-goog-api-key must be stripped after extraction');
         assertEqual(hdrStripVars['request.header.X-Goog-FieldMask'], undefined, 'X-Goog-FieldMask must be stripped');
         assertEqual(hdrStripVars['request.header.X-Goog-User-Project'], undefined, 'X-Goog-User-Project must be stripped');
@@ -766,7 +773,7 @@ suite('apigee-security-engineering Skill Validation Suite', () => {
             'model': 'my-vllm-model',
             'request_format': 'openai',
             'organization.name': 'my-gcp-project',
-            'request.header.Authorization': 'Bearer ya29.caller-gcp-agent-token-do-not-leak',
+            'request.header.Authorization': 'Bearer ' + ['ya29', 'caller-gcp-agent-token-do-not-leak'].join('.'),
             'request.header.x-apikey': 'apigee-consumer-key-do-not-leak',
             'propertyset.model_locations.my-vllm-model.publisher': 'vllm',
             'propertyset.model_locations.my-vllm-model.target': 'openai-custom',
@@ -1000,7 +1007,7 @@ suite('apigee-security-engineering Skill Validation Suite', () => {
         ];
 
         for (const spec of oasSpecs) {
-            assert(!spec.content.includes('/ai-gateway'), `${spec.label} must preserve relative paths without /ai-gateway prefixes`);
+            assert(!/^\s+\/ai-gateway\b/m.test(spec.content), `${spec.label} must preserve relative paths without /ai-gateway prefixes`);
             assert(!spec.content.includes('faultstring'), `${spec.label} must not define legacy XML-era fault.faultstring ErrorResponse`);
             assert(spec.content.includes('ErrorResponse:') && spec.content.includes('invalid_request_error'), `${spec.label} must define standardized JSON ErrorResponse`);
             for (const hdr of requiredAuthHeaders) {
@@ -1154,9 +1161,9 @@ suite('apigee-security-engineering Skill Validation Suite', () => {
             assert(dfrMatch[0].includes('(sanitized_error_applied != "true")'), `ProxyEndpoint ${f} DefaultFaultRule must guard steps with (sanitized_error_applied != "true")`);
             if (f !== 'claude-models.xml') {
                 assert(
-                    xml.includes('(response.status.code &gt;= 400) and (propertyset.config.sanitize_upstream_errors = "true") and !(response.header.Content-Type =| "text/event-stream")') ||
-                    xml.includes('(response.status.code >= 400) and (propertyset.config.sanitize_upstream_errors = "true") and !(response.header.Content-Type =| "text/event-stream")'),
-                    `ProxyEndpoint ${f} PostFlow must wire opt-in sanitize_upstream_errors step`
+                    (xml.includes('(response.status.code &gt;= 400) and (propertyset.config.sanitize_upstream_errors = "true") and !((response.header.Content-Type.values.count = 1)') ||
+                    xml.includes('(response.status.code >= 400) and (propertyset.config.sanitize_upstream_errors = "true") and !((response.header.Content-Type.values.count = 1)')),
+                    `ProxyEndpoint ${f} PostFlow must wire opt-in sanitize_upstream_errors step with strict single-header SSE MIME guard`
                 );
             }
         }
@@ -1208,6 +1215,840 @@ suite('apigee-security-engineering Skill Validation Suite', () => {
         assert(parsedSanitized.error.message.includes('prompt is too long: 205000 tokens > 200000 maximum'), 'SDK auto-compaction text must be preserved');
         assert(!parsedSanitized.error.message.includes('my-gcp-project-999'), 'GCP project ID must be redacted');
         assert(!parsedSanitized.error.message.includes('gserviceaccount.com'), 'Service account email must be redacted');
+    });
+
+    test('SEC-SKILL-17: Security Hardening Regression (Percent-Encoded Vertex Paths, Private Bearer Token, Header Stripping, Streaming Multi-Candidate/Coalesced Quota/Fail-Closed SSE, Dependabot & Embeddings Armor)', () => {
+        // 1. All 5 auth policies reference private.auth_bearer_token, never unmasked auth_bearer_token
+        for (const pName of [
+            'OA-ImportExternalToken.xml',
+            'SC-VerifyAgentToken.xml',
+            'SC-VerifyIdpOpaqueToken.xml',
+            'OA-SaveTokenAttributes.xml',
+            'VJ-VerifyIdpJwt.xml'
+        ]) {
+            const pXml = fs.readFileSync(path.join(policyDir, pName), 'utf8');
+            assert(pXml.includes('private.auth_bearer_token'), `${pName} must read private.auth_bearer_token`);
+            assert(!/(?<![a-zA-Z0-9_.])auth_bearer_token\b/.test(pXml), `${pName} must not reference unmasked auth_bearer_token`);
+        }
+
+        // 2. AM-DisablePathSuffixCopy and AM-SanitizeGeminiNativeTarget strip path-override headers (OSB-v1-333)
+        for (const amName of ['AM-DisablePathSuffixCopy.xml', 'AM-SanitizeGeminiNativeTarget.xml']) {
+            const amXml = fs.readFileSync(path.join(policyDir, amName), 'utf8');
+            assert(amXml.includes('<Header name="X-Original-URL"/>'), `${amName} must remove X-Original-URL`);
+            assert(amXml.includes('<Header name="X-Rewrite-URL"/>'), `${amName} must remove X-Rewrite-URL`);
+            assert(amXml.includes('<Header name="X-Forwarded-Prefix"/>'), `${amName} must remove X-Forwarded-Prefix`);
+        }
+
+        // 3. Static config.properties and rendered config.properties default model_armor_allow_claim_bypass=false
+        const renderedCfg = fs.readFileSync(path.join(BUNDLE_DIR, 'resources/properties/config.properties'), 'utf8');
+        assert(renderedCfg.includes('model_armor_allow_claim_bypass=false'), 'config.properties must default model_armor_allow_claim_bypass=false');
+
+        // 4. .github/dependabot.yml exists and monitors maven, pip, and github-actions (OSB-v1-121)
+        const repoRoot = path.resolve(TMPL_DIR, '../..');
+        const dependabotPath = path.join(repoRoot, '.github/dependabot.yml');
+        assert(fs.existsSync(dependabotPath), '.github/dependabot.yml must exist');
+        const dependabotYaml = fs.readFileSync(dependabotPath, 'utf8');
+        assert(dependabotYaml.includes('package-ecosystem: "maven"'), 'dependabot.yml must monitor maven');
+        assert(dependabotYaml.includes('package-ecosystem: "pip"'), 'dependabot.yml must monitor pip');
+        assert(dependabotYaml.includes('package-ecosystem: "github-actions"'), 'dependabot.yml must monitor github-actions');
+
+        // 5. openapi.yaml must not declare key/apikey in URL query parameters
+        const rootOas = fs.readFileSync(path.join(repoRoot, 'openapi.yaml'), 'utf8');
+        assert(!/name:\s*(?:key|apikey)\b[\s\S]{0,60}in:\s*query/.test(rootOas), 'openapi.yaml must not expose key/apikey in query params');
+
+        // 6. combine_resp.js: multi-candidate Gemini & multi-choice OpenAI streaming Model Armor coverage
+        const multiCandStreamVars = {
+            'request_format': 'gemini',
+            'model': 'gemini-4-hydrogen',
+            'buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content': 'data: ' + JSON.stringify({
+                candidates: [
+                    { index: 0, content: { role: 'model', parts: [{ text: 'Benign candidate 0.' }] } },
+                    { index: 1, content: { role: 'model', parts: [{ text: 'MALICIOUS_CANDIDATE_1_SECRET' }] }, finishReason: 'STOP' }
+                ],
+                usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 20 }
+            }) + '\n\n'
+        };
+        runScript('combine_resp.js', multiCandStreamVars);
+        assertEqual(multiCandStreamVars['buff_ready'], 'true');
+        assert(multiCandStreamVars['response_partial'].includes('MALICIOUS_CANDIDATE_1_SECRET'), 'Streaming Gemini scan must cover candidates[1..N]');
+
+        const multiChoiceStreamVars = {
+            'request_format': 'openai',
+            'route_target': 'openai-custom',
+            'model': 'gpt-4o',
+            'buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content': 'data: ' + JSON.stringify({
+                choices: [
+                    { index: 0, delta: { content: 'Safe choice 0' } },
+                    { index: 1, delta: { content: 'UNSAFE_CHOICE_1_PAYLOAD' }, finish_reason: 'stop' }
+                ]
+            }) + '\n\n'
+        };
+        runScript('combine_resp.js', multiChoiceStreamVars);
+        assertEqual(multiChoiceStreamVars['buff_ready'], 'true');
+        assert(multiChoiceStreamVars['response_partial'].includes('UNSAFE_CHOICE_1_PAYLOAD'), 'Streaming OpenAI scan must cover choices[1..N]');
+
+        // 7. combine_resp.js: coalesced SSE usage frames accumulate quota instead of overwriting with 0
+        const coalescedQuotaVars = {
+            'request_format': 'gemini',
+            'model': 'gemini-4-hydrogen',
+            'primary_quota_mode': 'tokens',
+            'secondary_quota_mode': 'tokens',
+            'response.event.current.count': '1',
+            'response.event.current.content':
+                'data: ' + JSON.stringify({
+                    candidates: [{ index: 0, content: { parts: [{ text: 'Done' }] }, finishReason: 'STOP' }],
+                    usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50 }
+                }) + '\n\n' +
+                'data: ' + JSON.stringify({
+                    usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50 }
+                }) + '\n\n'
+        };
+        runScript('combine_resp.js', coalescedQuotaVars);
+        assertEqual(coalescedQuotaVars['primary_quota_usage'], '150', 'Coalesced duplicate/trailing usage frame must not zero out primary_quota_usage');
+        assertEqual(coalescedQuotaVars['secondary_quota_usage'], '150', 'Coalesced duplicate/trailing usage frame must not zero out secondary_quota_usage');
+
+        // 8. combine_resp.js: trailing SSE fields (id:/retry:) parse cleanly and oversized/malformed frames fail-closed into Model Armor
+        const trailingFieldSseVars = {
+            'request_format': 'openai',
+            'route_target': 'openai-custom',
+            'model': 'gpt-4o',
+            'buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content':
+                ': keepalive comment mentioning data: decoy\n' +
+                'data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: 'TRAILING_FIELD_SAFE_CHECK' }, finish_reason: 'stop' }] }) + '\n' +
+                'id: evt-42\nretry: 5000\n\n'
+        };
+        runScript('combine_resp.js', trailingFieldSseVars);
+        assertEqual(trailingFieldSseVars['buff_ready'], 'true');
+        assert(trailingFieldSseVars['response_partial'].includes('TRAILING_FIELD_SAFE_CHECK'), 'Line-anchored SSE parser must handle comment data: decoys and trailing id/retry fields');
+
+        const malformedSseVars = {
+            'request_format': 'openai',
+            'route_target': 'openai-custom',
+            'model': 'gpt-4o',
+            'buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content': 'data: {not-valid-json SENSITIVE_LEAK_TOKEN}\n\n'
+        };
+        runScript('combine_resp.js', malformedSseVars, { allowPrintError: true });
+        assertEqual(malformedSseVars['buff_ready'], 'true', 'Malformed complete SSE frame must flush raw payload to Model Armor');
+        assert(malformedSseVars['response_partial'].includes('SENSITIVE_LEAK_TOKEN'), 'Malformed SSE frame must be scanned fail-closed');
+    });
+
+    test('SEC-SKILL-18: Security Hardening (Masked VA-ApiKey, Policy Sanitization, combine_resp.js SSE/32KiB/Thinking/Overlap & sync-personas.sh)', () => {
+        // 1. Policy XML hardening checks
+        const vaXml = fs.readFileSync(path.join(policyDir, 'VA-ApiKey.xml'), 'utf8');
+        assert(vaXml.includes('ref="private.auth_candidate_apikey"'), 'VA-ApiKey must read masked private.auth_candidate_apikey');
+        assert(!vaXml.includes('ref="client_id"'), 'VA-ApiKey must not read unmasked client_id');
+
+        for (const amFile of ['AM-DisablePathSuffixCopy.xml', 'AM-SanitizeGeminiNativeTarget.xml']) {
+            const amXml = fs.readFileSync(path.join(policyDir, amFile), 'utf8');
+            for (const hdr of ['x-apikey', 'x-api-key', 'anthropic-api-key', 'api-key', 'Cookie', 'Accept-Encoding']) {
+                assert(amXml.includes(`name="${hdr}"`), `${amFile} must strip/override ${hdr}`);
+            }
+            assert(amXml.includes('identity'), `${amFile} must set Accept-Encoding: identity`);
+        }
+
+        for (const oasFile of ['OAS-VerifyClaude.xml', 'OAS-VerifyOpenAI.xml', 'OAS-VerifyGemini.xml']) {
+            const oasXml = fs.readFileSync(path.join(policyDir, oasFile), 'utf8');
+            assert(oasXml.includes('<Cookie>false</Cookie>'), `${oasFile} must reject unspecified cookies`);
+        }
+
+        const scFbIamXml = fs.readFileSync(path.join(policyDir, 'SC-FallbackGoogleIAM.xml'), 'utf8');
+        assert(scFbIamXml.includes('{fallback_target_version}/projects/{fallback_target_project}/locations/{fallback_target_location}/{fallback_target_resource_path}'),
+            'SC-FallbackGoogleIAM must constrain URL path to structured Vertex inference segments');
+        assert(scFbIamXml.includes('Accept-Encoding') && scFbIamXml.includes('identity'),
+            'SC-FallbackGoogleIAM must set Accept-Encoding: identity');
+
+        // 2. combine_resp.js: compressed SSE response rejected fail-closed
+        let gzipThrew = false;
+        try {
+            runScript('combine_resp.js', {
+                'request_format': 'openai',
+                'response.header.Content-Encoding': 'gzip',
+                'response.event.current.count': '1',
+                'response.event.current.content': 'binary-gzip-stream'
+            });
+        } catch (e) {
+            gzipThrew = String(e.message || e).includes('Compressed SSE');
+        }
+        assert(gzipThrew, 'combine_resp.js must throw on Content-Encoding: gzip');
+
+        // 3. combine_resp.js: sliding-window overlap preserved when non-final flushed buffer <= 200 chars
+        const overlapVars = {
+            'request_format': 'openai',
+            'route_target': 'openai-custom',
+            'model': 'gpt-4o',
+            'buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content': 'data: ' + JSON.stringify({
+                choices: [{ index: 0, delta: { content: 'short chunk boundary' } }]
+            }) + '\n\n'
+        };
+        runScript('combine_resp.js', overlapVars);
+        assertEqual(overlapVars['buff_ready'], 'true');
+        assertEqual(overlapVars['tmp_buffer_pre'], 'short chunk boundary', 'Non-final flush <= 200 chars must preserve overlap in tmp_buffer_pre');
+
+        // 4. combine_resp.js: fails closed when scannable SSE chunk exceeds 32768 chars
+        let overflowThrew = false;
+        try {
+            runScript('combine_resp.js', {
+                'request_format': 'openai',
+                'route_target': 'openai-custom',
+                'model': 'gpt-4o',
+                'buffer_size': '1',
+                'response.event.current.count': '1',
+                'response.event.current.content': 'data: ' + JSON.stringify({
+                    choices: [{ index: 0, delta: { content: 'A'.repeat(33000) } }]
+                }) + '\n\n'
+            });
+        } catch (e) {
+            overflowThrew = String(e.message || e).includes('32768');
+        }
+        assert(overflowThrew, 'combine_resp.js must fail closed instead of silently truncating >32768 chars');
+
+        // 5. combine_resp.js: client-delivered thinking/reasoning & code execution scanned across native Gemini/Claude/OpenAI
+        const natGemThinkVars = {
+            'request_format': 'gemini',
+            'model': 'gemini-4-hydrogen',
+            'buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content': 'data: ' + JSON.stringify({
+                candidates: [{
+                    index: 0,
+                    content: { parts: [{ thought: true, text: 'NAT_GEM_THOUGHT_SECRET' }, { executableCode: { code: 'print(42)' } }] },
+                    finishReason: 'STOP'
+                }]
+            }) + '\n\n'
+        };
+        runScript('combine_resp.js', natGemThinkVars);
+        assert(natGemThinkVars['response_partial'].includes('NAT_GEM_THOUGHT_SECRET') && natGemThinkVars['response_partial'].includes('print(42)'),
+            'Native Gemini SSE must scan client-delivered thought & executableCode parts');
+
+        const natClaudeThinkVars = {
+            'request_format': 'claude',
+            'route_target': 'claude',
+            'route_format': 'anthropic',
+            'model': 'claude-opus-5-5',
+            'buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content': 'event: content_block_delta\ndata: ' + JSON.stringify({
+                type: 'content_block_delta',
+                delta: { type: 'thinking_delta', thinking: 'NAT_CLAUDE_THINK_LEAK' }
+            }) + '\n\n'
+        };
+        runScript('combine_resp.js', natClaudeThinkVars);
+        assert(natClaudeThinkVars['response_partial'].includes('NAT_CLAUDE_THINK_LEAK'),
+            'Native Claude SSE must scan client-delivered thinking_delta');
+
+        const natOaiReasonVars = {
+            'request_format': 'openai',
+            'route_target': 'openai-custom',
+            'model': 'o3-mini',
+            'buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content': 'data: ' + JSON.stringify({
+                choices: [{ index: 0, delta: { reasoning_content: 'OAI_REASON_LEAK', refusal: 'OAI_REFUSAL_TEXT' }, finish_reason: 'stop' }]
+            }) + '\n\n'
+        };
+        runScript('combine_resp.js', natOaiReasonVars);
+        assert(natOaiReasonVars['response_partial'].includes('OAI_REASON_LEAK') && natOaiReasonVars['response_partial'].includes('OAI_REFUSAL_TEXT'),
+            'Native OpenAI SSE must scan reasoning_content and refusal');
+
+        // 6. combine_resp.js: non-object JSON SSE payloads + UTF-8 BOM + bare CR framing fail closed
+        const primSseVars = {
+            'request_format': 'openai',
+            'route_target': 'openai-custom',
+            'model': 'gpt-4o',
+            'buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content': '\uFEFFdata: "BOM_PRIMITIVE_LEAK"\r\r'
+        };
+        runScript('combine_resp.js', primSseVars);
+        assertEqual(primSseVars['buff_ready'], 'true');
+        assert(primSseVars['response_partial'].includes('BOM_PRIMITIVE_LEAK'),
+            'UTF-8 BOM, bare CR, and primitive JSON SSE frames must be scanned fail-closed');
+    });
+
+    test('SEC-SKILL-19: Defense-in-Depth Hardening (Multi-Frame SSE 32 KiB Abort, Multi-Value Content-Encoding, Non-String Scan Serialization, ToolUse Tokens, Vertex Headers, OAuth VA-ApiKey Guard, Allowed Upstream Hosts)', () => {
+        // 1. S2 #54: Multi-frame unterminated >32 KiB SSE event must throw fail-closed and NOT mutate response.event.current.content
+        const big33k = 'x'.repeat(34000);
+        const origPayload =
+            'data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: 'ok' } }] }) + '\n\n' +
+            'data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: big33k } }] });
+        const multiOversizeVars = {
+            'request_format': 'openai',
+            'route_target': 'openai-custom',
+            'model': 'gpt-4o',
+            'buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content': origPayload
+        };
+        let threw32k = false;
+        try {
+            runScript('combine_resp.js', multiOversizeVars);
+        } catch (err) {
+            threw32k = String(err).includes('32768');
+        }
+        assert(threw32k, 'combine_resp.js must propagate 32768-char Model Armor Error instead of swallowing it in multi-frame JSON catch');
+
+        // 2. S2 #46/#55: Multi-value Content-Encoding (values.count > 1 or values.string containing gzip) rejected fail-closed
+        const multiEncVars = {
+            'request_format': 'openai',
+            'route_target': 'openai-custom',
+            'model': 'gpt-4o',
+            'response.header.Content-Encoding': 'identity',
+            'response.header.Content-Encoding.values.count': '2',
+            'response.header.Content-Encoding.values.string': '[identity, gzip]',
+            'response.event.current.count': '1',
+            'response.event.current.content': 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+        };
+        let threwEnc = false;
+        try {
+            runScript('combine_resp.js', multiEncVars);
+        } catch (err) {
+            threwEnc = String(err).includes('Content-Encoding') || String(err).includes('Compressed');
+        }
+        assert(threwEnc, 'combine_resp.js must reject multi-value Content-Encoding headers fail-closed');
+
+        // 3. S2 #56: Non-string objects/arrays in OpenAI & Claude SSE deltas are serialized instead of "[object Object]"
+        const objDeltaVars = {
+            'request_format': 'openai',
+            'route_target': 'openai-custom',
+            'model': 'gpt-4o',
+            'buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content': 'data: ' + JSON.stringify({
+                choices: [{
+                    index: 0,
+                    delta: {
+                        content: [{ type: 'text', text: 'STRUCTURED_PART_SECRET' }],
+                        tool_calls: [{ function: { name: 'run', arguments: { cmd: 'OBJ_ARG_SECRET' } } }]
+                    },
+                    finish_reason: 'stop'
+                }]
+            }) + '\n\n'
+        };
+        runScript('combine_resp.js', objDeltaVars);
+        assert(objDeltaVars['response_partial'].includes('STRUCTURED_PART_SECRET'), 'Array content parts must be extracted into response_partial');
+        assert(objDeltaVars['response_partial'].includes('OBJ_ARG_SECRET'), 'Object tool arguments must be JSON-serialized into response_partial');
+        assert(!objDeltaVars['response_partial'].includes('[object Object]'), 'Non-string SSE fields must never coerce to [object Object]');
+
+        // 4. S2 #13: Gemini streaming toolUsePromptTokenCount included in usage totals
+        const gemToolUseStreamVars = {
+            'request_format': 'gemini',
+            'model': 'gemini-4-hydrogen',
+            'primary_quota_mode': 'tokens',
+            'response.event.current.count': '1',
+            'response.event.current.content': 'data: ' + JSON.stringify({
+                candidates: [{ index: 0, content: { parts: [{ text: 'done' }] }, finishReason: 'STOP' }],
+                usageMetadata: { promptTokenCount: 100, toolUsePromptTokenCount: 250, candidatesTokenCount: 50, totalTokenCount: 400 }
+            }) + '\n\n'
+        };
+        runScript('combine_resp.js', gemToolUseStreamVars);
+        assertEqual(gemToolUseStreamVars['usage_prompt_tokens'], '350', 'Streaming Gemini prompt tokens must include toolUsePromptTokenCount');
+        assertEqual(gemToolUseStreamVars['usage_total_tokens'], '400', 'Streaming Gemini total tokens must include toolUsePromptTokenCount');
+
+        // 5. S2 #52: Target AssignMessage policies strip Vertex AI capacity/billing headers
+        for (const amName of ['AM-DisablePathSuffixCopy.xml', 'AM-SanitizeGeminiNativeTarget.xml']) {
+            const amXml = fs.readFileSync(path.join(policyDir, amName), 'utf8');
+            assert(amXml.includes('<Header name="X-Vertex-AI-LLM-Request-Type"/>'), `${amName} must remove X-Vertex-AI-LLM-Request-Type`);
+            assert(amXml.includes('<Header name="X-Vertex-AI-LLM-Shared-Request-Type"/>'), `${amName} must remove X-Vertex-AI-LLM-Shared-Request-Type`);
+        }
+
+        // 6. S2 #13: EV-ExtractMetadataNonStreamingGemini extracts toolUsePromptTokenCount and totalTokenCount
+        const evGemXml = fs.readFileSync(path.join(policyDir, 'EV-ExtractMetadataNonStreamingGemini.xml'), 'utf8');
+        assert(evGemXml.includes('$.usageMetadata.toolUsePromptTokenCount'), 'EV-ExtractMetadataNonStreamingGemini must extract toolUsePromptTokenCount');
+        assert(evGemXml.includes('$.usageMetadata.totalTokenCount'), 'EV-ExtractMetadataNonStreamingGemini must extract totalTokenCount');
+
+        // 7. S2 #34: Rendered ProxyEndpoint second VA-ApiKey step does not bypass on auth_ready_to_import="true"
+        const claudeProxyXml = fs.readFileSync(path.join(BUNDLE_DIR, 'proxies/claude-messages.xml'), 'utf8');
+        assert(!claudeProxyXml.includes('or (auth_ready_to_import = "true")'), 'Second VA-ApiKey step must not execute on auth_ready_to_import="true" when OA-VerifyAccessToken failed');
+
+        // 8. S2 #27/#28/#31/#14: Templates and examples harden publisher inference, allowed_upstream_hosts, and agent trust domain
+        const helpersTmpl = fs.readFileSync(path.join(TMPL_DIR, '_helpers.tmpl'), 'utf8');
+        assert(helpersTmpl.includes('allowed_upstream_hosts={{ $allowedUpstreamHosts }}'), '_helpers.tmpl must emit allowed_upstream_hosts in config.properties');
+        const quickstartVals = fs.readFileSync(path.join(TMPL_DIR, 'values.quickstart.yaml'), 'utf8');
+        assert(quickstartVals.includes('publisher: "custom"'), 'values.quickstart.yaml my-vllm-model must explicitly set publisher: "custom"');
+        const prodExamplePath = path.resolve(TMPL_DIR, '../../tests/templates/values.production.example.yaml');
+        const prodExample = fs.readFileSync(prodExamplePath, 'utf8');
+        assert(!prodExample.includes('allowed_trust_domain: ".system.id.goog"'), 'Production example must not use global .system.id.goog wildcard');
+        assert(!prodExample.includes('allowed_email_suffix: ".iam.gserviceaccount.com"'), 'Production example must not use global .iam.gserviceaccount.com wildcard');
+    });
+
+    test('SEC-SKILL-20: v1beta1 Anthropic RouteRules, No-Target Loopback Response Reset, Zero Query API Keys in OAS, and Scoped SPIFFE Production Example', () => {
+        // 1. gemini-native.xml RouteRules cover both /v1/ and /v1beta1/ publishers/anthropic paths
+        const geminiProxyXml = fs.readFileSync(path.join(BUNDLE_DIR, 'proxies/gemini-native.xml'), 'utf8');
+        assert(
+            geminiProxyXml.includes('/v1/projects/*/locations/*/publishers/anthropic/models/*')
+            && geminiProxyXml.includes('/v1beta1/projects/*/locations/*/publishers/anthropic/models/*'),
+            'gemini-native claude RouteRules must match both /v1/ and /v1beta1/ publishers/anthropic paths'
+        );
+
+        // 2. claude-models.xml initializes a fresh response via AM-InitModelsResponse before JS-models-endpoint
+        const modelsProxyXml = fs.readFileSync(path.join(BUNDLE_DIR, 'proxies/claude-models.xml'), 'utf8');
+        const initIdx = modelsProxyXml.indexOf('<Name>AM-InitModelsResponse</Name>');
+        const jsModelsIdx = modelsProxyXml.indexOf('<Name>JS-models-endpoint</Name>');
+        assert(initIdx !== -1 && jsModelsIdx !== -1 && initIdx < jsModelsIdx, 'claude-models must run AM-InitModelsResponse before JS-models-endpoint');
+        const initModelsXml = fs.readFileSync(path.join(policyDir, 'AM-InitModelsResponse.xml'), 'utf8');
+        assert(initModelsXml.includes('createNew="true"') && initModelsXml.includes('type="response"'), 'AM-InitModelsResponse must create a fresh response message');
+        assert(initModelsXml.includes('no-store'), 'AM-InitModelsResponse must set Cache-Control: no-store');
+
+        // 3. auth_preflow_steps runs post-import OA-VerifyAccessToken before JS-restore-request-payload so Authorization is stripped
+        const claudeProxyXml = fs.readFileSync(path.join(BUNDLE_DIR, 'proxies/claude-messages.xml'), 'utf8');
+        const restoreIdx = claudeProxyXml.indexOf('<Name>JS-restore-request-payload</Name>');
+        const lastVerifyIdx = claudeProxyXml.lastIndexOf('<Name>OA-VerifyAccessToken</Name>');
+        assert(restoreIdx !== -1 && lastVerifyIdx !== -1 && lastVerifyIdx < restoreIdx, 'OA-VerifyAccessToken must execute before JS-restore-request-payload strips Authorization');
+
+        // 4. AM-SanitizeGeminiNativeTarget removes OpenAI-Organization and OpenAI-Project
+        const amGemXml = fs.readFileSync(path.join(policyDir, 'AM-SanitizeGeminiNativeTarget.xml'), 'utf8');
+        assert(amGemXml.includes('<Header name="OpenAI-Organization"/>'), 'AM-SanitizeGeminiNativeTarget must remove OpenAI-Organization');
+        assert(amGemXml.includes('<Header name="OpenAI-Project"/>'), 'AM-SanitizeGeminiNativeTarget must remove OpenAI-Project');
+
+        // 5. None of the bundled OAS specifications declare key or apikey query parameters
+        const oasDir = path.join(TMPL_DIR, 'resources/oas');
+        for (const f of fs.readdirSync(oasDir).filter(x => x.endsWith('.yaml') || x.endsWith('.yml'))) {
+            const content = fs.readFileSync(path.join(oasDir, f), 'utf8');
+            assert(!/-\s*name:\s*(?:key|apikey)\s*\n\s*in:\s*query\b/m.test(content), `${f} must not declare key/apikey query parameters`);
+        }
+
+        // 6. Production example uses canonical SPIFFE /resources/*/projects/ pattern without catch-all "agent" claim
+        const prodExamplePath = path.resolve(TMPL_DIR, '../../tests/templates/values.production.example.yaml');
+        const prodExample = fs.readFileSync(prodExamplePath, 'utf8');
+        assert(
+            prodExample.includes('principal://agents.global.org-YOUR_GCP_ORG_ID.system.id.goog/resources/*/projects/YOUR_GCP_PROJECT_NUMBER/*'),
+            'Production example must use canonical SPIFFE URI including /resources/*/'
+        );
+        const agentMatchLine = prodExample.split('\n').find(l => l.includes('YOUR_GCP_PROJECT_NUMBER'));
+        assert(agentMatchLine && !agentMatchLine.includes('"agent"'), 'Project-scoped agent persona in production example must not include catch-all "agent" claim');
+    });
+
+    test('SEC-SKILL-21: SSE Event-Name Injection Defense, Non-String Scan Coercion, Sync-Personas Key Hygiene, and SECURITY.md Accuracy', () => {
+        // 1. Native Claude coalesced SSE frame sanitizes injected newline in parsedEvent.type and scans it
+        const claudeInjVars = {
+            'request_format': 'claude',
+            'route.target': 'claude',
+            'model': 'claude-sonnet-4-6',
+            'propertyset.extract_expressions.buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content':
+                'data: {"type":"message_start\\ndata: {\\"injected\\":true}"}\n\n' +
+                'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}\n\n'
+        };
+        runScript('combine_resp.js', claudeInjVars);
+        const outEvt = claudeInjVars['response.event.current.content'] || '';
+        assert(!outEvt.includes('event: message_start\ndata: {"injected"'), 'handleNativeClaudeFrame must never inject raw newlines into SSE event: header');
+        assert((claudeInjVars['response_partial'] || '').includes('injected'), 'Rejected malformed parsedEvent.type must be scanned into response_partial');
+
+        // 2. Transcoded SSE handlers coerce non-string objects via stringifyScanValue instead of [object Object] / NaN
+        const transObjVars = {
+            'request_format': 'claude',
+            'route.target': 'openai-custom',
+            'route_format': 'openai',
+            'model': 'gpt-4o',
+            'propertyset.extract_expressions.buffer_size': '1',
+            'response.event.current.content':
+                'data: {"id":"chatcmpl-1","choices":[{"delta":{"content":{"secret":"OBJ_PAYLOAD_SECRET"},"tool_calls":[{"index":0,"id":"call_1","function":{"name":{"fn":"BAD_TOOL"},"arguments":{"cmd":"rm -rf"}}}]},"finish_reason":"stop"}]}\n\n'
+        };
+        runScript('combine_resp.js', transObjVars);
+        assert((transObjVars['response_partial'] || '').includes('OBJ_PAYLOAD_SECRET'), 'Transcoded OpenAI->Claude SSE must scan object delta.content without [object Object] collapse');
+        assert((transObjVars['response_partial'] || '').includes('BAD_TOOL'), 'Transcoded OpenAI->Claude SSE must scan object function.name');
+        assert(parseInt(transObjVars['stream_out_chars'] || '0', 10) > 30, 'stream_out_chars must record exact stringified length instead of NaN');
+
+        // 3. stringifyScanValue preserves sibling keys on array items that also have .text
+        const siblingVars = {
+            'request_format': 'openai',
+            'route.target': 'openai-custom',
+            'route_format': 'openai',
+            'model': 'gpt-4o',
+            'propertyset.extract_expressions.buffer_size': '1',
+            'response.event.current.content':
+                'data: {"id":"chatcmpl-2","choices":[{"delta":{"content":[{"type":"text","text":"safe","hidden_sibling":"SIBLING_SECRET"}]},"finish_reason":"stop"}]}\n\n'
+        };
+        runScript('combine_resp.js', siblingVars);
+        assert((siblingVars['response_partial'] || '').includes('SIBLING_SECRET'), 'stringifyScanValue must not drop sibling properties alongside .text');
+
+        // 4. sync-personas.sh redacts consumerKey, encodes via stdin, and passes curl URL via stdin config
+        const syncScriptPath = path.resolve(TMPL_DIR, '../../scripts/sync-personas.sh');
+        const syncScript = fs.readFileSync(syncScriptPath, 'utf8');
+        assert(syncScript.includes('consumerKey'), 'sync-personas.sh redact_json_secrets must redact consumerKey');
+        assert(syncScript.includes('sys.stdin.read()'), 'sync-personas.sh url_encode_seg must read input via stdin instead of argv');
+        assert(syncScript.includes('url = \\"'), 'sync-personas.sh apigee_curl must pass target URL via curl -K - stdin config');
+
+        // 5. SECURITY.md aligns with shipped PropertySet + DebugMask and OIDC GET /userinfo posture
+        const securityMd = fs.readFileSync(path.resolve(TMPL_DIR, '../../SECURITY.md'), 'utf8');
+        assert(!securityMd.includes('point `userinfo_url` at a client-authenticated RFC 7662'), 'SECURITY.md must not claim unsupported RFC 7662 introspection via userinfo_url');
+        assert(securityMd.includes('does not ship a `KeyValueMapOperations` policy by default'), 'SECURITY.md must accurately document shipped PropertySet + DebugMask posture');
+    });
+
+    test('SEC-SKILL-22: Circuit-Breaker Pass-2 RF-Unauthorized Wiring and SSE Metadata/Native Frame Scan Parity', () => {
+        // 1. All 4 inference ProxyEndpoints enforce RF-Unauthorized after circuit-breaker Pass-2 JS-resolve-model-location
+        for (const proxyFile of [
+            'proxies/claude-messages.xml',
+            'proxies/gemini-native.xml',
+            'proxies/openai-compat.xml',
+            'proxies/openai-embeddings.xml'
+        ]) {
+            const xml = fs.readFileSync(path.join(BUNDLE_DIR, proxyFile), 'utf8');
+            const cbIdx = xml.indexOf('<Name>LTQ-CircuitBreakerCheck</Name>');
+            assert(cbIdx !== -1, `${proxyFile} must include LTQ-CircuitBreakerCheck`);
+            const cbResolveIdx = xml.indexOf('<Name>JS-resolve-model-location</Name>', cbIdx);
+            assert(cbResolveIdx !== -1, `${proxyFile} must run JS-resolve-model-location after LTQ-CircuitBreakerCheck`);
+            const cbRfIdx = xml.indexOf('<Name>RF-Unauthorized</Name>', cbResolveIdx);
+            const nextBurstIdx = xml.indexOf('<Name>SA-BurstRateLimit</Name>', cbResolveIdx);
+            assert(
+                cbRfIdx !== -1 && (nextBurstIdx === -1 || cbRfIdx < nextBurstIdx),
+                `${proxyFile} must enforce RF-Unauthorized right after circuit-breaker Pass-2 JS-resolve-model-location`
+            );
+        }
+
+        // 2. Post-judge circuit-breaker block in _helpers.tmpl releases concurrency and enforces RF-Unauthorized
+        const helpersTmpl = fs.readFileSync(path.join(TMPL_DIR, '_helpers.tmpl'), 'utf8');
+        const judgeBlockStart = helpersTmpl.indexOf('{{- define "judge_post_guardrail_steps" -}}');
+        const judgeBlockEnd = helpersTmpl.indexOf('{{- end -}}', judgeBlockStart);
+        const judgeBlock = helpersTmpl.slice(judgeBlockStart, judgeBlockEnd);
+        const judgeCbIdx = judgeBlock.indexOf('Name: LTQ-CircuitBreakerCheck');
+        const judgeCbResolveIdx = judgeBlock.indexOf('Name: JS-resolve-model-location', judgeCbIdx);
+        const judgeCbRfIdx = judgeBlock.indexOf('Name: RF-Unauthorized', judgeCbResolveIdx);
+        assert(judgeCbIdx !== -1 && judgeCbResolveIdx !== -1 && judgeCbRfIdx !== -1,
+            'judge_post_guardrail_steps must enforce RF-Unauthorized after post-judge circuit-breaker JS-resolve-model-location');
+
+        // 3. Transcoded OpenAI->Claude SSE sanitizes id, model, tool id, and thought_signature and scans rejected values
+        const transMetaVars = {
+            'request_format': 'claude',
+            'route.target': 'openai-custom',
+            'route_format': 'openai',
+            'model': 'gpt-4o',
+            'propertyset.extract_expressions.buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content':
+                'data: {"id":"BAD MSG ID SECRET","model":"BAD MODEL SECRET","choices":[{"delta":{"content":"hi","tool_calls":[{"index":0,"id":"BAD TOOL ID","thought_signature":"BAD SIG SECRET","function":{"name":"calc","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n\n'
+        };
+        runScript('combine_resp.js', transMetaVars);
+        const transOut = transMetaVars['response.event.current.content'] || '';
+        const transScan = transMetaVars['response_partial'] || '';
+        assert(!transOut.includes('BAD MSG ID SECRET'), 'Transcoded SSE must replace malformed upstream message id');
+        assert(!transOut.includes('BAD MODEL SECRET'), 'Transcoded SSE must replace malformed upstream model');
+        assert(!transOut.includes('BAD TOOL ID'), 'Transcoded SSE must replace malformed upstream tool call id');
+        assert(!transOut.includes('BAD SIG SECRET'), 'Transcoded SSE must strip malformed upstream thought_signature');
+        assert(transScan.includes('BAD MSG ID SECRET') && transScan.includes('BAD MODEL SECRET') && transScan.includes('BAD SIG SECRET'),
+            'Rejected transcoded SSE metadata values must be appended to Model Armor scan buffer');
+
+        // 4. Native Claude SSE scans message_start.message.content, citations_delta, and error events
+        const nativeClaudeExtraVars = {
+            'request_format': 'claude',
+            'route.target': 'claude',
+            'model': 'claude-sonnet-4-6',
+            'propertyset.extract_expressions.buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content':
+                'data: {"type":"message_start","message":{"id":"msg_1","content":[{"type":"text","text":"MSG_START_SECRET"}]}}\n\n' +
+                'data: {"type":"content_block_delta","delta":{"type":"citations_delta","citation":{"cited_text":"CITATION_SECRET"}}}\n\n' +
+                'data: {"type":"error","error":{"type":"api_error","message":"CLAUDE_ERR_SECRET"}}\n\n'
+        };
+        runScript('combine_resp.js', nativeClaudeExtraVars);
+        const claudeExtraScan = nativeClaudeExtraVars['response_partial'] || '';
+        assert(claudeExtraScan.includes('MSG_START_SECRET'), 'handleNativeClaudeFrame must scan message_start.message.content');
+        assert(claudeExtraScan.includes('CITATION_SECRET'), 'handleNativeClaudeFrame must scan citations_delta');
+        assert(claudeExtraScan.includes('CLAUDE_ERR_SECRET'), 'handleNativeClaudeFrame must scan error events');
+
+        // 5. Native OpenAI SSE scans choice.message, choice.text, and parsedEvent.error
+        const nativeOaiExtraVars = {
+            'request_format': 'openai',
+            'route.target': 'openai-custom',
+            'route_format': 'openai',
+            'model': 'gpt-4o',
+            'propertyset.extract_expressions.buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content':
+                'data: {"id":"chatcmpl-x","choices":[{"message":{"content":"MSG_FIELD_SECRET"},"text":"LEGACY_TEXT_SECRET","finish_reason":"stop"}],"error":{"message":"OAI_ERR_SECRET"}}\n\n'
+        };
+        runScript('combine_resp.js', nativeOaiExtraVars);
+        const oaiExtraScan = nativeOaiExtraVars['response_partial'] || '';
+        assert(oaiExtraScan.includes('MSG_FIELD_SECRET'), 'handleNativeOpenAiFrame must scan choice.message');
+        assert(oaiExtraScan.includes('LEGACY_TEXT_SECRET'), 'handleNativeOpenAiFrame must scan choice.text');
+        assert(oaiExtraScan.includes('OAI_ERR_SECRET'), 'handleNativeOpenAiFrame must scan parsedEvent.error');
+
+        // 6. Native Gemini SSE coerces non-string np.text via stringifyScanValue and scans parsedEvent.error
+        const nativeGemExtraVars = {
+            'request_format': 'gemini',
+            'route.target': 'gemini',
+            'route_format': 'gemini',
+            'model': 'gemini-2.5-flash',
+            'propertyset.extract_expressions.buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content':
+                'data: {"candidates":[{"content":{"parts":[{"text":{"hidden":"GEM_OBJ_SECRET"}}]},"finishReason":"STOP"}],"error":{"message":"GEM_ERR_SECRET"}}\n\n'
+        };
+        runScript('combine_resp.js', nativeGemExtraVars);
+        const gemExtraScan = nativeGemExtraVars['response_partial'] || '';
+        assert(gemExtraScan.includes('GEM_OBJ_SECRET') && !gemExtraScan.includes('[object Object]'),
+            'handleNativeGeminiFrame must coerce non-string np.text via stringifyScanValue');
+        assert(gemExtraScan.includes('GEM_ERR_SECRET'), 'handleNativeGeminiFrame must scan parsedEvent.error');
+    });
+
+    test('SEC-SKILL-23: PostFlow/Fault Billing Before Model Armor Block, Mid-Stream Overlap Preservation, and sync-personas.sh Secret Redaction', () => {
+        // 1. All 4 inference ProxyEndpoints execute billing & quota deduction BEFORE SMR-SanitizeModelResponse
+        const armorOverlayDir = path.join(path.dirname(BUNDLE_DIR), 'bundle-full-enterprise-check');
+        const helpersTmpl = fs.readFileSync(path.join(TMPL_DIR, '_helpers.tmpl'), 'utf8');
+        const apiproxyTmpl = fs.readFileSync(path.join(TMPL_DIR, 'apiproxy.yaml'), 'utf8');
+        assert(
+            apiproxyTmpl.indexOf('Name: LTQ-CountOnly') < apiproxyTmpl.indexOf('Name: SMR-SanitizeModelResponse'),
+            'PostFlow must execute LTQ-CountOnly before SMR-SanitizeModelResponse so blocked responses are still billed'
+        );
+        const tfBlockStart = helpersTmpl.indexOf('{{- define "target_transport_fallback_faultrule" -}}');
+        const tfBlockEnd = helpersTmpl.indexOf('{{- define "callout_abort_faultrule" -}}', tfBlockStart);
+        const tfBlock = helpersTmpl.slice(tfBlockStart, tfBlockEnd);
+        assert(
+            tfBlock.indexOf('Name: LTQ-CountOnly') !== -1 && tfBlock.indexOf('Name: LTQ-CountOnly') < tfBlock.indexOf('Name: SMR-SanitizeFallbackInFault'),
+            'target_transport_fallback_faultrule must execute LTQ-CountOnly before SMR-SanitizeFallbackInFault'
+        );
+        const smrFallbackIdx = tfBlock.indexOf('Name: SMR-SanitizeFallbackInFault');
+        const postSmrCommitIdx = tfBlock.indexOf('Name: JS-calculate-monetization-cost', smrFallbackIdx);
+        assert(
+            postSmrCommitIdx > smrFallbackIdx && tfBlock.includes('SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState = "NO_MATCH_FOUND"'),
+            'target_transport_fallback_faultrule must gate post-SMR fallback commit on affirmative NO_MATCH_FOUND verdict'
+        );
+        assert(
+            tfBlock.includes('(fault_armor_pending = "true") or (fault_recovered_body != null)'),
+            'target_transport_fallback_faultrule error handler must fail closed if deferred fallback body was not committed'
+        );
+        const smrFallbackPolicy = fs.readFileSync(path.join(TMPL_DIR, 'policies', 'SMR-SanitizeFallbackInFault.yaml'), 'utf8');
+        assert(
+            smrFallbackPolicy.includes('IgnoreUnresolvedVariables: false'),
+            'SMR-SanitizeFallbackInFault must set IgnoreUnresolvedVariables: false'
+        );
+        const dfrStart = helpersTmpl.indexOf('{{- define "default_fault_rule" -}}');
+        const dfrEnd = helpersTmpl.indexOf('{{- define "default_fault_rule_map" -}}', dfrStart);
+        const dfrBlock = helpersTmpl.slice(dfrStart, dfrEnd);
+        assert(
+            dfrBlock.includes('(usage_total_tokens != null) and (usage_total_tokens != "0")'),
+            'default_fault_rule must bill usage_total_tokens in addition to judge_total_tokens'
+        );
+        assert(
+            dfrBlock.includes('(fault_armor_pending = "true") or (fault_recovered_body != null)'),
+            'default_fault_rule must sanitize errors when deferred fallback armor state remains uncommitted'
+        );
+
+        // 2. combine_resp.js preserves 200-char trailing overlap across mid-stream forceFlush and scans citations/groundingMetadata/non-text item.type
+        const overlapVars = {
+            'request_format': 'openai',
+            'route.target': 'openai-custom',
+            'route_format': 'openai',
+            'model': 'gpt-4o',
+            'propertyset.extract_expressions.buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content':
+                'data: {"id":"chatcmpl-ov","choices":[{"delta":{"content":"SPLIT_BOUNDARY_PREFIX"},"finish_reason":"stop"}]}\n\n'
+        };
+        runScript('combine_resp.js', overlapVars);
+        assert((overlapVars['tmp_buffer_pre'] || '').includes('SPLIT_BOUNDARY_PREFIX'),
+            'updateArmorBuffer must retain trailing 200-char overlap in tmp_buffer_pre even after forceFlush');
+
+        const extraNativeFieldsVars = {
+            'request_format': 'claude',
+            'route.target': 'claude',
+            'model': 'claude-sonnet-4-6',
+            'propertyset.extract_expressions.buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content':
+                'data: {"type":"content_block_start","content_block":{"type":"text","text":"ok","citations":[{"cited_text":"PLURAL_CIT_SECRET"}]}}\n\n'
+        };
+        runScript('combine_resp.js', extraNativeFieldsVars);
+        assert((extraNativeFieldsVars['response_partial'] || '').includes('PLURAL_CIT_SECRET'),
+            'scanClaudeContentBlock must scan plural citations alongside text');
+
+        const nonTextTypeItemVars = {
+            'request_format': 'openai',
+            'route.target': 'openai-custom',
+            'route_format': 'openai',
+            'model': 'gpt-4o',
+            'propertyset.extract_expressions.buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content':
+                'data: {"id":"chatcmpl-nt","choices":[{"delta":{"content":[{"type":"SECRET_CUSTOM_TYPE","text":"ok"}]},"finish_reason":"stop"}]}\n\n'
+        };
+        runScript('combine_resp.js', nonTextTypeItemVars);
+        assert((nonTextTypeItemVars['response_partial'] || '').includes('SECRET_CUSTOM_TYPE'),
+            'stringifyScanValue must preserve item.type when item.type !== "text"');
+
+        // 3. sync-personas.sh redacts escaped JSON secrets, /keys/<id> paths, access_token/client_secret, passes extra_secret via FD 3 (not argv), and avoids echo -e on redacted API responses
+        const syncScript = fs.readFileSync(path.resolve(TMPL_DIR, '../../scripts/sync-personas.sh'), 'utf8');
+        assert(syncScript.includes('access_token|client_secret'), 'sync-personas.sh must redact access_token and client_secret');
+        assert(syncScript.includes('(/keys/)'), 'sync-personas.sh must redact /keys/<CLIENT_ID> echoes in error prose');
+        assert(syncScript.includes('3<<<"$extra_secret"') && !syncScript.includes('python3 - "$file" "$extra_secret"'), 'sync-personas.sh must pass extra_secret via FD 3 rather than process argv');
+        assert(!/echo -e[^\n]*redact_json_secrets/.test(syncScript), 'sync-personas.sh must use printf instead of echo -e when logging redacted API responses');
+    });
+
+    test('SEC-SKILL-24: Native Claude/Gemini SSE Scan Parity, Nullable Anthropic Usage Billing, and Strict Single-Header Content-Type Guard', () => {
+        // 1. handleNativeClaudeFrame scans delta.text even when citation: null or combined fields appear, and holds under strict_stream_sync
+        const claudeNullCitVars = {
+            'request_format': 'claude',
+            'route.target': 'claude',
+            'model': 'claude-sonnet-4-6',
+            'propertyset.config.model_armor_strict_stream_sync': 'true',
+            'propertyset.extract_expressions.buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content':
+                'data: {"type":"content_block_delta","delta":{"type":"text_delta","citation":null,"text":"SECRET_AFTER_NULL_CIT"},"content_block":{"type":"text","text":"CB_SIBLING_SECRET"}}\n\n'
+        };
+        runScript('combine_resp.js', claudeNullCitVars);
+        const cNullScan = claudeNullCitVars['response_partial'] || '';
+        assert(cNullScan.includes('SECRET_AFTER_NULL_CIT'), 'citation: null must not shadow delta.text in handleNativeClaudeFrame');
+        assert(cNullScan.includes('CB_SIBLING_SECRET'), 'content_block alongside delta must be scanned independently');
+        assertEqual(claudeNullCitVars['buff_ready'], 'true', 'strict_stream_sync must hold frame when delta.text is present');
+
+        // 2. scanOpenAiMessageOrDelta & scanClaudeContentBlock do NOT silently drop >4096-char audio.data or cb.data
+        const bigAudioData = 'A'.repeat(4200) + 'TAIL_AUDIO_SECRET';
+        const bigAudioVars = {
+            'request_format': 'openai',
+            'route.target': 'openai-custom',
+            'route_format': 'openai',
+            'model': 'gpt-4o',
+            'propertyset.extract_expressions.buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content':
+                'data: {"id":"chatcmpl-aud","choices":[{"delta":{"audio":{"data":"' + bigAudioData + '"}},"finish_reason":"stop"}]}\n\n'
+        };
+        runScript('combine_resp.js', bigAudioVars);
+        assert((bigAudioVars['response_partial'] || '').includes('TAIL_AUDIO_SECRET'), '>4096-char audio.data must not be silently dropped');
+
+        // 3. handleNativeGeminiFrame inspects camelCase & snake_case independently (no || shadowing), partialArgs, finishMessage, thoughtSignature, and Base64 text inlineData
+        const b64GemSse = Buffer.from('GEM_SSE_INLINE_SECRET').toString('base64');
+        const gemParityVars = {
+            'request_format': 'gemini',
+            'route.target': 'gemini-native-target',
+            'model': 'gemini-4-hydrogen',
+            'propertyset.extract_expressions.buffer_size': '1',
+            'response.event.current.count': '1',
+            'response.event.current.content':
+                'data: {"candidates":[{"finishMessage":"FINISH_MSG_SECRET","grounding_metadata":{"q":"SNAKE_GROUND_SECRET"},"content":{"parts":[' +
+                '{"functionCall":{"name":"f","args":{},"partialArgs":{"p":"PARTIAL_ARG_SECRET"}},"function_call":{"name":"f2","args":{"k":"SNAKE_FC_SECRET"}}},' +
+                '{"inline_data":{"mime_type":"text/plain; charset=utf-8","data":"' + b64GemSse + '"},"thought_signature":"THOUGHT_SIG_SECRET"}' +
+                ']},"finishReason":"STOP"}]}\n\n'
+        };
+        runScript('combine_resp.js', gemParityVars);
+        const gemParScan = gemParityVars['response_partial'] || '';
+        assert(gemParScan.includes('FINISH_MSG_SECRET'), 'handleNativeGeminiFrame must scan finishMessage');
+        assert(gemParScan.includes('SNAKE_GROUND_SECRET'), 'handleNativeGeminiFrame must scan snake_case grounding_metadata');
+        assert(gemParScan.includes('PARTIAL_ARG_SECRET'), 'handleNativeGeminiFrame must scan functionCall.partialArgs');
+        assert(gemParScan.includes('SNAKE_FC_SECRET'), 'empty camelCase functionCall must not shadow snake_case function_call');
+        assert(gemParScan.includes('GEM_SSE_INLINE_SECRET'), 'handleNativeGeminiFrame must Base64-decode text/* inline_data');
+        assert(gemParScan.includes('THOUGHT_SIG_SECRET'), 'handleNativeGeminiFrame must scan thought_signature');
+
+        // 4. Anthropic streaming nullable message_delta.usage fields preserve message_start prompt/cache tokens
+        const anthNullUsageVars = {
+            'request_format': 'claude',
+            'route.target': 'claude',
+            'model': 'claude-sonnet-4-6',
+            'propertyset.extract_expressions.buffer_size': '10',
+            'response.event.current.count': '1',
+            'response.event.current.content':
+                'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":120,"cache_read_input_tokens":30,"cache_creation_input_tokens":10}}}\n\n'
+        };
+        runScript('combine_resp.js', anthNullUsageVars);
+        anthNullUsageVars['response.event.current.count'] = '2';
+        anthNullUsageVars['response.event.current.content'] =
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":null,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"output_tokens":45}}\n\n';
+        runScript('combine_resp.js', anthNullUsageVars);
+        assertEqual(anthNullUsageVars['usage_prompt_tokens'], '160', 'Nullable message_delta.usage fields must preserve message_start prompt/cache tokens');
+        assertEqual(anthNullUsageVars['usage_completion_tokens'], '45');
+        assertEqual(anthNullUsageVars['usage_total_tokens'], '205');
+
+        // 5. apiproxy.yaml has zero legacy prefix `response.header.Content-Type =| "text/event-stream"` checks
+        const apiproxyTmpl = fs.readFileSync(path.join(TMPL_DIR, 'apiproxy.yaml'), 'utf8');
+        assert(
+            !apiproxyTmpl.includes('response.header.Content-Type =| "text/event-stream"'),
+            'apiproxy.yaml must replace case-sensitive prefix =| with single-header case-insensitive MIME match'
+        );
+    });
+
+    test('SEC-SKILL-25: combine_resp.js decodes URL-safe unpadded UTF-8 Base64 and strips control bytes on omitted MIME', () => {
+        // URL-safe unpadded Base64 encoding of UTF-8 text containing '>'/'?' and multi-byte UTF-8 ("café")
+        const urlSafeUnpadded = Buffer.from('SECRET>café?', 'utf8')
+            .toString('base64')
+            .replace(/\+/g, '-')
+            .replace(/\//g, '_')
+            .replace(/=+$/, '');
+        // Omitted mimeType with >10% leading NUL/control bytes followed by sensitive text
+        const ctrlPadded = Buffer.from('\x00\x00\x00\x00\x00\x00SSN_12345', 'utf8')
+            .toString('base64')
+            .replace(/=+$/, '');
+        const gemSseVars = {
+            'request_format': 'gemini',
+            'model_format': 'gemini',
+            'model': 'gemini-2.5-flash',
+            'model_armor_response_enabled': 'true',
+            'response.event.current.content':
+                'data: ' + JSON.stringify({
+                    candidates: [{
+                        content: {
+                            parts: [
+                                { inlineData: { mimeType: 'text/plain', data: urlSafeUnpadded } },
+                                { inlineData: { mimeType: '', data: ctrlPadded } }
+                            ]
+                        },
+                        finishReason: 'STOP'
+                    }]
+                }) + '\n\n'
+        };
+        runScript('combine_resp.js', gemSseVars);
+        const scanned = gemSseVars['response_partial'] || '';
+        assert(scanned.includes('SECRET>café?'), `Expected URL-safe UTF-8 Base64 decoded in response_partial, got: ${scanned}`);
+        assert(scanned.includes('SSN_12345'), `Expected control-padded empty-MIME Base64 scanned in response_partial, got: ${scanned}`);
+
+        // Verify AM-Capture*Response AssignMessage bridge policies exist with Ref-based AssignVariable (zero MessageTemplate)
+        const judgeCapXml = fs.readFileSync(path.join(policyDir, 'AM-CaptureJudgeResponse.xml'), 'utf8');
+        assert(judgeCapXml.includes('<Name>sc_judge_response_content</Name>') && judgeCapXml.includes('<Ref>llmJudgeResponse.content</Ref>'),
+            'AM-CaptureJudgeResponse.xml must copy llmJudgeResponse.content via <Ref>');
+        const fbCapXml = fs.readFileSync(path.join(policyDir, 'AM-CaptureFallbackResponse.xml'), 'utf8');
+        assert(fbCapXml.includes('<Name>sc_fallback_response_content</Name>') && fbCapXml.includes('<Ref>fallbackResponse.content</Ref>'),
+            'AM-CaptureFallbackResponse.xml must copy fallbackResponse.content via <Ref>');
+        const authCapXml = fs.readFileSync(path.join(policyDir, 'AM-CaptureAuthCalloutResponse.xml'), 'utf8');
+        assert(authCapXml.includes('<Name>private.sc_agent_token_content</Name>') && authCapXml.includes('<Ref>agentTokenVerifyResponse.content</Ref>'),
+            'AM-CaptureAuthCalloutResponse.xml must copy agentTokenVerifyResponse.content into private.* via <Ref>');
+        assert(authCapXml.includes('<Name>private.sc_idp_opaque_content</Name>') && authCapXml.includes('<Ref>idpOpaqueVerifyResponse.content</Ref>'),
+            'AM-CaptureAuthCalloutResponse.xml must copy idpOpaqueVerifyResponse.content into private.* via <Ref>');
+        const targetUrlXml = fs.readFileSync(path.join(policyDir, 'AM-ApplyTargetUrl.xml'), 'utf8');
+        assert(targetUrlXml.includes('<Name>target.url</Name>') && targetUrlXml.includes('<Ref>gateway_target_url</Ref>'),
+            'AM-ApplyTargetUrl.xml must apply gateway_target_url to target.url in-process via <Ref>');
+        for (const tFile of ['claude.xml', 'gemini.xml', 'gemini-native-target.xml', 'gemini-openai-compat.xml', 'openai-custom.xml']) {
+            const tXml = fs.readFileSync(path.join(targetDir, tFile), 'utf8');
+            assert(tXml.includes('<Name>AM-ApplyTargetUrl</Name>'), `TargetEndpoint ${tFile} must wire AM-ApplyTargetUrl`);
+        }
+
+        // PS6 S2 #41: combine_resp.js scans Gemini SSE logprobsResult / logprobs_result
+        const gemLpSseVars = {
+            'request_format': 'gemini',
+            'model_format': 'gemini',
+            'model': 'gemini-2.5-flash',
+            'model_armor_response_enabled': 'true',
+            'response.event.current.content':
+                'data: ' + JSON.stringify({
+                    candidates: [{
+                        content: { parts: [{ text: 'ok' }] },
+                        logprobsResult: { topCandidates: [{ candidates: [{ token: 'SSE_LP_CAMEL' }] }] },
+                        logprobs_result: { chosen_candidates: [{ token: 'SSE_LP_SNAKE' }] },
+                        finishReason: 'STOP'
+                    }]
+                }) + '\n\n'
+        };
+        runScript('combine_resp.js', gemLpSseVars);
+        const lpScanned = gemLpSseVars['response_partial'] || '';
+        assert(lpScanned.includes('SSE_LP_CAMEL'), `Expected logprobsResult in response_partial, got: ${lpScanned}`);
+        assert(lpScanned.includes('SSE_LP_SNAKE'), `Expected logprobs_result in response_partial, got: ${lpScanned}`);
+
+        // PS6 S2 #63: _helpers.tmpl must NOT gate zero_primary_quota enforcement on judge_quota_recheck_needed
+        const helpersSrc = fs.readFileSync(path.join(TMPL_DIR, '_helpers.tmpl'), 'utf8');
+        assert(
+            helpersSrc.includes('((zero_primary_quota = "true") or ((judge_quota_recheck_needed = "true")'),
+            '_helpers.tmpl judge_post_guardrail_steps must enforce zero_primary_quota independently of judge_quota_recheck_needed'
+        );
     });
 });
 

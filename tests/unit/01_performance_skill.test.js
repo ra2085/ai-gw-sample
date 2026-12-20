@@ -1,5 +1,5 @@
 /*
- * Copyright 2027 Google LLC
+ * Copyright 2026 Google LLC
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -297,6 +297,7 @@ suite('apigee-performance-engineering Skill Validation Suite', () => {
             'auth_token_type': 'idp_jwt',
             'jwt.VJ-VerifyIdpJwt.valid': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.email': 'user@corp.com',
+            'jwt.VJ-VerifyIdpJwt.claim.email_verified': 'true',
             'jwt.VJ-VerifyIdpJwt.claim.role': 'developer',
             'jwt.VJ-VerifyIdpJwt.claim.audience': 'api://ai-gateway',
             'propertyset.config.auth_idp_jwt_audience': 'api://ai-gateway',
@@ -340,9 +341,11 @@ suite('apigee-performance-engineering Skill Validation Suite', () => {
                     !/\b(request|response|message|error)\.content\b/.test(cond),
                     `${path.basename(file)} references *.content inside <Condition>, forcing double heap allocation via Bytes.toString(): ${cond}`
                 );
+                const allowedSseMimeGuard = '((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\\s*text/event-stream(\\s*;.*)?$")))';
+                const strippedCond = cond.split(allowedSseMimeGuard).join('');
                 assert(
-                    !cond.includes('~~'),
-                    `${path.basename(file)} uses slow Tier-4 JavaRegex (~~) inside <Condition>: ${cond}`
+                    !strippedCond.includes('~~'),
+                    `${path.basename(file)} uses slow Tier-4 JavaRegex (~~) outside the short-circuited Tier-1/2-guarded SSE Content-Type check: ${cond}`
                 );
                 assert(
                     !cond.includes('Matches "*judge*"'),
@@ -423,19 +426,28 @@ suite('apigee-performance-engineering Skill Validation Suite', () => {
         assertEqual(embAliasVars['is_embeddings'], 'true');
         assertEqual(embAliasVars['stream'], false);
 
-        // Verify every RQ-ReleaseConcurrencySlot step across proxies & targets enforces single-release via timeTaken = null,
-        // and apiproxy.yaml PostFlow releases slots on non-SSE stream=true responses (e.g. JSON :streamGenerateContent)
+        // Verify every RQ-ReleaseConcurrencySlot step across proxies & targets enforces failed != true,
+        // used.count != null, and single-release timeTaken = null, never appears in EventFlow,
+        // and PostFlow always guards SSE streams against premature Chunk-0 slot release.
         const proxyDir = path.join(BUNDLE_DIR, 'proxies');
         for (const dir of [proxyDir, targetDir]) {
             for (const f of fs.readdirSync(dir).filter(x => x.endsWith('.xml'))) {
                 const xml = fs.readFileSync(path.join(dir, f), 'utf8');
+                const efMatch = xml.match(/<EventFlow[\s\S]*?<\/EventFlow>/);
+                if (efMatch) {
+                    assert(
+                        !efMatch[0].includes('<Name>RQ-ReleaseConcurrencySlot</Name>'),
+                        `${f} EventFlow must not contain unsupported ResetQuota step RQ-ReleaseConcurrencySlot`
+                    );
+                }
                 const stepBlocks = xml.match(/<Step>[\s\S]*?<\/Step>/g) || [];
                 for (const block of stepBlocks) {
                     if (block.includes('<Name>RQ-ReleaseConcurrencySlot</Name>')) {
                         assert(
+                            block.includes('ratelimit.Q-ConcurrencyLimit.failed != true') &&
                             block.includes('ratelimit.Q-ConcurrencyLimit.used.count != null') &&
                             block.includes('apigee.metrics.policy.RQ-ReleaseConcurrencySlot.timeTaken = null'),
-                            `${f} RQ-ReleaseConcurrencySlot step missing used.count or single-release timeTaken guard: ${block}`
+                            `${f} RQ-ReleaseConcurrencySlot step missing failed != true, used.count, or single-release timeTaken guard: ${block}`
                         );
                     }
                 }
@@ -443,8 +455,12 @@ suite('apigee-performance-engineering Skill Validation Suite', () => {
         }
         const apiproxyYaml = fs.readFileSync(path.join(TMPL_DIR, 'apiproxy.yaml'), 'utf8');
         assert(
-            apiproxyYaml.includes('!(response.header.Content-Type =| "text/event-stream")'),
-            'apiproxy.yaml PostFlow must release concurrency slot when response Content-Type is not text/event-stream'
+            apiproxyYaml.includes('!((response.header.Content-Type.values.count = 1) and ((response.header.Content-Type := "text/event-stream") or (response.header.Content-Type =| "text/event-stream;") or (response.header.Content-Type ~~ "(?i)^\\s*text/event-stream(\\s*;.*)?$")))'),
+            'apiproxy.yaml PostFlow must release concurrency slot using single-header fast-path + case-insensitive text/event-stream MIME check'
+        );
+        assert(
+            !apiproxyYaml.includes('if and $secondaryQuotaEnabled $modelArmorEnabled'),
+            'apiproxy.yaml PostFlow must never drop SSE exclusion for Chunk-0 release when secondary_window and model_armor are both enabled'
         );
     });
 

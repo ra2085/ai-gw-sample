@@ -1,4 +1,4 @@
-# Copyright 2027 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -18,7 +18,7 @@ info:
   description: Claude Messages API format endpoint for AI Gateway.
   version: 1.0.0
 servers:
-  - url: https://workshop.iloveapi.management
+  - url: https://ai-gateway.example.com
 security:
   - ApiKeyAuth: []
   - AnthropicApiKeyAuth: []
@@ -39,16 +39,6 @@ paths:
           required: false
           schema:
             type: boolean
-        - name: key
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: apikey
-          in: query
-          required: false
-          schema:
-            type: string
       requestBody:
         required: true
         content:

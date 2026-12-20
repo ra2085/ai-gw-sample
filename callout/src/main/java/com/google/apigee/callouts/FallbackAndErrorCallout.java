@@ -1,5 +1,5 @@
 /*
- * Copyright 2027 Google LLC
+ * Copyright 2026 Google LLC
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -199,6 +199,9 @@ public final class FallbackAndErrorCallout extends BaseCallout {
         vars.set("error.content", errJson);
       } else if ("apply_fallback_response".equals(action)) {
         vars.set("fallback_succeeded", "false");
+        vars.remove("fault_fallback_recovery");
+        vars.remove("fault_recovered_body");
+        vars.remove("fallback_response_content_type");
       } else if ("format_rate_limit_error".equals(action)) {
         applyRateLimitFallbackError(vars);
       } else {
@@ -225,7 +228,20 @@ public final class FallbackAndErrorCallout extends BaseCallout {
         }
         vars.set("error.content", errJson);
       } else if ("apply_fallback_response".equals(action)) {
+        boolean inFaultFlow = vars.getNonEmpty("fault.name") != null;
         vars.set("fallback_succeeded", "false");
+        vars.remove("fault_fallback_recovery");
+        vars.remove("fault_recovered_body");
+        vars.remove("fallback_response_content_type");
+        if (!inFaultFlow && e instanceof IllegalStateException) {
+          vars.set("stream", Boolean.FALSE);
+          vars.set("callout_aborted", "true");
+          vars.set("auth_error_status", "403");
+          vars.set(
+              "auth_error_payload",
+              "{\"error\":{\"type\":\"policy_violation_error\",\"message\":\"Fallback model response exceeds safety inspection limit.\",\"code\":403}}");
+          return ExecutionResult.ABORT;
+        }
       } else if ("format_rate_limit_error".equals(action)) {
         applyRateLimitFallbackError(vars);
       } else {
@@ -375,12 +391,15 @@ public final class FallbackAndErrorCallout extends BaseCallout {
         candPrefix,
         GlobMatcher.isOpenAiModelName(fallbackModel) ? "openai" : defaultPublisher);
 
-    String clientFallbackUrl = vars.getNonEmpty("verifyapikey.VA-ApiKey." + fallbackModel + "_url");
+    String clientFallbackUrlKey = GlobMatcher.safeClientAppVarKey(fallbackModel + "_url");
+    String clientFallbackUrl =
+        clientFallbackUrlKey != null ? vars.getNonEmpty(clientFallbackUrlKey) : null;
     boolean urlFromClientApp = clientFallbackUrl != null;
-    String customUrl =
-        clientFallbackUrl != null
-            ? clientFallbackUrl
-            : vars.getNonEmpty("propertyset.model_locations." + fallbackModel + ".url");
+    String catalogCustomUrl =
+        urlFromClientApp ? null : vars.getNonEmpty("propertyset.model_locations." + fallbackModel + ".url");
+    String customUrl = clientFallbackUrl != null ? clientFallbackUrl : catalogCustomUrl;
+    boolean isNonOpenAiCatalogCustomUrl =
+        catalogCustomUrl != null && !GlobMatcher.isOfficialOpenAiUrl(catalogCustomUrl);
 
     if ("openai".equals(publisher) && customUrl == null) {
       String clientOpenAiBaseUrl = vars.getNonEmpty("verifyapikey.VA-ApiKey.openai_base_url");
@@ -396,14 +415,14 @@ public final class FallbackAndErrorCallout extends BaseCallout {
       customUrl = openAiBaseUrl + (isEmbeddings ? "/embeddings" : "/chat/completions");
     }
 
-    boolean isValidatedGoogleVertexUrl = true;
+    boolean isValidatedGoogleVertexUrl = !urlFromClientApp;
     if (customUrl != null) {
       if (!GlobMatcher.isSafeUpstreamHttpsUrl(
           customUrl, vars.getNonEmpty("propertyset.config.allowed_upstream_hosts"))) {
         vars.set("fallback_ready", "false");
         return;
       }
-      if (GlobMatcher.isGoogleCloudUrl(customUrl)) {
+      if (!urlFromClientApp && GlobMatcher.isGoogleCloudUrl(customUrl)) {
         isValidatedGoogleVertexUrl =
             RequestRouterAndTranscoderCallout.isAllowedCallerVertexUrl(
                 customUrl, gatewayProj, projectId, vars);
@@ -446,7 +465,8 @@ public final class FallbackAndErrorCallout extends BaseCallout {
     }
     String endpointHost = GlobMatcher.resolveAiPlatformHost(endpointLocation);
 
-    String clientAuthType = vars.getNonEmpty("verifyapikey.VA-ApiKey." + fallbackModel + "_auth_type");
+    String clientAuthTypeKey = GlobMatcher.safeClientAppVarKey(fallbackModel + "_auth_type");
+    String clientAuthType = clientAuthTypeKey != null ? vars.getNonEmpty(clientAuthTypeKey) : null;
     if (clientAuthType != null && "google_iam".equalsIgnoreCase(clientAuthType.trim())) {
       clientAuthType = null;
     }
@@ -455,7 +475,8 @@ public final class FallbackAndErrorCallout extends BaseCallout {
             ? clientAuthType
             : vars.getNonEmpty("propertyset.model_locations." + fallbackModel + ".auth_type");
     String normAuthType = authType != null ? authType.toLowerCase(Locale.ROOT) : "";
-    boolean useGoogleIam = isValidatedGoogleVertexUrl
+    boolean useGoogleIam = !urlFromClientApp
+        && isValidatedGoogleVertexUrl
         && ((!"openai".equals(publisher)
                 && !"bearer".equals(normAuthType)
                 && !"header".equals(normAuthType)
@@ -508,6 +529,223 @@ public final class FallbackAndErrorCallout extends BaseCallout {
           + "/endpoints/openapi/" + (isEmbeddings ? "embeddings" : "chat/completions");
     }
 
+    if (useGoogleIam
+        && customUrl != null
+        && !RequestRouterAndTranscoderCallout.isAllowedCallerVertexUrl(
+            targetUrl, gatewayProj, projectId, vars)) {
+      vars.set("fallback_ready", "false");
+      return;
+    }
+
+    // Re-resolve quota bucket/limits and Model Armor templates for fallbackModel so fallback
+    // recovery enforces per-model buckets, restores shared/global defaults after primary overrides,
+    // and rejects non-canonical zero limits (e.g., "0.0", "00").
+    String fbPersona = vars.getNonEmpty("identity_persona");
+    if (fbPersona == null) {
+      fbPersona =
+          RequestRouterAndTranscoderCallout.resolveAnchoredIdentityPersona(
+              vars, vars.getNonEmpty("apiproduct.name"));
+    }
+    String safeFbPersona = GlobMatcher.isSafeSegment(fbPersona) ? fbPersona : "default";
+    String fbPersonaPrefix = "propertyset.config.persona." + safeFbPersona + ".";
+    boolean quotaExceptionActive = "true".equals(vars.getString("quota_exception_active"));
+    String prevQuotaBucket = vars.getOrDefault("quota_model_bucket", "");
+    String prevQuotaLimit = vars.getOrDefault("primary_quota_limit", "");
+    boolean fallbackQuotaRecheckNeeded = false;
+    if (!quotaExceptionActive) {
+      String fbModelQuotaUsd =
+          GlobMatcher.isSafeQuotaId(fallbackModel)
+              ? vars.getNonEmpty(fbPersonaPrefix + "model_quota_usd." + fallbackModel)
+              : null;
+      String fbModelQuotaTok =
+          GlobMatcher.isSafeQuotaId(fallbackModel)
+              ? vars.getNonEmpty(fbPersonaPrefix + "model_quota." + fallbackModel)
+              : null;
+      if (fbModelQuotaUsd != null || fbModelQuotaTok != null) {
+        String fbLimit =
+            fbModelQuotaUsd != null ? GlobMatcher.usdToMicroStr(fbModelQuotaUsd) : fbModelQuotaTok.trim();
+        String fbMode = fbModelQuotaUsd != null ? "usd" : "tokens";
+        if (GlobMatcher.isStrictZeroLimit(fbLimit)) {
+          vars.set("zero_primary_quota", "true");
+          vars.set("fallback_ready", "false");
+          return;
+        }
+        if (!fbLimit.isEmpty()) {
+          vars.set("quota_model_bucket", fallbackModel);
+          vars.set("primary_quota_limit", fbLimit);
+          vars.set("primary_quota_mode", fbMode);
+          vars.set("verifyapikey.VA-ApiKey.apiproduct.developer.quota.limit", fbLimit);
+          vars.set("verifyapikey.VA-ApiKey.apiproduct.developer.llmQuota.limit", fbLimit);
+          vars.set("verifyapikey.VA-ApiKey.apiproduct.primary_quota_limit", fbLimit);
+          vars.set("zero_primary_quota", "false");
+          if (!fallbackModel.equals(prevQuotaBucket) || !fbLimit.equals(prevQuotaLimit)) {
+            fallbackQuotaRecheckNeeded = true;
+          }
+        }
+      } else {
+        String personaDefaultUsd = vars.getNonEmpty(fbPersonaPrefix + "quota_limit_usd");
+        String personaDefaultTok = vars.getNonEmpty(fbPersonaPrefix + "quota_limit");
+        String personaDefaultLim =
+            personaDefaultTok != null
+                ? personaDefaultTok.trim()
+                : (personaDefaultUsd != null ? GlobMatcher.usdToMicroStr(personaDefaultUsd) : null);
+        String prodQuotaUsd =
+            vars.firstNonEmptyKey(
+                "verifyapikey.VA-ApiKey.apiproduct.quota_limit_usd", "apiproduct.quota_limit_usd");
+        String resolvedBucket;
+        String resolvedLimit;
+        String resolvedMode;
+        if (personaDefaultLim != null && !personaDefaultLim.isEmpty()) {
+          resolvedBucket = "shared_wallet";
+          resolvedLimit = personaDefaultLim;
+          String rawMode =
+              vars.firstNonEmptyKeyOrDefault(
+                  personaDefaultUsd != null ? "usd" : "tokens",
+                  fbPersonaPrefix + "quota_mode",
+                  "verifyapikey.VA-ApiKey.apiproduct.quota_mode",
+                  "apiproduct.quota_mode");
+          resolvedMode = "usd".equalsIgnoreCase(rawMode.trim()) ? "usd" : "tokens";
+        } else if (prodQuotaUsd != null) {
+          resolvedBucket = "shared_wallet";
+          resolvedLimit = GlobMatcher.usdToMicroStr(prodQuotaUsd);
+          resolvedMode = "usd";
+        } else {
+          resolvedBucket = fallbackModel;
+          String savedBaseProdLim = vars.getNonEmpty("base_product_quota_limit");
+          if ("__NONE__".equals(savedBaseProdLim)) {
+            resolvedLimit = vars.getNonEmpty("propertyset.config.default_quota");
+          } else if (savedBaseProdLim != null) {
+            resolvedLimit = savedBaseProdLim;
+          } else {
+            resolvedLimit =
+                vars.firstNonEmptyKey(
+                    "apiproduct.developer.llmQuota.limit",
+                    "apiproduct.developer.quota.limit",
+                    "verifyapikey.VA-ApiKey.apiproduct.developer.llmQuota.limit",
+                    "verifyapikey.VA-ApiKey.apiproduct.developer.quota.limit",
+                    "propertyset.config.default_quota");
+          }
+          String rawMode =
+              vars.firstNonEmptyKeyOrDefault(
+                  "tokens",
+                  fbPersonaPrefix + "quota_mode",
+                  "verifyapikey.VA-ApiKey.apiproduct.quota_mode",
+                  "apiproduct.quota_mode");
+          resolvedMode = "usd".equalsIgnoreCase(rawMode.trim()) ? "usd" : "tokens";
+        }
+        if (resolvedLimit != null && GlobMatcher.isStrictZeroLimit(resolvedLimit)) {
+          vars.set("zero_primary_quota", "true");
+          vars.set("fallback_ready", "false");
+          return;
+        }
+        boolean bucketChanged = !prevQuotaBucket.isEmpty() && !resolvedBucket.equals(prevQuotaBucket);
+        boolean limitChanged =
+            resolvedLimit != null
+                && !resolvedLimit.isEmpty()
+                && !prevQuotaLimit.isEmpty()
+                && !resolvedLimit.equals(prevQuotaLimit);
+        vars.set("quota_model_bucket", resolvedBucket);
+        if (resolvedLimit != null && !resolvedLimit.isEmpty()) {
+          vars.set("primary_quota_limit", resolvedLimit);
+          vars.set("primary_quota_mode", resolvedMode);
+          vars.set("verifyapikey.VA-ApiKey.apiproduct.developer.quota.limit", resolvedLimit);
+          vars.set("verifyapikey.VA-ApiKey.apiproduct.developer.llmQuota.limit", resolvedLimit);
+          vars.set("verifyapikey.VA-ApiKey.apiproduct.primary_quota_limit", resolvedLimit);
+          vars.set("zero_primary_quota", "false");
+        } else if ("__NONE__".equals(vars.getNonEmpty("base_product_quota_limit"))) {
+          vars.set("primary_quota_mode", resolvedMode);
+          vars.remove("verifyapikey.VA-ApiKey.apiproduct.developer.quota.limit");
+          vars.remove("verifyapikey.VA-ApiKey.apiproduct.developer.llmQuota.limit");
+          vars.remove("verifyapikey.VA-ApiKey.apiproduct.primary_quota_limit");
+          vars.remove("primary_quota_limit");
+          vars.set("zero_primary_quota", "false");
+          fallbackQuotaRecheckNeeded = true;
+        }
+        if (bucketChanged || limitChanged) {
+          fallbackQuotaRecheckNeeded = true;
+        }
+      }
+    }
+    vars.set("fallback_quota_recheck_needed", fallbackQuotaRecheckNeeded ? "true" : "false");
+
+    boolean fallbackArmorRecheckNeeded = false;
+    String reqArmorSrc = vars.getOrDefault("model_armor_request_source", "global_default");
+    String respArmorSrc = vars.getOrDefault("model_armor_response_source", "global_default");
+    boolean canReResolveReq = "global_default".equals(reqArmorSrc) || "model_config".equals(reqArmorSrc);
+    boolean canReResolveResp = "global_default".equals(respArmorSrc) || "model_config".equals(respArmorSrc);
+    String fbModelReqTpl =
+        canReResolveReq
+            ? vars.firstNonEmptyKey(
+                "propertyset.model_locations." + fallbackModel + ".model_armor_request_template",
+                "propertyset.model_locations." + fallbackModel + ".model_armor_template")
+            : null;
+    String fbModelRespTpl =
+        canReResolveResp
+            ? vars.firstNonEmptyKey(
+                "propertyset.model_locations." + fallbackModel + ".model_armor_response_template",
+                "propertyset.model_locations." + fallbackModel + ".model_armor_template")
+            : null;
+    String targetReqTpl = fbModelReqTpl;
+    String targetReqSrc = fbModelReqTpl != null ? "model_config" : "global_default";
+    if (canReResolveReq && targetReqTpl == null && "model_config".equals(reqArmorSrc)) {
+      targetReqTpl =
+          vars.firstNonEmptyKeyOrDefault(
+              "none",
+              "propertyset.config.model_armor_request_template",
+              "propertyset.config.model_armor_template");
+    }
+    String targetRespTpl = fbModelRespTpl;
+    String targetRespSrc = fbModelRespTpl != null ? "model_config" : "global_default";
+    if (canReResolveResp && targetRespTpl == null && "model_config".equals(respArmorSrc)) {
+      targetRespTpl =
+          vars.firstNonEmptyKeyOrDefault(
+              "none",
+              "propertyset.config.model_armor_response_template",
+              "propertyset.config.model_armor_template");
+    }
+    if (targetReqTpl != null || targetRespTpl != null) {
+      boolean globalArmorEnabled =
+          !"false".equalsIgnoreCase(vars.getString("propertyset.config.model_armor_enabled"));
+      String defaultArmorProj =
+          firstNonEmpty(
+              vars.getNonEmpty("propertyset.config.model_armor_project_id"), gatewayProj);
+      String defaultArmorLoc =
+          vars.getOrDefault("propertyset.config.model_armor_location", "us-central1");
+      if (targetReqTpl != null) {
+        GlobMatcher.ArmorTemplateSpec fbReqSpec =
+            GlobMatcher.parseArmorTemplateSpec(targetReqTpl, defaultArmorProj, defaultArmorLoc);
+        if (fbReqSpec.valid) {
+          boolean fbReqEnabled = globalArmorEnabled && fbReqSpec.enabled;
+          String fbReqKey =
+              fbReqEnabled
+                  ? (fbReqSpec.projectId + "/" + fbReqSpec.location + "/" + fbReqSpec.template)
+                  : "none";
+          String prevReqKey = vars.getOrDefault("model_armor_pass1_req_key", "none");
+          vars.set("model_armor_request_enabled", fbReqEnabled ? "true" : "false");
+          vars.set("model_armor_request_project_id", fbReqSpec.projectId);
+          vars.set("model_armor_request_location", fbReqSpec.location);
+          vars.set("model_armor_request_template", fbReqSpec.template);
+          vars.set("model_armor_request_source", targetReqSrc);
+          if (fbReqEnabled && !fbReqKey.equals(prevReqKey)) {
+            fallbackArmorRecheckNeeded = true;
+          }
+        }
+      }
+      if (targetRespTpl != null) {
+        GlobMatcher.ArmorTemplateSpec fbRespSpec =
+            GlobMatcher.parseArmorTemplateSpec(targetRespTpl, defaultArmorProj, defaultArmorLoc);
+        if (fbRespSpec.valid) {
+          boolean fbRespEnabled = globalArmorEnabled && fbRespSpec.enabled;
+          vars.set("model_armor_response_enabled", fbRespEnabled ? "true" : "false");
+          vars.set("model_armor_response_project_id", fbRespSpec.projectId);
+          vars.set("model_armor_response_location", fbRespSpec.location);
+          vars.set("model_armor_response_template", fbRespSpec.template);
+          vars.set("model_armor_response_source", targetRespSrc);
+        }
+      }
+    }
+    vars.set("fallback_armor_recheck_needed", fallbackArmorRecheckNeeded ? "true" : "false");
+
     String hostAndPath = targetUrl.replaceFirst("^(?i)https?://", "");
     int firstSlashIdx = hostAndPath.indexOf('/');
     String targetHost = (firstSlashIdx != -1) ? hostAndPath.substring(0, firstSlashIdx) : hostAndPath;
@@ -515,43 +753,82 @@ public final class FallbackAndErrorCallout extends BaseCallout {
     vars.set("fallback_target_host", targetHost);
     vars.set("fallback_target_path", targetPath);
     vars.set("fallback_target_host_and_path", hostAndPath);
+    if (useGoogleIam) {
+      String[] vertexSegs = GlobMatcher.parseVertexInferencePathSegments("/" + targetPath);
+      if (vertexSegs != null) {
+        vars.set("fallback_target_version", vertexSegs[0]);
+        vars.set("fallback_target_project", vertexSegs[1]);
+        vars.set("fallback_target_location", vertexSegs[2]);
+        vars.set("fallback_target_resource_path", vertexSegs[3]);
+      } else if (customUrl != null) {
+        vars.set("fallback_ready", "false");
+        return;
+      } else {
+        vars.set("fallback_target_version", "v1");
+        vars.set("fallback_target_project", projectId);
+        vars.set("fallback_target_location", modelLocation);
+        int locMarkerIdx = targetPath.indexOf("/locations/");
+        String fallbackRes = targetPath;
+        if (locMarkerIdx != -1) {
+          int afterLoc = targetPath.indexOf('/', locMarkerIdx + "/locations/".length());
+          if (afterLoc != -1) {
+            fallbackRes = targetPath.substring(afterLoc + 1);
+          }
+        }
+        vars.set("fallback_target_resource_path", fallbackRes);
+      }
+    }
 
     Map<String, String> outboundHeaders = !useGoogleIam ? new LinkedHashMap<>(6) : null;
     if (!useGoogleIam) {
+      boolean suppressSharedOpenAiCreds =
+          isNonOpenAiCatalogCustomUrl && "openai".equals(publisher);
       String authHeader =
           vars.firstNonEmptyKey(
-              "verifyapikey.VA-ApiKey." + fallbackModel + "_auth_header",
+              GlobMatcher.safeClientAppVarKey(fallbackModel + "_auth_header"),
               "verifyapikey.VA-ApiKey.upstream_auth_header",
               "propertyset.model_locations." + fallbackModel + ".auth_header");
 
       String clientKeyRef =
           vars.firstNonEmptyKey(
-              "verifyapikey.VA-ApiKey." + fallbackModel + "_api_key_ref",
-              "verifyapikey.VA-ApiKey." + publisher + "_api_key_ref",
-              "openai".equals(publisher) ? "verifyapikey.VA-ApiKey.openai_api_key_ref" : null,
+              GlobMatcher.safeClientAppVarKey(fallbackModel + "_api_key_ref"),
+              !suppressSharedOpenAiCreds
+                  ? GlobMatcher.safeClientAppVarKey(publisher + "_api_key_ref")
+                  : null,
+              ("openai".equals(publisher) && !suppressSharedOpenAiCreds)
+                  ? "verifyapikey.VA-ApiKey.openai_api_key_ref"
+                  : null,
               "verifyapikey.VA-ApiKey.upstream_api_key_ref");
       String tokenVal =
           vars.firstNonEmptyKey(
-              GlobMatcher.isSafeTokenRef(clientKeyRef) ? clientKeyRef.trim() : null,
-              "verifyapikey.VA-ApiKey." + fallbackModel + "_api_key",
-              "verifyapikey.VA-ApiKey." + publisher + "_api_key",
-              "openai".equals(publisher) ? "verifyapikey.VA-ApiKey.openai_api_key" : null,
+              GlobMatcher.isSafeClientAppTokenRef(clientKeyRef) ? clientKeyRef.trim() : null,
+              GlobMatcher.safeClientAppVarKey(fallbackModel + "_api_key"),
+              !suppressSharedOpenAiCreds
+                  ? GlobMatcher.safeClientAppVarKey(publisher + "_api_key")
+                  : null,
+              ("openai".equals(publisher) && !suppressSharedOpenAiCreds)
+                  ? "verifyapikey.VA-ApiKey.openai_api_key"
+                  : null,
               "verifyapikey.VA-ApiKey.upstream_api_key");
 
       if (!urlFromClientApp && tokenVal == null) {
         String productKeyRef =
             vars.firstNonEmptyKey(
                 "apiproduct." + fallbackModel + "_api_key_ref",
-                "apiproduct." + publisher + "_api_key_ref",
-                "openai".equals(publisher) ? "apiproduct.openai_api_key_ref" : null,
-                "apiproduct.upstream_api_key_ref");
+                !suppressSharedOpenAiCreds ? ("apiproduct." + publisher + "_api_key_ref") : null,
+                ("openai".equals(publisher) && !suppressSharedOpenAiCreds)
+                    ? "apiproduct.openai_api_key_ref"
+                    : null,
+                !suppressSharedOpenAiCreds ? "apiproduct.upstream_api_key_ref" : null);
         tokenVal =
             vars.firstNonEmptyKey(
                 GlobMatcher.isSafeTokenRef(productKeyRef) ? productKeyRef.trim() : null,
                 "apiproduct." + fallbackModel + "_api_key",
-                "apiproduct." + publisher + "_api_key",
-                "openai".equals(publisher) ? "apiproduct.openai_api_key" : null,
-                "apiproduct.upstream_api_key");
+                !suppressSharedOpenAiCreds ? ("apiproduct." + publisher + "_api_key") : null,
+                ("openai".equals(publisher) && !suppressSharedOpenAiCreds)
+                    ? "apiproduct.openai_api_key"
+                    : null,
+                !suppressSharedOpenAiCreds ? "apiproduct.upstream_api_key" : null);
       }
       if (!urlFromClientApp && tokenVal == null) {
         String authTokenRef = vars.getNonEmpty("propertyset.model_locations." + fallbackModel + ".auth_token_ref");
@@ -559,8 +836,10 @@ public final class FallbackAndErrorCallout extends BaseCallout {
             vars.firstNonEmptyKey(
                 GlobMatcher.isSafeTokenRef(authTokenRef) ? authTokenRef.trim() : null,
                 "propertyset.model_locations." + fallbackModel + ".auth_token",
-                "propertyset.config." + publisher + "_api_key",
-                "openai".equals(publisher) ? "propertyset.config.openai_api_key" : null);
+                !suppressSharedOpenAiCreds ? ("propertyset.config." + publisher + "_api_key") : null,
+                ("openai".equals(publisher) && !suppressSharedOpenAiCreds)
+                    ? "propertyset.config.openai_api_key"
+                    : null);
       }
 
       if (tokenVal != null && !"none".equals(normAuthType) && !"google_iam".equals(normAuthType)) {
@@ -597,12 +876,15 @@ public final class FallbackAndErrorCallout extends BaseCallout {
         }
       }
 
+      boolean allowSharedOpenAiHeaders =
+          "openai".equals(publisher) && !isNonOpenAiCatalogCustomUrl;
+      boolean allowPlatformOpenAiHeaders = allowSharedOpenAiHeaders && !urlFromClientApp;
       String openaiOrgId =
           vars.firstNonEmptyKey(
-              "verifyapikey.VA-ApiKey.openai_org_id",
-              "apiproduct.openai_org_id",
+              allowSharedOpenAiHeaders ? "verifyapikey.VA-ApiKey.openai_org_id" : null,
+              allowPlatformOpenAiHeaders ? "apiproduct.openai_org_id" : null,
               "propertyset.model_locations." + fallbackModel + ".openai_org_id",
-              "propertyset.config.openai_org_id");
+              allowPlatformOpenAiHeaders ? "propertyset.config.openai_org_id" : null);
       if (openaiOrgId != null) {
         String cleanOrg = GlobMatcher.stripControlChars(openaiOrgId);
         if (!cleanOrg.isEmpty()) {
@@ -613,10 +895,10 @@ public final class FallbackAndErrorCallout extends BaseCallout {
 
       String openaiProjectId =
           vars.firstNonEmptyKey(
-              "verifyapikey.VA-ApiKey.openai_project_id",
-              "apiproduct.openai_project_id",
+              allowSharedOpenAiHeaders ? "verifyapikey.VA-ApiKey.openai_project_id" : null,
+              allowPlatformOpenAiHeaders ? "apiproduct.openai_project_id" : null,
               "propertyset.model_locations." + fallbackModel + ".openai_project_id",
-              "propertyset.config.openai_project_id");
+              allowPlatformOpenAiHeaders ? "propertyset.config.openai_project_id" : null);
       if (openaiProjectId != null) {
         String cleanProj = GlobMatcher.stripControlChars(openaiProjectId);
         if (!cleanProj.isEmpty()) {
@@ -673,6 +955,13 @@ public final class FallbackAndErrorCallout extends BaseCallout {
               : rawOaiModel;
       if (isEmbeddings) {
         fallbackPayload = rawBody;
+        if (useGoogleIam) {
+          RequestRouterAndTranscoderCallout.validateAndRejectVertexOpenAiExtensions(fallbackPayload);
+          if (fallbackPayload.get("tools") != null) {
+            RequestRouterAndTranscoderCallout.validateVertexToolsForIam(
+                fallbackPayload.get("tools"), vars, fallbackModel, projectId, null);
+          }
+        }
       } else {
         fallbackPayload =
             RequestRouterAndTranscoderCallout.transcodeRequestToOpenAiAst(rawBody, requestFormat);
@@ -683,9 +972,14 @@ public final class FallbackAndErrorCallout extends BaseCallout {
         fallbackPayload.remove("stream_options");
         RequestRouterAndTranscoderCallout.stripThoughtSignatureFromOpenAiToolCalls(fallbackPayload);
         if (useGoogleIam) {
-          RequestRouterAndTranscoderCallout.validateOpenAiMessagesMediaForVertexIam(
-              fallbackPayload, vars);
+          RequestRouterAndTranscoderCallout.validateAndRejectVertexOpenAiExtensions(fallbackPayload);
+          if (fallbackPayload.get("tools") != null) {
+            RequestRouterAndTranscoderCallout.validateVertexToolsForIam(
+                fallbackPayload.get("tools"), vars, fallbackModel, projectId, null);
+          }
         }
+        RequestRouterAndTranscoderCallout.validateOpenAiMessagesMediaForVertexIam(
+            fallbackPayload, vars);
       }
       fallbackPayload.put("model", oaiModelName);
       if (!isEmbeddings
@@ -831,6 +1125,7 @@ public final class FallbackAndErrorCallout extends BaseCallout {
       }
     }
     fbMsg.setHeader("Content-Type", "application/json");
+    fbMsg.setHeader("Accept-Encoding", "identity");
     for (Map.Entry<String, String> entry : headers.entrySet()) {
       String hKey = entry.getKey();
       String hVal = entry.getValue();
@@ -844,8 +1139,14 @@ public final class FallbackAndErrorCallout extends BaseCallout {
   }
 
   private void executeApplyFallbackResponse(VarCache vars) {
-    long fbStatus = GlobMatcher.asLong(vars.get("fallbackResponse.status.code"), 0L);
-    String fbContent = vars.getNonEmpty("fallbackResponse.content");
+    long fbStatus =
+        GlobMatcher.asLong(
+            vars.firstNonEmptyKey("sc_fallback_response_status", "fallbackResponse.status.code"),
+            0L);
+    String fbContent =
+        vars.firstNonEmptyKey("sc_fallback_response_content", "fallbackResponse.content");
+    vars.remove("sc_fallback_response_content");
+    vars.remove("sc_fallback_response_status");
 
     if (!(fbStatus >= 200L && fbStatus < 300L && fbContent != null)) {
       vars.set("fallback_succeeded", "false");
@@ -853,13 +1154,17 @@ public final class FallbackAndErrorCallout extends BaseCallout {
     }
 
     String fbModel =
-        vars.firstNonEmptyKeyOrDefault("gemini-4-hydrogen", "fallback_model", "model");
+        ResponseTranscoderAndCostCallout.sanitizeUpstreamModelName(
+            vars.firstNonEmptyKeyOrDefault("gemini-4-hydrogen", "fallback_model", "model"),
+            "gemini-4-hydrogen");
     String fbFormat = vars.getOrDefault("fallback_format", "gemini").toLowerCase(Locale.ROOT);
     String fbPublisher = vars.getOrDefault("fallback_publisher", "google");
     String reqFormat = vars.getOrDefault("request_format", "claude").toLowerCase(Locale.ROOT);
     boolean isEmbeddings = "true".equals(vars.getString("is_embeddings"));
 
     Map<String, Object> fbBody = StrictJson.parseObject(fbContent, false);
+    StringBuilder fbMetaScan = new StringBuilder();
+    boolean[] fbMetaTruncated = new boolean[] {false};
 
     String normText = "";
     List<Map<String, Object>> normToolCalls = new ArrayList<>();
@@ -872,6 +1177,7 @@ public final class FallbackAndErrorCallout extends BaseCallout {
     long cacheWrite = 0L;
     long outTokens = 0L;
     long thinkingTokens = 0L;
+    long fbUpstreamGeminiTotal = 0L;
 
     List<Object> candidates = GlobMatcher.asList(fbBody.get("candidates"));
     if ("gemini".equals(fbFormat) || candidates != null) {
@@ -890,7 +1196,10 @@ public final class FallbackAndErrorCallout extends BaseCallout {
           if (Boolean.TRUE.equals(part.get("thought"))
               || "true".equals(String.valueOf(part.get("thought")))) {
             if (includeClaudeThinking) {
-              String sig = GlobMatcher.asString(part.get("thoughtSignature"));
+              String rawSig = GlobMatcher.asString(part.get("thoughtSignature"));
+              String sig =
+                  ResponseTranscoderAndCostCallout.sanitizeThoughtSignatureForEmission(
+                      rawSig, fbMetaScan, fbMetaTruncated);
               if (part.get("text") != null || (sig != null && !sig.isEmpty())) {
                 Map<String, Object> tb = new LinkedHashMap<>();
                 tb.put("type", "thinking");
@@ -911,10 +1220,17 @@ public final class FallbackAndErrorCallout extends BaseCallout {
           if (part.get("functionCall") instanceof Map) {
             Map<String, Object> fc = GlobMatcher.asMap(part.get("functionCall"));
             Map<String, Object> tc = new LinkedHashMap<>();
-            tc.put("id", fc.get("id") != null ? fc.get("id") : ("call_" + randomId(8)));
+            tc.put(
+                "id",
+                ResponseTranscoderAndCostCallout.sanitizeUpstreamId(
+                    fc.get("id"), null, null, "call_", 8));
             tc.put("name", fc.get("name"));
             tc.put("argsObj", fc.get("args") != null ? fc.get("args") : new LinkedHashMap<>());
-            String fcSig = GlobMatcher.asString(part.get("thoughtSignature"));
+            String fcSig =
+                ResponseTranscoderAndCostCallout.sanitizeThoughtSignatureForEmission(
+                    GlobMatcher.asString(part.get("thoughtSignature")),
+                    fbMetaScan,
+                    fbMetaTruncated);
             if (fcSig != null && !fcSig.isEmpty()) {
               tc.put("thoughtSignature", fcSig);
             }
@@ -933,11 +1249,16 @@ public final class FallbackAndErrorCallout extends BaseCallout {
       }
       Map<String, Object> uMeta = GlobMatcher.asMap(fbBody.get("usageMetadata"));
       if (uMeta != null) {
-        long totalPrompt = GlobMatcher.asLong(uMeta.get("promptTokenCount"), 0L);
-        cacheRead = GlobMatcher.asLong(uMeta.get("cachedContentTokenCount"), 0L);
-        uncachedIn = Math.max(0L, totalPrompt - cacheRead);
-        thinkingTokens = GlobMatcher.asLong(uMeta.get("thoughtsTokenCount"), 0L);
-        outTokens = GlobMatcher.asLong(uMeta.get("candidatesTokenCount"), 0L) + thinkingTokens;
+        long basePrompt = GlobMatcher.asNonNegativeLong(uMeta.get("promptTokenCount"), 0L);
+        long toolUsePrompt = GlobMatcher.asNonNegativeLong(uMeta.get("toolUsePromptTokenCount"), 0L);
+        cacheRead = GlobMatcher.asNonNegativeLong(uMeta.get("cachedContentTokenCount"), 0L);
+        uncachedIn = GlobMatcher.saturatingAdd(Math.max(0L, basePrompt - cacheRead), toolUsePrompt);
+        thinkingTokens = GlobMatcher.asNonNegativeLong(uMeta.get("thoughtsTokenCount"), 0L);
+        outTokens =
+            GlobMatcher.saturatingAdd(
+                GlobMatcher.asNonNegativeLong(uMeta.get("candidatesTokenCount"), 0L),
+                thinkingTokens);
+        fbUpstreamGeminiTotal = GlobMatcher.asNonNegativeLong(uMeta.get("totalTokenCount"), 0L);
       }
     } else if ("anthropic".equals(fbFormat) || "message".equals(fbBody.get("type"))) {
       List<Object> contentBlocks = GlobMatcher.asList(fbBody.get("content"));
@@ -953,12 +1274,19 @@ public final class FallbackAndErrorCallout extends BaseCallout {
             aParts.add(String.valueOf(blk.get("text")));
           } else if ("tool_use".equals(blkType)) {
             Map<String, Object> tc = new LinkedHashMap<>();
-            tc.put("id", blk.get("id") != null ? blk.get("id") : ("toolu_" + randomId(8)));
+            tc.put(
+                "id",
+                ResponseTranscoderAndCostCallout.sanitizeUpstreamId(
+                    blk.get("id"), null, null, "toolu_", 8));
             tc.put("name", blk.get("name"));
             tc.put("argsObj", blk.get("input") != null ? blk.get("input") : new LinkedHashMap<>());
-            String tuSig = firstNonEmpty(
-                GlobMatcher.asString(blk.get("thought_signature")),
-                GlobMatcher.asString(blk.get("thoughtSignature")));
+            String rawTuSig =
+                firstNonEmpty(
+                    GlobMatcher.asString(blk.get("thought_signature")),
+                    GlobMatcher.asString(blk.get("thoughtSignature")));
+            String tuSig =
+                ResponseTranscoderAndCostCallout.sanitizeThoughtSignatureForEmission(
+                    rawTuSig, fbMetaScan, fbMetaTruncated);
             if (tuSig != null && !tuSig.isEmpty()) {
               tc.put("thoughtSignature", tuSig);
             }
@@ -1027,12 +1355,19 @@ public final class FallbackAndErrorCallout extends BaseCallout {
               }
             }
             Map<String, Object> tc = new LinkedHashMap<>();
-            tc.put("id", tCall.get("id") != null ? tCall.get("id") : ("call_" + randomId(8)));
+            tc.put(
+                "id",
+                ResponseTranscoderAndCostCallout.sanitizeUpstreamId(
+                    tCall.get("id"), null, null, "call_", 8));
             tc.put("name", (fn != null && fn.get("name") != null) ? fn.get("name") : "tool");
             tc.put("argsObj", parsedArgs);
-            String tcSig = firstNonEmpty(
-                GlobMatcher.asString(tCall.get("thought_signature")),
-                GlobMatcher.asString(tCall.get("thoughtSignature")));
+            String rawTcSig =
+                firstNonEmpty(
+                    GlobMatcher.asString(tCall.get("thought_signature")),
+                    GlobMatcher.asString(tCall.get("thoughtSignature")));
+            String tcSig =
+                ResponseTranscoderAndCostCallout.sanitizeThoughtSignatureForEmission(
+                    rawTcSig, fbMetaScan, fbMetaTruncated);
             if (tcSig != null && !tcSig.isEmpty()) {
               tc.put("thoughtSignature", tcSig);
             }
@@ -1075,22 +1410,30 @@ public final class FallbackAndErrorCallout extends BaseCallout {
       normText = ResponseTranscoderAndCostCallout.unwrapMarkdownJsonFenceIfRequested(vars, normText);
     }
 
-    long totalPromptTokens = uncachedIn + cacheRead + cacheWrite;
-    long totalTokens = totalPromptTokens + outTokens;
+    long totalPromptTokens =
+        GlobMatcher.saturatingAdd(GlobMatcher.saturatingAdd(uncachedIn, cacheRead), cacheWrite);
+    long totalTokens =
+        Math.max(GlobMatcher.saturatingAdd(totalPromptTokens, outTokens), fbUpstreamGeminiTotal);
 
     Map<String, Object> finalBody = fbBody;
+    boolean isPassThroughEnvelope = false;
     if (isEmbeddings && "openai".equals(reqFormat)) {
-      if (fbBody.get("predictions") instanceof List) {
-        vars.set("vertex_predict_embeddings", "true");
-        finalBody = fbBody;
-      } else {
-        finalBody = fbBody;
-        finalBody.put("model", fbModel);
+      isPassThroughEnvelope = true;
+      long[] embTokensOut = new long[] {0L};
+      finalBody =
+          sanitizeAndNormalizeOpenAiEmbeddingsFallback(
+              fbBody, fbModel, totalPromptTokens, embTokensOut);
+      vars.remove("vertex_predict_embeddings");
+      if (totalPromptTokens <= 0L && embTokensOut[0] > 0L) {
+        uncachedIn = embTokensOut[0];
+        totalPromptTokens = embTokensOut[0];
+        totalTokens = embTokensOut[0];
       }
     } else if ("openai".equals(reqFormat)) {
       if ("openai".equals(fbFormat) && fbBody.get("choices") instanceof List) {
-        finalBody = fbBody;
-        finalBody.put("model", fbModel);
+        isPassThroughEnvelope = true;
+        finalBody =
+            sanitizePassThroughOpenAiFallback(fbBody, fbModel, fbMetaScan, fbMetaTruncated);
       } else {
         Map<String, Object> oaiMsgObj = new LinkedHashMap<>();
         oaiMsgObj.put("role", "assistant");
@@ -1152,8 +1495,9 @@ public final class FallbackAndErrorCallout extends BaseCallout {
       }
     } else if ("gemini".equals(reqFormat)) {
       if ("gemini".equals(fbFormat) && candidates != null) {
-        finalBody = fbBody;
-        finalBody.put("modelVersion", fbModel);
+        isPassThroughEnvelope = true;
+        finalBody =
+            sanitizePassThroughGeminiFallback(fbBody, fbModel, fbMetaScan, fbMetaTruncated);
       } else {
         List<Object> gemParts = new ArrayList<>();
         if (!normText.isEmpty()) {
@@ -1204,8 +1548,9 @@ public final class FallbackAndErrorCallout extends BaseCallout {
       }
     } else {
       if ("anthropic".equals(fbFormat) && "message".equals(fbBody.get("type"))) {
-        finalBody = fbBody;
-        finalBody.put("model", fbModel);
+        isPassThroughEnvelope = true;
+        finalBody =
+            sanitizePassThroughAnthropicFallback(fbBody, fbModel, fbMetaScan, fbMetaTruncated);
       } else {
         List<Object> antBlocks = new ArrayList<>();
         antBlocks.addAll(normThinkingBlocks);
@@ -1295,6 +1640,56 @@ public final class FallbackAndErrorCallout extends BaseCallout {
       serializedBody = StrictJson.stringify(finalBody);
     }
 
+    // Complete all Model Armor scan extraction and 32 KiB fail-closed validation BEFORE mutating
+    // response.*, error.*, fault_fallback_recovery, or fault_recovered_body so failed fallbacks
+    // never leave HTTP 200 or text/event-stream state behind.
+    String extractedFbScan = null;
+    if (!"false".equals(vars.getString("model_armor_response_enabled"))) {
+      StringBuilder fbScan = new StringBuilder();
+      boolean[] fbTruncated = new boolean[] {fbMetaTruncated[0]};
+      if (fbMetaScan.length() > 0) {
+        ResponseTranscoderAndCostCallout.appendScanChunkTracked(
+            fbScan, fbMetaScan.toString(), fbTruncated);
+      }
+      if (isPassThroughEnvelope) {
+        ResponseTranscoderAndCostCallout.extractStructuredScanTextFromMap(
+            finalBody, fbScan, fbTruncated);
+      } else {
+        for (Map<String, Object> tb : normThinkingBlocks) {
+          Object thinkTxt = tb.get("thinking");
+          if (thinkTxt != null) {
+            ResponseTranscoderAndCostCallout.appendScanChunkTracked(
+                fbScan, String.valueOf(thinkTxt), fbTruncated);
+          }
+        }
+        ResponseTranscoderAndCostCallout.appendScanChunkTracked(fbScan, normText, fbTruncated);
+        for (Map<String, Object> ntc : normToolCalls) {
+          String tName = ntc.get("name") != null ? String.valueOf(ntc.get("name")) : "tool";
+          String tArgs =
+              StrictJson.stringify(
+                  ntc.get("argsObj") != null ? ntc.get("argsObj") : new LinkedHashMap<>());
+          ResponseTranscoderAndCostCallout.appendScanChunkTracked(
+              fbScan, tName + ": " + tArgs, fbTruncated);
+        }
+      }
+      if (fbTruncated[0]) {
+        throw new IllegalStateException(
+            "Fallback model response exceeds Model Armor maximum scan limit (32768 chars).");
+      }
+      String trimmedFbScan = fbScan.toString().trim();
+      if (!trimmedFbScan.isEmpty()) {
+        extractedFbScan = trimmedFbScan;
+      } else if (!(isEmbeddings
+              && ResponseTranscoderAndCostCallout.isGenuineEmbeddingResponseMap(finalBody))
+          && serializedBody != null
+          && !serializedBody.trim().isEmpty()) {
+        String rawFbCap = ResponseTranscoderAndCostCallout.capRawResponseForScan(serializedBody);
+        if (!rawFbCap.isEmpty()) {
+          extractedFbScan = rawFbCap;
+        }
+      }
+    }
+
     vars.set("response.status.code", HTTP_STATUS_200);
     vars.set("response.reason.phrase", "OK");
     vars.set("response.header.Content-Type", responseContentType);
@@ -1315,10 +1710,13 @@ public final class FallbackAndErrorCallout extends BaseCallout {
         inFaultFlow
             && !"false".equals(vars.getString("model_armor_response_enabled"))
             && !respArmorTpl.isEmpty()
-            && !"none".equalsIgnoreCase(respArmorTpl);
+            && !"none".equalsIgnoreCase(respArmorTpl)
+            && extractedFbScan != null
+            && !extractedFbScan.isEmpty();
     if (inFaultFlow) {
       vars.set("fault_fallback_recovery", "true");
       if (deferFaultCommitForArmor) {
+        vars.set("fault_armor_pending", "true");
         vars.set("fault_recovered_body", serializedBody);
         vars.set("fallback_response_content_type", responseContentType);
         vars.set("error.status.code", Integer.valueOf(403));
@@ -1332,6 +1730,9 @@ public final class FallbackAndErrorCallout extends BaseCallout {
             "error.content",
             "{\"error\":{\"type\":\"policy_violation_error\",\"message\":\"Model response blocked by safety policy.\",\"code\":403}}");
       } else {
+        vars.remove("fault_armor_pending");
+        vars.remove("fault_recovered_body");
+        vars.remove("fallback_response_content_type");
         vars.set("error.status.code", HTTP_STATUS_200);
         vars.set("error.reason.phrase", "OK");
         vars.set("error.header.Content-Type", responseContentType);
@@ -1341,28 +1742,8 @@ public final class FallbackAndErrorCallout extends BaseCallout {
         vars.set("error.content", serializedBody);
       }
     }
-    if (!"false".equals(vars.getString("model_armor_response_enabled"))) {
-      StringBuilder fbScan = new StringBuilder();
-      if (!normText.trim().isEmpty()) {
-        fbScan.append(normText.trim());
-      }
-      for (Map<String, Object> ntc : normToolCalls) {
-        if (fbScan.length() >= 32768) {
-          break;
-        }
-        if (fbScan.length() > 0) {
-          fbScan.append(' ');
-        }
-        String tName = ntc.get("name") != null ? String.valueOf(ntc.get("name")) : "tool";
-        String tArgs = StrictJson.stringify(ntc.get("argsObj") != null ? ntc.get("argsObj") : new LinkedHashMap<>());
-        String entry = tName + ": " + tArgs;
-        int rem = 32768 - fbScan.length();
-        fbScan.append(entry.length() <= rem ? entry : entry.substring(0, rem));
-      }
-      String trimmedFbScan = fbScan.toString().trim();
-      if (!trimmedFbScan.isEmpty()) {
-        vars.set("response_partial", trimmedFbScan);
-      }
+    if (extractedFbScan != null && !extractedFbScan.isEmpty()) {
+      vars.set("response_partial", extractedFbScan);
     }
     vars.set("response_partial_extracted", "true");
     if (!"true".equals(vars.getString("vertex_predict_embeddings"))) {
@@ -1434,9 +1815,8 @@ public final class FallbackAndErrorCallout extends BaseCallout {
     }
     if ("openai".equals(reqFormat)) {
       String chunkId =
-          finalBody.get("id") != null
-              ? String.valueOf(finalBody.get("id"))
-              : ("chatcmpl-fb-" + randomId(10));
+          ResponseTranscoderAndCostCallout.sanitizeUpstreamId(
+              finalBody.get("id"), null, null, "chatcmpl-fb-", 10);
       long nowSec = System.currentTimeMillis() / 1000L;
       long createdSec =
           finalBody.get("created") != null
@@ -1545,13 +1925,11 @@ public final class FallbackAndErrorCallout extends BaseCallout {
 
     // Anthropic / Claude Messages SSE lifecycle
     String msgId =
-        finalBody.get("id") != null
-            ? String.valueOf(finalBody.get("id"))
-            : ("msg_fb_" + randomId(12));
+        ResponseTranscoderAndCostCallout.sanitizeUpstreamId(
+            finalBody.get("id"), null, null, "msg_fb_", 12);
     String stopReason =
-        finalBody.get("stop_reason") != null
-            ? String.valueOf(finalBody.get("stop_reason"))
-            : (!normToolCalls.isEmpty() ? "tool_use" : "end_turn");
+        ResponseTranscoderAndCostCallout.sanitizeStopReason(
+            finalBody.get("stop_reason"), !normToolCalls.isEmpty() ? "tool_use" : "end_turn");
 
     StringBuilder sse = new StringBuilder(768);
     Map<String, Object> startUsage = new LinkedHashMap<>();
@@ -1612,7 +1990,9 @@ public final class FallbackAndErrorCallout extends BaseCallout {
                 .append(StrictJson.stringify(tdEvt))
                 .append("\n\n");
           }
-          String sigTxt = GlobMatcher.asString(blk.get("signature"));
+          String sigTxt =
+              ResponseTranscoderAndCostCallout.sanitizeThoughtSignatureForEmission(
+                  GlobMatcher.asString(blk.get("signature")), null, null);
           if (sigTxt != null && !sigTxt.isEmpty()) {
             Map<String, Object> sd = new LinkedHashMap<>();
             sd.put("type", "signature_delta");
@@ -1628,13 +2008,19 @@ public final class FallbackAndErrorCallout extends BaseCallout {
         } else if ("tool_use".equals(bType)) {
           Map<String, Object> cbStartObj = new LinkedHashMap<>();
           cbStartObj.put("type", "tool_use");
-          cbStartObj.put("id", blk.get("id") != null ? blk.get("id") : ("toolu_" + randomId(8)));
+          cbStartObj.put(
+              "id",
+              ResponseTranscoderAndCostCallout.sanitizeUpstreamId(
+                  blk.get("id"), null, null, "toolu_", 8));
           cbStartObj.put("name", blk.get("name") != null ? blk.get("name") : "tool");
           cbStartObj.put("input", new LinkedHashMap<>());
           String tuSig =
-              firstNonEmpty(
-                  GlobMatcher.asString(blk.get("thought_signature")),
-                  GlobMatcher.asString(blk.get("thoughtSignature")));
+              ResponseTranscoderAndCostCallout.sanitizeThoughtSignatureForEmission(
+                  firstNonEmpty(
+                      GlobMatcher.asString(blk.get("thought_signature")),
+                      GlobMatcher.asString(blk.get("thoughtSignature"))),
+                  null,
+                  null);
           if (tuSig != null && !tuSig.isEmpty()) {
             cbStartObj.put("thought_signature", tuSig);
           }
@@ -1710,6 +2096,513 @@ public final class FallbackAndErrorCallout extends BaseCallout {
         .append(StrictJson.stringify(msgStopEvt))
         .append("\n\n");
     return sse.toString();
+  }
+
+  private static Map<String, Object> sanitizeAndNormalizeOpenAiEmbeddingsFallback(
+      Map<String, Object> fbBody,
+      String fbModel,
+      long existingPromptTokens,
+      long[] extractedTokensOut) {
+    if (fbBody == null) {
+      throw new IllegalStateException("Empty fallback embeddings response.");
+    }
+    if (fbBody.get("choices") != null
+        || fbBody.get("content") != null
+        || fbBody.get("candidates") != null
+        || fbBody.get("text") != null
+        || fbBody.get("message") != null
+        || fbBody.get("messages") != null
+        || fbBody.get("output") != null) {
+      throw new IllegalStateException(
+          "Unexpected non-embedding fields in fallback embeddings response.");
+    }
+
+    List<Object> cleanData = new ArrayList<>();
+    long resolvedTokens = existingPromptTokens;
+    if (fbBody.get("predictions") instanceof List) {
+      List<?> preds = (List<?>) fbBody.get("predictions");
+      if (preds.isEmpty()) {
+        throw new IllegalStateException("Empty Vertex predictions in fallback embeddings response.");
+      }
+      long predTokens = 0L;
+      for (int i = 0; i < preds.size(); i++) {
+        Map<String, Object> pred = GlobMatcher.asMap(preds.get(i));
+        if (pred == null) {
+          throw new IllegalStateException("Malformed prediction entry in fallback embeddings response.");
+        }
+        Map<String, Object> embObj =
+            pred.get("embeddings") instanceof Map ? GlobMatcher.asMap(pred.get("embeddings")) : pred;
+        Object values = embObj != null ? embObj.get("values") : null;
+        if (!ResponseTranscoderAndCostCallout.isNumericVectorList(values)) {
+          throw new IllegalStateException(
+              "Non-numeric embedding vector in Vertex fallback predictions response.");
+        }
+        Map<String, Object> stats = embObj != null ? GlobMatcher.asMap(embObj.get("statistics")) : null;
+        if (stats != null) {
+          long statTok =
+              Math.max(
+                  GlobMatcher.asNonNegativeLong(stats.get("token_count"), 0L),
+                  GlobMatcher.asNonNegativeLong(stats.get("tokenCount"), 0L));
+          predTokens = GlobMatcher.saturatingAdd(predTokens, statTok);
+        }
+        Map<String, Object> cleanItem = new LinkedHashMap<>();
+        cleanItem.put("object", "embedding");
+        cleanItem.put("embedding", values);
+        cleanItem.put("index", Long.valueOf(i));
+        cleanData.add(cleanItem);
+      }
+      if (predTokens <= 0L) {
+        Map<String, Object> meta = GlobMatcher.asMap(fbBody.get("metadata"));
+        if (meta != null && meta.get("billableCharacterCount") != null) {
+          long billableChars = GlobMatcher.asNonNegativeLong(meta.get("billableCharacterCount"), 0L);
+          if (billableChars > 0L) {
+            predTokens = GlobMatcher.saturatingAdd(billableChars, 3L) / 4L;
+          }
+        }
+      }
+      if (predTokens > 0L) {
+        resolvedTokens = predTokens;
+      }
+    } else if (fbBody.get("data") instanceof List) {
+      List<?> dataList = (List<?>) fbBody.get("data");
+      if (dataList.isEmpty()) {
+        throw new IllegalStateException("Empty data array in fallback embeddings response.");
+      }
+      for (int i = 0; i < dataList.size(); i++) {
+        Map<String, Object> item = GlobMatcher.asMap(dataList.get(i));
+        if (item == null || !ResponseTranscoderAndCostCallout.isNumericVectorList(item.get("embedding"))) {
+          throw new IllegalStateException(
+              "Non-numeric or malformed entry in fallback embeddings response.");
+        }
+        Map<String, Object> cleanItem = new LinkedHashMap<>();
+        cleanItem.put("object", "embedding");
+        cleanItem.put("embedding", item.get("embedding"));
+        cleanItem.put("index", GlobMatcher.asNonNegativeLong(item.get("index"), i));
+        cleanData.add(cleanItem);
+      }
+      Map<String, Object> rawUsage = GlobMatcher.asMap(fbBody.get("usage"));
+      if (rawUsage != null && resolvedTokens <= 0L) {
+        long uPrompt = GlobMatcher.asNonNegativeLong(rawUsage.get("prompt_tokens"), 0L);
+        long uTotal = GlobMatcher.asNonNegativeLong(rawUsage.get("total_tokens"), 0L);
+        resolvedTokens = Math.max(uPrompt, uTotal);
+      }
+    } else {
+      throw new IllegalStateException(
+          "Fallback embeddings response does not match strict numeric embedding schema.");
+    }
+
+    if (extractedTokensOut != null && extractedTokensOut.length > 0) {
+      extractedTokensOut[0] = resolvedTokens;
+    }
+    Map<String, Object> cleanUsage = new LinkedHashMap<>();
+    cleanUsage.put("prompt_tokens", resolvedTokens);
+    cleanUsage.put("total_tokens", resolvedTokens);
+
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("object", "list");
+    out.put("data", cleanData);
+    out.put("model", fbModel);
+    out.put("usage", cleanUsage);
+    return out;
+  }
+
+  private static Map<String, Object> sanitizePassThroughOpenAiFallback(
+      Map<String, Object> fbBody,
+      String fbModel,
+      StringBuilder scanBuf,
+      boolean[] scanTruncated) {
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put(
+        "id",
+        ResponseTranscoderAndCostCallout.sanitizeUpstreamId(
+            fbBody.get("id"), null, null, "chatcmpl-fb-", 10));
+    out.put("object", "chat.completion");
+    long nowSec = System.currentTimeMillis() / 1000L;
+    out.put("created", GlobMatcher.asLong(fbBody.get("created"), nowSec));
+    out.put("model", fbModel);
+
+    List<Object> cleanChoices = new ArrayList<>();
+    List<Object> rawChoices = GlobMatcher.asList(fbBody.get("choices"));
+    if (rawChoices != null) {
+      for (int i = 0; i < rawChoices.size(); i++) {
+        Map<String, Object> rawCh = GlobMatcher.asMap(rawChoices.get(i));
+        if (rawCh == null) {
+          continue;
+        }
+        Map<String, Object> cleanCh = new LinkedHashMap<>();
+        cleanCh.put("index", GlobMatcher.asNonNegativeLong(rawCh.get("index"), i));
+        Map<String, Object> rawMsg = GlobMatcher.asMap(rawCh.get("message"));
+        Map<String, Object> cleanMsg = new LinkedHashMap<>();
+        cleanMsg.put("role", "assistant");
+        if (rawMsg != null) {
+          if (rawMsg.containsKey("content")) {
+            Object rawContent = rawMsg.get("content");
+            if (rawContent == null || rawContent instanceof String) {
+              cleanMsg.put("content", rawContent);
+            } else if (rawContent instanceof List) {
+              List<Object> cleanParts = new ArrayList<>();
+              for (Object pObj : (List<?>) rawContent) {
+                Map<String, Object> pm = GlobMatcher.asMap(pObj);
+                if (pm == null) {
+                  continue;
+                }
+                Map<String, Object> cleanPart = new LinkedHashMap<>();
+                String pType = GlobMatcher.asString(pm.get("type"));
+                String safeType;
+                if ("text".equals(pType) || "refusal".equals(pType)) {
+                  safeType = pType;
+                } else {
+                  if (pType != null && !pType.isEmpty()) {
+                    ResponseTranscoderAndCostCallout.appendScanChunkTracked(
+                        scanBuf, pType, scanTruncated);
+                  }
+                  safeType = pm.get("refusal") != null ? "refusal" : "text";
+                }
+                cleanPart.put("type", safeType);
+                if (pm.get("text") != null) {
+                  cleanPart.put("text", String.valueOf(pm.get("text")));
+                }
+                if (pm.get("refusal") != null) {
+                  cleanPart.put("refusal", String.valueOf(pm.get("refusal")));
+                }
+                if (cleanPart.containsKey("text") || cleanPart.containsKey("refusal")) {
+                  cleanParts.add(cleanPart);
+                }
+              }
+              cleanMsg.put("content", cleanParts);
+            } else {
+              cleanMsg.put("content", StrictJson.stringify(rawContent));
+            }
+          }
+          if (rawMsg.get("refusal") != null) {
+            cleanMsg.put("refusal", rawMsg.get("refusal"));
+          }
+          if (rawMsg.get("reasoning_content") != null) {
+            cleanMsg.put("reasoning_content", rawMsg.get("reasoning_content"));
+          }
+          if (rawMsg.get("reasoning") != null) {
+            cleanMsg.put("reasoning", rawMsg.get("reasoning"));
+          }
+          Map<String, Object> rawAudio = GlobMatcher.asMap(rawMsg.get("audio"));
+          if (rawAudio != null && rawAudio.get("transcript") != null) {
+            Map<String, Object> cleanAudio = new LinkedHashMap<>();
+            cleanAudio.put("transcript", rawAudio.get("transcript"));
+            cleanMsg.put("audio", cleanAudio);
+          }
+          Map<String, Object> rawFn = GlobMatcher.asMap(rawMsg.get("function_call"));
+          if (rawFn != null) {
+            Map<String, Object> cleanFn = new LinkedHashMap<>();
+            cleanFn.put("name", rawFn.get("name") != null ? rawFn.get("name") : "function");
+            cleanFn.put("arguments", rawFn.get("arguments") != null ? rawFn.get("arguments") : "{}");
+            cleanMsg.put("function_call", cleanFn);
+          }
+          List<Object> rawTcs = GlobMatcher.asList(rawMsg.get("tool_calls"));
+          if (rawTcs != null && !rawTcs.isEmpty()) {
+            List<Object> cleanTcs = new ArrayList<>(rawTcs.size());
+            for (Object tcObj : rawTcs) {
+              Map<String, Object> rawTc = GlobMatcher.asMap(tcObj);
+              if (rawTc == null) {
+                continue;
+              }
+              Map<String, Object> fn = GlobMatcher.asMap(rawTc.get("function"));
+              Map<String, Object> cleanFn = new LinkedHashMap<>();
+              cleanFn.put("name", (fn != null && fn.get("name") != null) ? fn.get("name") : "tool");
+              cleanFn.put(
+                  "arguments",
+                  (fn != null && fn.get("arguments") != null) ? fn.get("arguments") : "{}");
+              Map<String, Object> cleanTc = new LinkedHashMap<>();
+              cleanTc.put(
+                  "id",
+                  ResponseTranscoderAndCostCallout.sanitizeUpstreamId(
+                      rawTc.get("id"), null, null, "call_", 8));
+              cleanTc.put("type", "function");
+              cleanTc.put("function", cleanFn);
+              String rawSig =
+                  firstNonEmpty(
+                      GlobMatcher.asString(rawTc.get("thought_signature")),
+                      GlobMatcher.asString(rawTc.get("thoughtSignature")));
+              String cleanSig =
+                  ResponseTranscoderAndCostCallout.sanitizeThoughtSignatureForEmission(
+                      rawSig, scanBuf, scanTruncated);
+              if (cleanSig != null && !cleanSig.isEmpty()) {
+                cleanTc.put("thought_signature", cleanSig);
+              }
+              cleanTcs.add(cleanTc);
+            }
+            if (!cleanTcs.isEmpty()) {
+              cleanMsg.put("tool_calls", cleanTcs);
+            }
+          }
+        }
+        cleanCh.put("message", cleanMsg);
+        cleanCh.put(
+            "finish_reason",
+            rawCh.get("finish_reason") != null
+                ? ResponseTranscoderAndCostCallout.sanitizeStopReason(
+                    rawCh.get("finish_reason"), "stop")
+                : null);
+        cleanChoices.add(cleanCh);
+      }
+    }
+    out.put("choices", cleanChoices);
+
+    Map<String, Object> rawUsage = GlobMatcher.asMap(fbBody.get("usage"));
+    if (rawUsage != null) {
+      Map<String, Object> cleanUsage = new LinkedHashMap<>();
+      cleanUsage.put("prompt_tokens", GlobMatcher.asNonNegativeLong(rawUsage.get("prompt_tokens"), 0L));
+      cleanUsage.put(
+          "completion_tokens", GlobMatcher.asNonNegativeLong(rawUsage.get("completion_tokens"), 0L));
+      cleanUsage.put("total_tokens", GlobMatcher.asNonNegativeLong(rawUsage.get("total_tokens"), 0L));
+      Map<String, Object> pDetails = GlobMatcher.asMap(rawUsage.get("prompt_tokens_details"));
+      if (pDetails != null && pDetails.get("cached_tokens") != null) {
+        Map<String, Object> cleanPDetails = new LinkedHashMap<>();
+        cleanPDetails.put("cached_tokens", GlobMatcher.asNonNegativeLong(pDetails.get("cached_tokens"), 0L));
+        cleanUsage.put("prompt_tokens_details", cleanPDetails);
+      }
+      Map<String, Object> cDetails = GlobMatcher.asMap(rawUsage.get("completion_tokens_details"));
+      if (cDetails != null && cDetails.get("reasoning_tokens") != null) {
+        Map<String, Object> cleanCDetails = new LinkedHashMap<>();
+        cleanCDetails.put(
+            "reasoning_tokens", GlobMatcher.asNonNegativeLong(cDetails.get("reasoning_tokens"), 0L));
+        cleanUsage.put("completion_tokens_details", cleanCDetails);
+      }
+      if (rawUsage.get("cache_creation_input_tokens") != null) {
+        cleanUsage.put(
+            "cache_creation_input_tokens",
+            GlobMatcher.asNonNegativeLong(rawUsage.get("cache_creation_input_tokens"), 0L));
+      }
+      out.put("usage", cleanUsage);
+    }
+    return out;
+  }
+
+  private static Map<String, Object> sanitizePassThroughGeminiFallback(
+      Map<String, Object> fbBody,
+      String fbModel,
+      StringBuilder scanBuf,
+      boolean[] scanTruncated) {
+    Map<String, Object> out = new LinkedHashMap<>();
+    List<Object> cleanCands = new ArrayList<>();
+    List<Object> rawCands = GlobMatcher.asList(fbBody.get("candidates"));
+    if (rawCands != null) {
+      for (int i = 0; i < rawCands.size(); i++) {
+        Map<String, Object> rawCand = GlobMatcher.asMap(rawCands.get(i));
+        if (rawCand == null) {
+          continue;
+        }
+        Map<String, Object> cleanCand = new LinkedHashMap<>();
+        cleanCand.put("index", GlobMatcher.asNonNegativeLong(rawCand.get("index"), i));
+        Map<String, Object> rawContent = GlobMatcher.asMap(rawCand.get("content"));
+        List<Object> cleanParts = new ArrayList<>();
+        if (rawContent != null) {
+          List<Object> rawParts = GlobMatcher.asList(rawContent.get("parts"));
+          if (rawParts != null) {
+            for (Object pObj : rawParts) {
+              Map<String, Object> rawPart = GlobMatcher.asMap(pObj);
+              if (rawPart == null) {
+                continue;
+              }
+              Map<String, Object> cleanPart = new LinkedHashMap<>();
+              if (Boolean.TRUE.equals(rawPart.get("thought"))
+                  || "true".equals(String.valueOf(rawPart.get("thought")))) {
+                cleanPart.put("thought", Boolean.TRUE);
+              }
+              if (rawPart.get("text") != null) {
+                cleanPart.put("text", String.valueOf(rawPart.get("text")));
+              }
+              String rawSig =
+                  firstNonEmpty(
+                      GlobMatcher.asString(rawPart.get("thoughtSignature")),
+                      GlobMatcher.asString(rawPart.get("thought_signature")));
+              String cleanSig =
+                  ResponseTranscoderAndCostCallout.sanitizeThoughtSignatureForEmission(
+                      rawSig, scanBuf, scanTruncated);
+              if (cleanSig != null && !cleanSig.isEmpty()) {
+                cleanPart.put("thoughtSignature", cleanSig);
+              }
+              Object rawFcObj =
+                  rawPart.get("functionCall") != null
+                      ? rawPart.get("functionCall")
+                      : rawPart.get("function_call");
+              if (rawFcObj instanceof Map) {
+                Map<String, Object> rawFc = GlobMatcher.asMap(rawFcObj);
+                Map<String, Object> cleanFc = new LinkedHashMap<>();
+                if (rawFc.get("id") != null) {
+                  cleanFc.put(
+                      "id",
+                      ResponseTranscoderAndCostCallout.sanitizeUpstreamId(
+                          rawFc.get("id"), null, null, "call_", 8));
+                }
+                cleanFc.put("name", rawFc.get("name") != null ? rawFc.get("name") : "tool");
+                cleanFc.put("args", rawFc.get("args") != null ? rawFc.get("args") : new LinkedHashMap<>());
+                cleanPart.put("functionCall", cleanFc);
+              }
+              Object rawFrObj =
+                  rawPart.get("functionResponse") != null
+                      ? rawPart.get("functionResponse")
+                      : rawPart.get("function_response");
+              if (rawFrObj instanceof Map) {
+                Map<String, Object> rawFr = GlobMatcher.asMap(rawFrObj);
+                Map<String, Object> cleanFr = new LinkedHashMap<>();
+                cleanFr.put("name", rawFr.get("name") != null ? rawFr.get("name") : "tool");
+                cleanFr.put(
+                    "response",
+                    rawFr.get("response") != null ? rawFr.get("response") : new LinkedHashMap<>());
+                cleanPart.put("functionResponse", cleanFr);
+              }
+              if (!cleanPart.isEmpty()) {
+                cleanParts.add(cleanPart);
+              }
+            }
+          }
+        }
+        Map<String, Object> cleanContent = new LinkedHashMap<>();
+        cleanContent.put("role", "model");
+        cleanContent.put("parts", cleanParts);
+        cleanCand.put("content", cleanContent);
+        if (rawCand.get("finishReason") != null) {
+          cleanCand.put(
+              "finishReason",
+              ResponseTranscoderAndCostCallout.sanitizeStopReason(
+                  rawCand.get("finishReason"), "STOP"));
+        }
+        cleanCands.add(cleanCand);
+      }
+    }
+    out.put("candidates", cleanCands);
+
+    Map<String, Object> rawMeta = GlobMatcher.asMap(fbBody.get("usageMetadata"));
+    if (rawMeta != null) {
+      Map<String, Object> cleanMeta = new LinkedHashMap<>();
+      String[] metaNumericKeys =
+          new String[] {
+            "promptTokenCount",
+            "candidatesTokenCount",
+            "totalTokenCount",
+            "cachedContentTokenCount",
+            "thoughtsTokenCount",
+            "toolUsePromptTokenCount"
+          };
+      for (String k : metaNumericKeys) {
+        if (rawMeta.get(k) != null) {
+          cleanMeta.put(k, GlobMatcher.asNonNegativeLong(rawMeta.get(k), 0L));
+        }
+      }
+      out.put("usageMetadata", cleanMeta);
+    }
+    out.put("modelVersion", fbModel);
+    return out;
+  }
+
+  private static Map<String, Object> sanitizePassThroughAnthropicFallback(
+      Map<String, Object> fbBody,
+      String fbModel,
+      StringBuilder scanBuf,
+      boolean[] scanTruncated) {
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put(
+        "id",
+        ResponseTranscoderAndCostCallout.sanitizeUpstreamId(
+            fbBody.get("id"), null, null, "msg_fb_", 12));
+    out.put("type", "message");
+    out.put("role", "assistant");
+    out.put("model", fbModel);
+
+    List<Object> cleanBlocks = new ArrayList<>();
+    List<Object> rawBlocks = GlobMatcher.asList(fbBody.get("content"));
+    if (rawBlocks != null) {
+      for (Object bObj : rawBlocks) {
+        Map<String, Object> blk = GlobMatcher.asMap(bObj);
+        if (blk == null) {
+          continue;
+        }
+        String bType = GlobMatcher.asString(blk.get("type"));
+        if ("text".equals(bType)) {
+          Map<String, Object> tb = new LinkedHashMap<>();
+          tb.put("type", "text");
+          tb.put("text", blk.get("text") != null ? String.valueOf(blk.get("text")) : "");
+          cleanBlocks.add(tb);
+        } else if ("thinking".equals(bType)) {
+          Map<String, Object> thb = new LinkedHashMap<>();
+          thb.put("type", "thinking");
+          thb.put("thinking", blk.get("thinking") != null ? String.valueOf(blk.get("thinking")) : "");
+          String cleanSig =
+              ResponseTranscoderAndCostCallout.sanitizeThoughtSignatureForEmission(
+                  GlobMatcher.asString(blk.get("signature")), scanBuf, scanTruncated);
+          if (cleanSig != null && !cleanSig.isEmpty()) {
+            thb.put("signature", cleanSig);
+          }
+          cleanBlocks.add(thb);
+        } else if ("tool_use".equals(bType)
+            || "server_tool_use".equals(bType)
+            || "mcp_tool_use".equals(bType)) {
+          Map<String, Object> tub = new LinkedHashMap<>();
+          tub.put("type", bType);
+          tub.put(
+              "id",
+              ResponseTranscoderAndCostCallout.sanitizeUpstreamId(
+                  blk.get("id"), null, null, "toolu_", 8));
+          tub.put("name", blk.get("name") != null ? blk.get("name") : "tool");
+          tub.put("input", blk.get("input") != null ? blk.get("input") : new LinkedHashMap<>());
+          String rawSig =
+              firstNonEmpty(
+                  GlobMatcher.asString(blk.get("thought_signature")),
+                  GlobMatcher.asString(blk.get("thoughtSignature")));
+          String cleanSig =
+              ResponseTranscoderAndCostCallout.sanitizeThoughtSignatureForEmission(
+                  rawSig, scanBuf, scanTruncated);
+          if (cleanSig != null && !cleanSig.isEmpty()) {
+            tub.put("thought_signature", cleanSig);
+          }
+          cleanBlocks.add(tub);
+        } else if (bType != null && bType.endsWith("tool_result")) {
+          String safeTrType;
+          if ("tool_result".equals(bType)
+              || "web_search_tool_result".equals(bType)
+              || "code_execution_tool_result".equals(bType)
+              || "mcp_tool_result".equals(bType)) {
+            safeTrType = bType;
+          } else {
+            ResponseTranscoderAndCostCallout.appendScanChunkTracked(
+                scanBuf, bType, scanTruncated);
+            safeTrType = "tool_result";
+          }
+          Map<String, Object> trb = new LinkedHashMap<>();
+          trb.put("type", safeTrType);
+          trb.put(
+              "tool_use_id",
+              ResponseTranscoderAndCostCallout.sanitizeUpstreamId(
+                  blk.get("tool_use_id"), null, null, "toolu_", 8));
+          if (blk.get("content") != null) {
+            trb.put("content", blk.get("content"));
+          }
+          cleanBlocks.add(trb);
+        }
+      }
+    }
+    out.put("content", cleanBlocks);
+    out.put(
+        "stop_reason",
+        fbBody.get("stop_reason") != null
+            ? ResponseTranscoderAndCostCallout.sanitizeStopReason(
+                fbBody.get("stop_reason"), "end_turn")
+            : null);
+    out.put("stop_sequence", null);
+
+    Map<String, Object> rawUsage = GlobMatcher.asMap(fbBody.get("usage"));
+    if (rawUsage != null) {
+      Map<String, Object> cleanUsage = new LinkedHashMap<>();
+      cleanUsage.put("input_tokens", GlobMatcher.asNonNegativeLong(rawUsage.get("input_tokens"), 0L));
+      cleanUsage.put(
+          "cache_read_input_tokens",
+          GlobMatcher.asNonNegativeLong(rawUsage.get("cache_read_input_tokens"), 0L));
+      cleanUsage.put(
+          "cache_creation_input_tokens",
+          GlobMatcher.asNonNegativeLong(rawUsage.get("cache_creation_input_tokens"), 0L));
+      cleanUsage.put("output_tokens", GlobMatcher.asNonNegativeLong(rawUsage.get("output_tokens"), 0L));
+      out.put("usage", cleanUsage);
+    }
+    return out;
   }
 
   private void executeFormatRateLimitError(VarCache vars) {
@@ -1939,6 +2832,14 @@ public final class FallbackAndErrorCallout extends BaseCallout {
       }
     }
 
+    boolean wasFaultArmorPending =
+        "true".equals(vars.getString("fault_armor_pending"))
+            || vars.getNonEmpty("fault_recovered_body") != null;
+    vars.remove("fault_fallback_recovery");
+    vars.remove("fault_armor_pending");
+    vars.remove("fault_recovered_body");
+    vars.remove("fallback_response_content_type");
+
     String responseFilterMatch =
         vars.firstNonEmptyKey(
             "SanitizeModelResponse.SMR-SanitizeModelResponse.filterMatchState",
@@ -1947,9 +2848,19 @@ public final class FallbackAndErrorCallout extends BaseCallout {
         vars.firstNonEmptyKey(
             "SanitizeModelResponse.SMR-SanitizeModelResponse.sdpFilterResult.deidentifyResult.matchState",
             "SanitizeModelResponse.SMR-SanitizeFallbackInFault.sdpFilterResult.deidentifyResult.matchState");
+    String fallbackSmrFailed =
+        vars.getString("SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed");
+    String fallbackSmrMatch =
+        vars.getString("SanitizeModelResponse.SMR-SanitizeFallbackInFault.filterMatchState");
     boolean responseFallbackArmorFailed =
-        "true".equalsIgnoreCase(
-            vars.getString("SanitizeModelResponse.SMR-SanitizeFallbackInFault.failed"));
+        "true".equalsIgnoreCase(fallbackSmrFailed)
+            || (wasFaultArmorPending
+                && "true".equals(vars.getString("fallback_succeeded"))
+                && ((fallbackSmrFailed != null && !fallbackSmrFailed.isEmpty())
+                    || (fallbackSmrMatch != null && !fallbackSmrMatch.isEmpty())
+                    || vars.getNonEmpty("apigee.metrics.policy.SMR-SanitizeFallbackInFault.timeTaken")
+                        != null)
+                && !"NO_MATCH_FOUND".equals(fallbackSmrMatch));
     String reqFilterMatch =
         vars.firstNonEmptyKey(
             "SanitizeUserPrompt.SUP-SanitizeUserPrompt.filterMatchState",
@@ -2088,17 +2999,44 @@ public final class FallbackAndErrorCallout extends BaseCallout {
       return;
     }
 
+    vars.remove("fault_armor_pending");
     vars.remove("fault_recovered_body");
+    // Fail-closed allowlisted Model Armor error envelope: never copy arbitrary keys from
+    // error.content (such as choices/content/candidates from a blocked upstream response).
     Map<String, Object> errorObj = new LinkedHashMap<>();
-    if (!rawError.isEmpty()) {
+    if (isResponseBlock) {
+      Map<String, Object> errInner = new LinkedHashMap<>();
+      errInner.put("type", "policy_violation_error");
+      errInner.put("message", "Model response blocked by safety policy.");
+      errInner.put("code", 403L);
+      errorObj.put("error", errInner);
+    } else if (!rawError.isEmpty()) {
       try {
         Map<String, Object> parsed = StrictJson.parseObject(rawError, false);
         if (parsed != null) {
-          errorObj.putAll(parsed);
+          for (String allowedKey :
+              new String[] {"fault", "error", "sanitizationResult", "sanitizeUserPromptResult"}) {
+            if (parsed.containsKey(allowedKey)) {
+              errorObj.put(allowedKey, parsed.get(allowedKey));
+            }
+          }
         }
       } catch (Exception ignored) {
         // Ignore unparseable error.content and initialize a clean diagnostic JSON object
       }
+      if (!errorObj.containsKey("error")) {
+        Map<String, Object> errInner = new LinkedHashMap<>();
+        errInner.put("type", "policy_violation_error");
+        errInner.put("message", "User prompt blocked by safety policy.");
+        errInner.put("code", 403L);
+        errorObj.put("error", errInner);
+      }
+    } else {
+      Map<String, Object> errInner = new LinkedHashMap<>();
+      errInner.put("type", "policy_violation_error");
+      errInner.put("message", "User prompt blocked by safety policy.");
+      errInner.put("code", 403L);
+      errorObj.put("error", errInner);
     }
 
     String blockSource = isResponseBlock ? "ModelResponse" : "UserPrompt";
@@ -2149,8 +3087,12 @@ public final class FallbackAndErrorCallout extends BaseCallout {
           vars.firstNonEmptyKeyOrDefault("", "model_armor_request_source", "model_armor_source");
     }
 
-    String persona = vars.getOrDefault("identity_persona", "default");
-    String userId = vars.getOrDefault("identity_user_id", "anonymous");
+    String rawPersona = vars.getOrDefault("identity_persona", "default");
+    String persona = GlobMatcher.isSafeSegment(rawPersona) ? rawPersona : "default";
+    String userId = GlobMatcher.stripControlChars(vars.getOrDefault("identity_user_id", "anonymous"));
+    if (userId.isEmpty()) {
+      userId = "anonymous";
+    }
 
     errorObj.put("deidentifiedFinding", deidentifiedFinding);
     if (!sdpIdentifyFindings.isEmpty()) {
@@ -2370,6 +3312,19 @@ public final class FallbackAndErrorCallout extends BaseCallout {
       return out;
     }
     return node;
+  }
+
+  static String sanitizeUpstreamErrorJsonText(String rawJson) {
+    if (rawJson == null || rawJson.isEmpty()) {
+      return "";
+    }
+    try {
+      Object parsed = StrictJson.parse(rawJson, false);
+      Object scrubbed = redactSensitiveErrorNode(parsed, 0);
+      return StrictJson.stringify(scrubbed);
+    } catch (Exception ignored) {
+      return redactSensitiveErrorText(rawJson);
+    }
   }
 
   static String redactSensitiveErrorText(String input) {

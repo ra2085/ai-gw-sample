@@ -39,7 +39,7 @@ features:
     template: "ai-gw-template"                        # Global fallback template ID
     request_template: "ai-gw-template"                # Optional: global default template for user prompts (or "none")
     response_template: "ai-gw-template"               # Optional: global default template for model responses (or "none")
-    allow_claim_bypass: true                          # Set false to prevent token claims from passing "none" or overriding admin identity_rules
+    allow_claim_bypass: false                         # Default false blocks token claims from passing "none" or overriding admin identity_rules; set true only for trusted IdPs
     strict_stream_sync: false                         # Opt-in: set true to hold SSE batches until SMR-SanitizeModelResponse passes before socket flush
     identity_rules:                                   # Optional: Tier 2 identity/team '*' glob overrides (ranked by specificity)
       - match: ["finance-*@*.iam.gserviceaccount.com", "team:pci-compliance"]
